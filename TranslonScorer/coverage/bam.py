@@ -27,7 +27,11 @@ from typing import Dict, List, Optional, Set, Tuple, Union
 import numpy as np
 import polars as pl
 
-from TranslonScorer.coverage.base import MAPPABILITY_LEDGER_SCHEMA, ProviderReadError
+from TranslonScorer.coverage.base import (
+    MAPPABILITY_LEDGER_SCHEMA,
+    ProviderReadError,
+    file_identity,
+)
 from TranslonScorer.coverage.psite_profile import site_position
 from TranslonScorer.io.bam import is_unique
 from TranslonScorer.io.junctions import JunctionReadPolicy, junction_reads
@@ -513,6 +517,19 @@ class BamSetProvider:
             except (OSError, ValueError) as exc:
                 raise ProviderReadError(f"failed reading BAM {bam_path}: {exc}") from exc
         return names
+
+    def describe(self) -> dict:
+        """Inputs and settings that identify this coverage source (run provenance)."""
+        from dataclasses import asdict
+
+        return {
+            "provider": "bam",
+            "files": [file_identity(b) for b in self._bams],
+            "sample_names": list(self._sample_names),
+            "multimap": self._multimap,
+            "transcriptome": self._transcriptome,
+            "offsets": asdict(self._offset_params),
+        }
 
     def size_factors(self) -> Dict[str, float]:
         """Library-size normalisation factors (median-ratio; 1.0 per sample until computed)."""

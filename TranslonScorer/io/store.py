@@ -1,15 +1,30 @@
 """Parquet read/write for the fact_event_score store and related tables.
 
-Append-only, partitioned by data_version / tier.  Pure I/O: no computation.
+Append-only, partitioned by data_version / tier, one uniquely named shard
+per write. Pure I/O: no computation.
 """
 
 from __future__ import annotations
 
 import json
+import uuid
 from pathlib import Path
-from typing import Optional
+from typing import List, Optional
 
 import polars as pl
+
+
+class ScoreStoreConflict(RuntimeError):
+    """A write would score an event a second time under the same data version."""
+
+
+def _existing_keys(partition: Path) -> Optional[pl.DataFrame]:
+    files = sorted(partition.glob("*.parquet"))
+    if not files:
+        return None
+    return pl.concat(
+        [pl.read_parquet(f, columns=["event_id", "group"]) for f in files], how="vertical_relaxed"
+    ).unique()
 
 
 def persist_scores(
@@ -18,12 +33,19 @@ def persist_scores(
     *,
     data_version: str,
     annotation_version: str = "",
-    shard: str = "part",
+    run_id: Optional[str] = None,
+    shard: Optional[str] = None,
 ) -> str:
     """Append a scored table to the fact_event_score store.
 
-    Append-only, partitioned by data_version / tier so re-scoring never mutates
-    prior partitions. Returns the written path(s) as a semicolon-joined string.
+    Append-only (docs/evidence_architecture.md §33): each write goes to its own
+    uniquely named shard under ``data_version=<v>/tier=<t>/``, so writing a
+    second batch (another chromosome, say) never replaces an earlier one; and
+    an (event, group) already scored under that data version and tier is
+    refused with :class:`ScoreStoreConflict` rather than stored twice — to
+    rescore, write a new data version. Checked for every tier before anything
+    is written. ``run_id`` (see ``alignments.provenance.ScoreRunKey``) is
+    stamped on every row. Returns the written path(s), semicolon-joined.
     """
     if scored.is_empty():
         return ""
@@ -31,17 +53,49 @@ def persist_scores(
         [
             pl.lit(data_version).alias("data_version"),
             pl.lit(annotation_version).alias("annotation_version"),
+            pl.lit(run_id, dtype=pl.Utf8).alias("run_id"),
         ]
     )
     out = Path(store_dir) / f"data_version={data_version}"
+    tiers = scored["tier"].unique().sort().to_list()
+    for tier in tiers:
+        existing = _existing_keys(out / f"tier={tier}")
+        if existing is None:
+            continue
+        clash = (
+            scored.filter(pl.col("tier") == tier)
+            .select(["event_id", "group"])
+            .join(existing, on=["event_id", "group"], how="inner")
+        )
+        if clash.height:
+            raise ScoreStoreConflict(
+                f"{clash.height} event(s) are already scored under data_version="
+                f"{data_version!r}, tier={tier!r} in {store_dir}. The store is append-only: "
+                f"score into a new data version to rescore."
+            )
+    name = shard or f"part-{uuid.uuid4().hex[:12]}"
     written = []
-    for tier in scored["tier"].unique().to_list():
+    for tier in tiers:
         d = out / f"tier={tier}"
         d.mkdir(parents=True, exist_ok=True)
-        path = d / f"{shard}.parquet"
+        path = d / f"{name}.parquet"
+        if path.exists():
+            raise ScoreStoreConflict(f"shard {path} already exists; shards are never overwritten")
         scored.filter(pl.col("tier") == tier).write_parquet(path)
         written.append(str(path))
     return ";".join(written)
+
+
+def list_data_versions(store_dir: str) -> List[str]:
+    """Data versions present in a store, sorted."""
+    root = Path(store_dir)
+    if not root.is_dir():
+        return []
+    return sorted(
+        d.name.split("=", 1)[1]
+        for d in root.iterdir()
+        if d.is_dir() and d.name.startswith("data_version=")
+    )
 
 
 def persist_provenance(store_dir: str, *, data_version: str, name: str, payload: dict) -> str:

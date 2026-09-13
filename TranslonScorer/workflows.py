@@ -22,14 +22,18 @@ across chromosomes.
 
 from __future__ import annotations
 
+import hashlib
+from dataclasses import asdict
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Union
+from typing import Dict, List, Optional, Sequence, Tuple, Union
 
+import numpy as np
 import polars as pl
 
 from TranslonScorer.consequential import apply_policy
 from TranslonScorer.events import SpliceContext, build_splice_context, run_extract
 from TranslonScorer.io.store import (
+    list_data_versions,
     persist_provenance,
     persist_scores,
     read_event_overlap,
@@ -402,6 +406,98 @@ def _preflight_registration(
     return result
 
 
+def _run_manifest(
+    provider,
+    events: pl.DataFrame,
+    *,
+    site: str,
+    thr: ScoreThresholds,
+    annotation_version: str,
+    data_version: str,
+) -> Tuple[str, dict]:
+    """(run_id, manifest) for one scoring run — see alignments.provenance.ScoreRunKey."""
+    from TranslonScorer import __version__
+    from TranslonScorer.alignments.provenance import ScoreRunKey, fingerprint_payload
+
+    describe = getattr(provider, "describe", None)
+    coverage = describe() if callable(describe) else {"provider": type(provider).__name__}
+    thresholds = asdict(thr)
+    ids = (
+        np.sort(events["event_id"].cast(pl.UInt64).to_numpy())
+        if events.height
+        else np.zeros(0, dtype=np.uint64)
+    )
+    key = ScoreRunKey(
+        software_version=__version__,
+        method_version=thr.version,
+        thresholds=fingerprint_payload(thresholds),
+        event_set=hashlib.sha256(ids.tobytes()).hexdigest()[:12],
+        coverage_source=fingerprint_payload(coverage),
+        site=site,
+        annotation_version=annotation_version,
+        data_version=data_version,
+    )
+    run_id = key.fingerprint()
+    manifest = {
+        "run_id": run_id,
+        "key": key.as_dict(),
+        "thresholds": thresholds,
+        "coverage_source": coverage,
+        "n_events": events.height,
+    }
+    return run_id, manifest
+
+
+def _persist_with_provenance(
+    scored: pl.DataFrame,
+    provider,
+    events: pl.DataFrame,
+    *,
+    store_dir: str,
+    site: str,
+    thr: ScoreThresholds,
+    annotation_version: str,
+    data_version: str,
+) -> str:
+    """Persist scores stamped with their run_id, and the run manifest beside them."""
+    run_id, manifest = _run_manifest(
+        provider,
+        events,
+        site=site,
+        thr=thr,
+        annotation_version=annotation_version,
+        data_version=data_version,
+    )
+    written = persist_scores(
+        scored,
+        store_dir,
+        data_version=data_version,
+        annotation_version=annotation_version,
+        run_id=run_id,
+    )
+    persist_provenance(store_dir, data_version=data_version, name=f"run-{run_id}", payload=manifest)
+    return written
+
+
+def _resolve_report_version(store_dir: str, data_version: Optional[str]) -> Optional[str]:
+    """The one data version a report is built from. A report never mixes
+    versions: with several in the store, one must be named."""
+    versions = list_data_versions(store_dir)
+    if data_version is not None:
+        if versions and data_version not in versions:
+            raise ValueError(
+                f"data_version {data_version!r} is not in {store_dir} "
+                f"(present: {', '.join(versions)})"
+            )
+        return data_version
+    if len(versions) > 1:
+        raise ValueError(
+            f"{store_dir} holds {len(versions)} data versions ({', '.join(versions)}); pass "
+            f"--data-version: a report never mixes versions"
+        )
+    return versions[0] if versions else None
+
+
 def _score_events_over_provider(
     events: pl.DataFrame,
     provider,
@@ -587,11 +683,15 @@ def score_matrix_workflow(
         map_provider=map_provider,
         overlaps_df=overlaps_df,
     )
-    return persist_scores(
+    return _persist_with_provenance(
         scored,
-        store_dir,
-        data_version=data_version,
+        provider,
+        events,
+        store_dir=store_dir,
+        site=site,
+        thr=thr,
         annotation_version=annotation_version,
+        data_version=data_version,
     )
 
 
@@ -741,11 +841,15 @@ def score_bams_workflow(
         map_provider=map_provider,
         overlaps_df=overlaps_df,
     )
-    return persist_scores(
+    return _persist_with_provenance(
         scored,
-        store_dir,
-        data_version=data_version,
+        provider,
+        events,
+        store_dir=store_dir,
+        site=site,
+        thr=thr,
         annotation_version=annotation_version,
+        data_version=data_version,
     )
 
 
@@ -847,11 +951,15 @@ def score_bigwigs_workflow(
         map_provider=map_provider,
         overlaps_df=overlaps_df,
     )
-    return persist_scores(
+    return _persist_with_provenance(
         scored,
-        store_dir,
-        data_version=data_version,
+        provider,
+        events,
+        store_dir=store_dir,
+        site=site,
+        thr=thr,
         annotation_version=annotation_version,
+        data_version=data_version,
     )
 
 
@@ -890,7 +998,17 @@ def report_workflow(
     ``feature_event`` mapping, composes one row per translon, applies the
     consequentiality policy, writes Parquet, and returns the report.
     """
+    data_version = _resolve_report_version(store_dir, data_version)
     scores = read_scores(store_dir, data_version=data_version, tier=tier)
+    if tier is None and "tier" in scores.columns and scores["tier"].n_unique() > 1:
+        # Several tiers (e.g. aggregate + per-cluster) are different profiles of
+        # the same events; composing them together would double-count.
+        if "aggregate" not in scores["tier"].unique().to_list():
+            raise ValueError(
+                f"scores hold several tiers {sorted(scores['tier'].unique().to_list())}; "
+                f"pass --tier"
+            )
+        scores = scores.filter(pl.col("tier") == "aggregate")
     feature_event = read_feature_event(events_dir)
     report = compose_report(scores, feature_event)
     report = apply_policy(report, policy or ConsequentialityPolicy())

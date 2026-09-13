@@ -2106,9 +2106,16 @@ def score_bigwig_cmd(
     help="Output per-translon report Parquet (with consequentiality columns).",
 )
 @click.option(
-    "--data-version", default=None, help="Restrict to this data_version partition (default: all)."
+    "--data-version",
+    default=None,
+    help="Data version to report on. Required when the store holds more than one: "
+    "a report never mixes versions.",
 )
-@click.option("--tier", default=None, help="Restrict to this tier (default: all).")
+@click.option(
+    "--tier",
+    default=None,
+    help="Tier to report (default: the only tier, or aggregate when there are several).",
+)
 @click.option(
     "--min-tier-confidence",
     type=float,

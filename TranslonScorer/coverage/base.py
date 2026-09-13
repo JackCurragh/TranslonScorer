@@ -32,7 +32,8 @@ down, from a locus with no ribosomes.
 
 from __future__ import annotations
 
-from typing import Dict
+from pathlib import Path
+from typing import Dict, Union
 
 import polars as pl
 
@@ -40,6 +41,17 @@ import polars as pl
 # separates +/- signal; "read_length" means per-read lengths were available
 # (so offsets could be applied); "junctions" means CIGAR-level splice support.
 CAPABILITIES = frozenset({"coverage", "strand", "read_length", "junctions"})
+
+
+def file_identity(path: Union[str, Path]) -> dict:
+    """Path, size and modification time: enough to tell a changed input apart
+    in run provenance without hashing multi-GB files."""
+    p = Path(path)
+    try:
+        st = p.stat()
+    except OSError:
+        return {"path": str(p), "size": None, "mtime": None}
+    return {"path": str(p), "size": st.st_size, "mtime": int(st.st_mtime)}
 
 
 class ProviderReadError(RuntimeError):

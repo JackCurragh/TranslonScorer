@@ -20,6 +20,10 @@ from __future__ import annotations
 import polars as pl
 
 _SUPPORTED = "SUPPORTED"
+_AMBIGUOUS = "AMBIGUOUS"
+_UNSUPPORTED = "UNSUPPORTED"
+# An aspect none of whose events could be tested: never folded into UNSUPPORTED.
+UNTESTABLE = "UNTESTABLE"
 
 # Display order only — aspects not listed here still appear, sorted after these.
 # Membership is discovered from the data, never fixed here, so a new scorer's
@@ -60,7 +64,9 @@ def compose_report(
     -------
     When ``feature_event`` is None: the filtered long-form scores.
     Otherwise: one row per ``feature_id`` with, for **every** aspect present in
-    ``scores``, the columns ``{aspect}_call``, ``{aspect}_metric``,
+    ``scores``, the four-state ``{aspect}_call`` (SUPPORTED | AMBIGUOUS |
+    UNSUPPORTED | UNTESTABLE), its event counts and
+    ``{aspect}_untestable_reason``, ``{aspect}_metric``,
     ``{aspect}_n_reads`` and ``{aspect}_supported_frac`` (plus
     ``{aspect}_map_track_*`` when a mappability track was used, and
     ``{aspect}_confidence`` -- read-weighted mean of the per-event
@@ -80,12 +86,43 @@ def compose_report(
     return _compose_per_translon(df, feature_event, supported_frac_min)
 
 
+def _aspect_state(supported_frac_min: float) -> pl.Expr:
+    """Four-state aspect verdict from its event counts (see _compose_per_translon)."""
+    testable = pl.col("n_testable")
+    return (
+        pl.when(testable == 0)
+        .then(pl.lit(UNTESTABLE))
+        .when(pl.col("n_supported") >= supported_frac_min * testable)
+        .then(pl.lit(_SUPPORTED))
+        .when((pl.col("n_supported") + pl.col("n_ambiguous")) >= supported_frac_min * testable)
+        .then(pl.lit(_AMBIGUOUS))
+        .otherwise(pl.lit(_UNSUPPORTED))
+    )
+
+
 def _compose_per_translon(
     scores: pl.DataFrame,
     feature_event: pl.DataFrame,
     supported_frac_min: float = 0.5,
 ) -> pl.DataFrame:
-    """Join scores onto translon membership and aggregate to one row/translon."""
+    """Join scores onto translon membership and aggregate to one row/translon.
+
+    Each aspect gets one of four states, with the event counts behind it
+    (docs/evidence_architecture.md §32):
+
+      UNTESTABLE   none of the aspect's events could be tested (every call
+                   null); ``{aspect}_untestable_reason`` says why.
+      SUPPORTED    at least ``supported_frac_min`` of its testable events are
+                   SUPPORTED.
+      AMBIGUOUS    not SUPPORTED, but SUPPORTED + AMBIGUOUS events reach it.
+      UNSUPPORTED  otherwise.
+
+    Untestable events never count against an aspect: fractions are over
+    testable events only, and the counts (``n_events``, ``n_testable``,
+    ``n_supported``, ``n_ambiguous``, ``n_unsupported``) are kept so any other
+    rule can be applied later. Events in ``feature_event`` with no score row
+    at all are counted in ``n_events_unscored``.
+    """
     score_cols = [
         "event_id",
         "aspect",
@@ -98,6 +135,7 @@ def _compose_per_translon(
         "cif",
         "n_codons",
         "confidence",
+        "unavailable_reason",
     ]
     have = [c for c in score_cols if c in scores.columns]
     joined = feature_event.select(["feature_id", "event_id"]).join(
@@ -105,34 +143,37 @@ def _compose_per_translon(
     )
     if joined.is_empty():
         return pl.DataFrame(schema={"feature_id": pl.Utf8})
+    if "unavailable_reason" not in joined.columns:
+        joined = joined.with_columns(pl.lit(None, dtype=pl.Utf8).alias("unavailable_reason"))
 
-    has_map_track = "map_track_mean" in joined.columns
+    totals = joined.group_by("feature_id").agg(
+        pl.col("n_reads").sum().alias("total_reads"),
+        pl.col("event_id").n_unique().alias("n_events"),
+        pl.col("aspect").is_null().sum().alias("n_events_unscored"),
+    )
+    scored = joined.filter(pl.col("aspect").is_not_null())
+
+    has_map_track = "map_track_mean" in scored.columns
     map_track_aggs = (
         [
             # Unweighted mean (NOT read-weighted like `metric`): read-weighting
             # would wash out the signal for exactly the zero/low-read events
             # this annotation exists to explain.
             pl.col("map_track_mean").mean().alias("map_track_mean"),
-            # True if ANY contributing event was individually flagged low —
-            # a single spurious/genuine repeat-masked event is worth surfacing.
+            # True if ANY contributing event was individually flagged low.
             pl.col("map_track_low").any().alias("map_track_low"),
         ]
         if has_map_track
         else []
     )
 
-    has_cif = "cif" in joined.columns
+    has_cif = "cif" in scored.columns
     cif_aggs = (
         [
             # Codon-count-weighted, NOT read-weighted like `metric` — CIF's
-            # denominator is codons, not reads, so weighting by reads would
-            # let a short/deep block outvote a long/modest-coverage one even
-            # though CIF's whole unit is per-codon. Still an approximation:
-            # the exact translon-level CIF needs codons concatenated across
-            # blocks in transcript order (crossing the intron), which is the
-            # deferred isoform/transcript-projection work — see
-            # compose_block_detail for the un-collapsed per-block values this
-            # approximates, and scoring_model.md / open_questions.md.
+            # denominator is codons. Still an approximation: the exact
+            # translon-level CIF needs codons concatenated across blocks in
+            # transcript order (see compose_block_detail).
             pl.when(pl.col("n_codons").sum() > 0)
             .then((pl.col("cif") * pl.col("n_codons")).sum() / pl.col("n_codons").sum())
             .otherwise(None)
@@ -142,17 +183,15 @@ def _compose_per_translon(
         else []
     )
 
-    has_confidence = "confidence" in joined.columns
+    has_confidence = "confidence" in scored.columns
+    with_conf = pl.col("confidence").is_not_null()
+    conf_reads = pl.col("n_reads").filter(with_conf).sum()
     confidence_aggs = (
         [
-            # Read-weighted, same convention as `metric` -- §6: a translon's
-            # confidence in an aspect should reflect the events that carry
-            # most of its reads, not be diluted equally by a low-read event.
-            pl.when(pl.col("n_reads").sum() > 0)
-            .then(
-                (pl.col("confidence").fill_null(0.0) * pl.col("n_reads")).sum()
-                / pl.col("n_reads").sum()
-            )
+            # Read-weighted over the events that HAVE a confidence; events whose
+            # lenses could not be evaluated are left out rather than counted as 0.
+            pl.when(conf_reads > 0)
+            .then((pl.col("confidence") * pl.col("n_reads")).filter(with_conf).sum() / conf_reads)
             .otherwise(None)
             .alias("confidence"),
         ]
@@ -160,39 +199,56 @@ def _compose_per_translon(
         else []
     )
 
-    # Per (feature, aspect) aggregates: read-weighted metric, summed reads,
-    # supported fraction, event count, unweighted mappability-track mean,
-    # codon-weighted CIF approximation, read-weighted confidence.
-    per_aspect = joined.group_by(["feature_id", "aspect"]).agg(
-        pl.col("n_reads").sum().alias("n_reads"),
-        (
-            (pl.col("metric") * pl.col("n_reads")).sum()
-            / pl.when(pl.col("n_reads").sum() > 0).then(pl.col("n_reads").sum()).otherwise(None)
-        ).alias("metric"),
-        (pl.col("call") == _SUPPORTED).mean().alias("supported_frac"),
-        pl.len().alias("n_events"),
-        *map_track_aggs,
-        *cif_aggs,
-        *confidence_aggs,
+    untestable_reason = (
+        pl.when(pl.col("call").is_null())
+        .then(pl.col("unavailable_reason").fill_null("insufficient_reads"))
+        .drop_nulls()
+        .mode()
+        .sort()
+        .first()
+        .alias("untestable_reason")
     )
-
-    # Totals across the whole translon (every event, any aspect).
-    totals = joined.group_by("feature_id").agg(
-        pl.col("n_reads").sum().alias("total_reads"),
-        pl.col("event_id").n_unique().alias("n_events"),
+    per_aspect = (
+        scored.group_by(["feature_id", "aspect"])
+        .agg(
+            pl.len().alias("n_events"),
+            pl.col("call").is_not_null().sum().alias("n_testable"),
+            (pl.col("call") == _SUPPORTED).fill_null(False).sum().alias("n_supported"),
+            (pl.col("call") == _AMBIGUOUS).fill_null(False).sum().alias("n_ambiguous"),
+            (pl.col("call") == _UNSUPPORTED).fill_null(False).sum().alias("n_unsupported"),
+            pl.col("n_reads").sum().alias("n_reads"),
+            (
+                (pl.col("metric") * pl.col("n_reads")).sum()
+                / pl.when(pl.col("n_reads").sum() > 0).then(pl.col("n_reads").sum()).otherwise(None)
+            ).alias("metric"),
+            untestable_reason,
+            *map_track_aggs,
+            *cif_aggs,
+            *confidence_aggs,
+        )
+        .with_columns(
+            pl.when(pl.col("n_testable") > 0)
+            .then(pl.col("n_supported") / pl.col("n_testable"))
+            .otherwise(None)
+            .alias("supported_frac"),
+            _aspect_state(supported_frac_min).alias("state"),
+        )
     )
 
     out = totals
     for aspect in _ordered_aspects(per_aspect["aspect"].unique().to_list()):
         select_cols: list = [
             "feature_id",
-            pl.when(pl.col("supported_frac") >= supported_frac_min)
-            .then(pl.lit(_SUPPORTED))
-            .otherwise(pl.lit("UNSUPPORTED"))
-            .alias(f"{aspect}_call"),
+            pl.col("state").alias(f"{aspect}_call"),
             pl.col("metric").alias(f"{aspect}_metric"),
             pl.col("n_reads").alias(f"{aspect}_n_reads"),
             pl.col("supported_frac").alias(f"{aspect}_supported_frac"),
+            pl.col("n_events").alias(f"{aspect}_n_events"),
+            pl.col("n_testable").alias(f"{aspect}_n_testable"),
+            pl.col("n_supported").alias(f"{aspect}_n_supported"),
+            pl.col("n_ambiguous").alias(f"{aspect}_n_ambiguous"),
+            pl.col("n_unsupported").alias(f"{aspect}_n_unsupported"),
+            pl.col("untestable_reason").alias(f"{aspect}_untestable_reason"),
         ]
         if has_map_track:
             select_cols += [
@@ -201,9 +257,6 @@ def _compose_per_translon(
             ]
         if has_confidence:
             select_cols.append(pl.col("confidence").alias(f"{aspect}_confidence"))
-        # CIF only means anything for elongation blocks — other aspects carry
-        # null cif/n_codons throughout, which would just emit an all-null
-        # column; skip it there rather than clutter the report.
         if has_cif and aspect == "elongation":
             select_cols.append(pl.col("cif_approx").alias(f"{aspect}_cif_approx"))
         a = per_aspect.filter(pl.col("aspect") == aspect).select(*select_cols)

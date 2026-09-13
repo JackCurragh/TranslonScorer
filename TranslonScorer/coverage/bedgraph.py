@@ -35,6 +35,7 @@ from typing import Dict, List, Optional, Set, Tuple, Union
 import numpy as np
 import polars as pl
 
+from TranslonScorer.coverage.base import file_identity
 from TranslonScorer.model import Region
 from TranslonScorer.utils.chrom import resolve_chrom
 
@@ -204,6 +205,21 @@ class BedgraphSetProvider:
             for path in paths:
                 names.update(self._index(path).keys())
         return names
+
+    def describe(self) -> dict:
+        """Inputs and settings that identify this coverage source (run provenance)."""
+        files: List[dict] = []
+        for entry in self._bedgraphs:
+            paths = (
+                [v for v in entry.values() if v is not None] if isinstance(entry, dict) else [entry]
+            )
+            files.extend(file_identity(p) for p in paths)
+        return {
+            "provider": "bedgraph",
+            "files": files,
+            "stranded": self._stranded,
+            "sample_names": list(self._sample_names),
+        }
 
     def size_factors(self) -> Dict[str, float]:
         """Return 1.0 per file (external normalisation assumed)."""

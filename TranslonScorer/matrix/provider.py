@@ -25,7 +25,7 @@ from typing import Dict, List, Optional, Set, Tuple, Union
 
 import polars as pl
 
-from TranslonScorer.coverage.base import MAPPABILITY_LEDGER_SCHEMA
+from TranslonScorer.coverage.base import MAPPABILITY_LEDGER_SCHEMA, file_identity
 from TranslonScorer.model import Region
 
 PathLike = Union[str, Path]
@@ -124,6 +124,20 @@ class MatrixProvider:
         from TranslonScorer.matrix.psite_index import available_chroms
 
         return set(available_chroms(self._psite_index_dir))
+
+    def describe(self) -> dict:
+        """Inputs and settings that identify this coverage source (run provenance)."""
+        index = self._psite_index_dir
+        return {
+            "provider": "matrix",
+            "psite_index": str(index),
+            "index_files": [
+                file_identity(index / "samples.parquet"),
+                file_identity(index / "offsets_numeric.parquet"),
+            ],
+            "n_partitions": len(self._dirs),
+            "sample_names": self._sample_names,
+        }
 
     def size_factors(self) -> Dict[str, float]:
         """Per-sample library-size factors (stub: all 1.0 until ledger is built)."""

@@ -13,6 +13,17 @@ from pathlib import Path
 from typing import Any
 
 # ---------------------------------------------------------------------------
+# Fingerprints
+# ---------------------------------------------------------------------------
+
+
+def fingerprint_payload(payload: Any) -> str:
+    """Stable 12-char hex digest of any JSON-serialisable payload."""
+    blob = json.dumps(payload, sort_keys=True, default=str).encode()
+    return hashlib.sha256(blob).hexdigest()[:12]
+
+
+# ---------------------------------------------------------------------------
 # Version key
 # ---------------------------------------------------------------------------
 
@@ -39,8 +50,7 @@ class VersionKey:
 
     def fingerprint(self) -> str:
         """Stable 12-char hex digest of the key, usable in directory names."""
-        blob = json.dumps(self.as_dict(), sort_keys=True).encode()
-        return hashlib.sha256(blob).hexdigest()[:12]
+        return fingerprint_payload(self.as_dict())
 
     def dir_fragment(self) -> str:
         """Human-readable path component for directory naming."""
@@ -50,6 +60,32 @@ class VersionKey:
             f"/source={self.source_data_version}"
             f"/policy={self.multimap_policy}"
         )
+
+
+@dataclass(frozen=True)
+class ScoreRunKey:
+    """Immutable identity of one scoring run: what was scored, against which
+    coverage, by which code and thresholds.
+
+    The ``run_id`` stamped on every score row is this key's fingerprint, so a
+    row always leads back to the full run manifest stored as provenance. A
+    free-text ``data_version`` names a run for people; this key identifies it.
+    """
+
+    software_version: str
+    method_version: str  # ScoreThresholds.version
+    thresholds: str  # fingerprint of every threshold value
+    event_set: str  # fingerprint of the scored event ids
+    coverage_source: str  # fingerprint of the provider's inputs and settings
+    site: str
+    annotation_version: str
+    data_version: str
+
+    def as_dict(self) -> dict[str, str]:
+        return asdict(self)
+
+    def fingerprint(self) -> str:
+        return fingerprint_payload(self.as_dict())
 
 
 def write_meta(root: Path, key: VersionKey, extra: dict[str, Any] | None = None) -> None:

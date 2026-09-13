@@ -26,7 +26,7 @@ from typing import Dict, Iterable, List, Optional, Set, Tuple, Union
 
 import polars as pl
 
-from TranslonScorer.coverage.base import ProviderReadError
+from TranslonScorer.coverage.base import ProviderReadError, file_identity
 from TranslonScorer.model import Region
 from TranslonScorer.utils.chrom import resolve_chrom
 
@@ -241,6 +241,15 @@ class BigwigSetProvider:
             finally:
                 bw.close()
         return names
+
+    def describe(self) -> dict:
+        """Inputs and settings that identify this coverage source (run provenance)."""
+        return {
+            "provider": "bigwig",
+            "files": [file_identity(p) for p in _entry_paths(self._bigwigs)],
+            "stranded": self._stranded,
+            "sample_names": list(self._sample_names),
+        }
 
     def size_factors(self) -> Dict[str, float]:
         """Return 1.0 per bigwig (external normalisation assumed)."""

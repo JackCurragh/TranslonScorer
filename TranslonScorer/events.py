@@ -407,6 +407,9 @@ def write_events(
 ) -> dict:
     """Extract events per chromosome from in-memory blocks/translons and write Parquet.
 
+    Also writes candidate_relationships/ and feature_contention/ (see
+    ``relationships.candidate_relationships``).
+
     Source-agnostic: ``blocks``/``translons`` may come from any feature source
     (GTF/GFF, BED12, FASTA ORFs, the annotation sqlite, …) as long as they carry
     the canonical columns expected by :func:`extract_events`. Writes
@@ -421,10 +424,14 @@ def write_events(
     """
     from pathlib import Path
 
+    from TranslonScorer.relationships import candidate_relationships
+
     out = Path(out_dir)
     (out / "events").mkdir(parents=True, exist_ok=True)
     (out / "feature_event").mkdir(parents=True, exist_ok=True)
     (out / "event_overlap").mkdir(parents=True, exist_ok=True)
+    (out / "candidate_relationships").mkdir(parents=True, exist_ok=True)
+    (out / "feature_contention").mkdir(parents=True, exist_ok=True)
 
     all_chroms = (
         translons["bed_chrom"].drop_nulls().unique().sort().to_list()
@@ -439,7 +446,7 @@ def write_events(
     if context_gtf is not None:
         splice_ctx = build_splice_context(context_gtf)
 
-    n_ev = n_fe = n_ov = 0
+    n_ev = n_fe = n_ov = n_rel = 0
     by_type: dict = {}
     for chrom in all_chroms:
         b = blocks.filter(pl.col("bed_chrom") == chrom)
@@ -457,6 +464,10 @@ def write_events(
         events.write_parquet(out / "events" / f"{safe}.parquet")
         fe.write_parquet(out / "feature_event" / f"{safe}.parquet")
         overlap.write_parquet(out / "event_overlap" / f"{safe}.parquet")
+        relationships, contention = candidate_relationships(events, fe)
+        relationships.write_parquet(out / "candidate_relationships" / f"{safe}.parquet")
+        contention.write_parquet(out / "feature_contention" / f"{safe}.parquet")
+        n_rel += relationships.height
         n_ev += events.height
         n_fe += fe.height
         n_ov += overlap.height
@@ -466,6 +477,7 @@ def write_events(
         "events": n_ev,
         "feature_event": n_fe,
         "event_overlap": n_ov,
+        "candidate_relationships": n_rel,
         "by_type": by_type,
         "chroms": len(all_chroms),
     }
@@ -486,10 +498,14 @@ def run_extract(
     import sqlite3
     from pathlib import Path
 
+    from TranslonScorer.relationships import candidate_relationships
+
     out = Path(out_dir)
     (out / "events").mkdir(parents=True, exist_ok=True)
     (out / "feature_event").mkdir(parents=True, exist_ok=True)
     (out / "event_overlap").mkdir(parents=True, exist_ok=True)
+    (out / "candidate_relationships").mkdir(parents=True, exist_ok=True)
+    (out / "feature_contention").mkdir(parents=True, exist_ok=True)
 
     con = sqlite3.connect(sqlite_path)
     all_chroms = [
@@ -504,7 +520,7 @@ def run_extract(
     else:
         chroms = all_chroms
 
-    n_ev = n_fe = n_ov = 0
+    n_ev = n_fe = n_ov = n_rel = 0
     by_type: dict = {}
     for chrom in chroms:
         blocks = pl.read_database(
@@ -526,6 +542,10 @@ def run_extract(
         events.write_parquet(out / "events" / f"{safe}.parquet")
         fe.write_parquet(out / "feature_event" / f"{safe}.parquet")
         overlap.write_parquet(out / "event_overlap" / f"{safe}.parquet")
+        relationships, contention = candidate_relationships(events, fe)
+        relationships.write_parquet(out / "candidate_relationships" / f"{safe}.parquet")
+        contention.write_parquet(out / "feature_contention" / f"{safe}.parquet")
+        n_rel += relationships.height
         n_ev += events.height
         n_fe += fe.height
         n_ov += overlap.height
@@ -536,6 +556,7 @@ def run_extract(
         "events": n_ev,
         "feature_event": n_fe,
         "event_overlap": n_ov,
+        "candidate_relationships": n_rel,
         "by_type": by_type,
         "chroms": len(chroms),
     }
@@ -546,44 +567,54 @@ def run_extract(
 # ---------------------------------------------------------------------------
 
 
-def _contention(elong: pl.DataFrame) -> pl.DataFrame:
-    """Elongation events that overlap another in a DIFFERENT reading-frame
-    register → convoluted signal. Returns (event_id, other_event_id,
-    overlap_start, overlap_end). Sweep-line per (chrom, strand)."""
+def event_overlaps(elong: pl.DataFrame) -> pl.DataFrame:
+    """Every pair of elongation events on the same chrom/strand whose spans
+    overlap, once per pair, with the overlap interval and whether the two share
+    a reading-frame register (``phase``). Sweep-line per (chrom, strand).
+
+    Shared by scoring contention (other-frame pairs, see :func:`_contention`)
+    and candidate relationships (both kinds, see ``relationships.py``).
+    """
+    schema = {
+        "event_id": pl.UInt64,
+        "other_event_id": pl.UInt64,
+        "overlap_start": pl.Int64,
+        "overlap_end": pl.Int64,
+        "same_frame": pl.Boolean,
+    }
     if elong.is_empty():
-        return pl.DataFrame(
-            schema={
-                "event_id": pl.UInt64,
-                "other_event_id": pl.UInt64,
-                "overlap_start": pl.Int64,
-                "overlap_end": pl.Int64,
-            }
-        )
-    e = elong.with_columns(pl.col("phase").alias("reg"))
+        return pl.DataFrame(schema=schema)
     rows = []
-    for (_chrom, _strand), grp in e.group_by(["chrom", "strand"]):
-        recs = grp.select(["event_id", "start", "end", "reg"]).sort("start").rows()
+    for (_chrom, _strand), grp in elong.group_by(["chrom", "strand"]):
+        recs = grp.select(["event_id", "start", "end", "phase"]).sort("start").rows()
         active: list = []
         for eid, s, en, reg in recs:
             active = [a for a in active if a[0] > s]
             for aend, aid, astart, areg in active:
-                if areg != reg:
-                    os, oe = max(s, astart), min(en, aend)
-                    if oe > os:
-                        rows.append((eid, aid, os, oe))
-                        rows.append((aid, eid, os, oe))
+                os, oe = max(s, astart), min(en, aend)
+                if oe > os:
+                    rows.append((aid, eid, os, oe, areg == reg))
             active.append((en, eid, s, reg))
     if not rows:
-        return pl.DataFrame(
-            schema={
-                "event_id": pl.UInt64,
-                "other_event_id": pl.UInt64,
-                "overlap_start": pl.Int64,
-                "overlap_end": pl.Int64,
-            }
-        )
-    return pl.DataFrame(
-        rows, schema=["event_id", "other_event_id", "overlap_start", "overlap_end"], orient="row"
+        return pl.DataFrame(schema=schema)
+    return pl.DataFrame(rows, schema=schema, orient="row")
+
+
+def _contention(elong: pl.DataFrame) -> pl.DataFrame:
+    """Elongation events that overlap another in a DIFFERENT reading-frame
+    register → convoluted signal. Returns (event_id, other_event_id,
+    overlap_start, overlap_end), both directions of every pair."""
+    other = event_overlaps(elong).filter(~pl.col("same_frame"))
+    cols = ["overlap_start", "overlap_end"]
+    return pl.concat(
+        [
+            other.select("event_id", "other_event_id", *cols),
+            other.select(
+                pl.col("other_event_id").alias("event_id"),
+                pl.col("event_id").alias("other_event_id"),
+                *cols,
+            ),
+        ]
     )
 
 

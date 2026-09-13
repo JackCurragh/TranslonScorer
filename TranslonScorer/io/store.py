@@ -178,6 +178,16 @@ def read_feature_event(feature_event_dir: str) -> pl.DataFrame:
     return _read_event_subdir(feature_event_dir, "feature_event")
 
 
+def read_candidate_relationships(events_dir: str) -> pl.DataFrame:
+    """Read candidate_relationships/ (see relationships.candidate_relationships)."""
+    return _read_event_subdir(events_dir, "candidate_relationships")
+
+
+def read_feature_contention(events_dir: str) -> pl.DataFrame:
+    """Read feature_contention/ (see relationships.candidate_relationships)."""
+    return _read_event_subdir(events_dir, "feature_contention")
+
+
 def read_event_overlap(event_overlap_dir: str) -> pl.DataFrame:
     """Read event_overlap Parquet (event_overlap/, one file per chrom).
 

@@ -1708,6 +1708,27 @@ def build_matrix_cache_cmd(matrix_dir, n_workers):
         "map_track_low, surfaced in the report — never affects eligibility/call."
     ),
 )
+@click.option(
+    "--calibration-gtf",
+    "calibration_gtf",
+    default=None,
+    help=(
+        "Annotated GTF used ONLY to check the input's frame registration before "
+        "scoring (its CDS are calibration input, never scoring context). Without it "
+        "the check uses the longest candidate elongation events."
+    ),
+)
+@click.option(
+    "--registration",
+    type=click.Choice(["enforce", "warn", "skip"]),
+    default="enforce",
+    show_default=True,
+    help=(
+        "Frame-registration pre-flight: 'enforce' stops when the coverage is periodic "
+        "in the wrong frame (e.g. a 1-nt P-site slip); 'warn' records it and scores "
+        "anyway; 'skip' does not check. The result is stored as provenance."
+    ),
+)
 def score_matrix_cmd(
     events_dir,
     matrix_dir,
@@ -1721,6 +1742,8 @@ def score_matrix_cmd(
     psite_index_dir,
     context_gtf,
     mappability_bigwig,
+    calibration_gtf,
+    registration,
 ):
     """Score extracted events against the sparse annotation-scale matrix.
 
@@ -1756,6 +1779,8 @@ def score_matrix_cmd(
         n_workers=n_workers,
         context_gtf=context_gtf,
         mappability_bigwig=mappability_bigwig,
+        calibration_gtf=calibration_gtf,
+        registration=registration,
     )
     log_info(f"Scores written: {written or '(no events scored)'}")
 
@@ -1841,6 +1866,27 @@ def score_matrix_cmd(
         "map_track_low, surfaced in the report — never affects eligibility/call."
     ),
 )
+@click.option(
+    "--calibration-gtf",
+    "calibration_gtf",
+    default=None,
+    help=(
+        "Annotated GTF used ONLY to check the input's frame registration before "
+        "scoring (its CDS are calibration input, never scoring context). Without it "
+        "the check uses the longest candidate elongation events."
+    ),
+)
+@click.option(
+    "--registration",
+    type=click.Choice(["enforce", "warn", "skip"]),
+    default="enforce",
+    show_default=True,
+    help=(
+        "Frame-registration pre-flight: 'enforce' stops when the coverage is periodic "
+        "in the wrong frame (e.g. a 1-nt P-site slip); 'warn' records it and scores "
+        "anyway; 'skip' does not check. The result is stored as provenance."
+    ),
+)
 def score_bams_cmd(
     events_dir,
     bams,
@@ -1857,6 +1903,8 @@ def score_bams_cmd(
     annotation,
     context_gtf,
     mappability_bigwig,
+    calibration_gtf,
+    registration,
 ):
     """Score extracted events against 1-20 genome- or transcriptome-aligned BAMs."""
     setup_logging()
@@ -1889,6 +1937,8 @@ def score_bams_cmd(
         exon_df=exon_df,
         context_gtf=context_gtf,
         mappability_bigwig=mappability_bigwig,
+        calibration_gtf=calibration_gtf,
+        registration=registration,
     )
     log_info(f"Scores written: {written or '(no events scored)'}")
 
@@ -1948,6 +1998,27 @@ def score_bams_cmd(
         "always-unstranded track)."
     ),
 )
+@click.option(
+    "--calibration-gtf",
+    "calibration_gtf",
+    default=None,
+    help=(
+        "Annotated GTF used ONLY to check the input's frame registration before "
+        "scoring (its CDS are calibration input, never scoring context). Without it "
+        "the check uses the longest candidate elongation events."
+    ),
+)
+@click.option(
+    "--registration",
+    type=click.Choice(["enforce", "warn", "skip"]),
+    default="enforce",
+    show_default=True,
+    help=(
+        "Frame-registration pre-flight: 'enforce' stops when the coverage is periodic "
+        "in the wrong frame (e.g. a 1-nt P-site slip); 'warn' records it and scores "
+        "anyway; 'skip' does not check. The result is stored as provenance."
+    ),
+)
 def score_bigwig_cmd(
     events_dir,
     bigwigs,
@@ -1959,6 +2030,8 @@ def score_bigwig_cmd(
     sample_names,
     context_gtf,
     mappability_bigwig,
+    calibration_gtf,
+    registration,
 ):
     """Score extracted events against 1-N genomic bigwig coverage tracks.
 
@@ -2002,6 +2075,8 @@ def score_bigwig_cmd(
         stranded=stranded,
         context_gtf=context_gtf,
         mappability_bigwig=mappability_bigwig,
+        calibration_gtf=calibration_gtf,
+        registration=registration,
     )
     log_info(f"Scores written: {written or '(no events scored)'}")
 
@@ -2282,6 +2357,27 @@ def consequential_cmd(
         "offsets (see --offset-method)."
     ),
 )
+@click.option(
+    "--calibration-gtf",
+    "calibration_gtf",
+    default=None,
+    help=(
+        "Annotated GTF used ONLY to check the input's frame registration before "
+        "scoring (its CDS are calibration input, never scoring context). Without it "
+        "the check uses the longest candidate elongation events."
+    ),
+)
+@click.option(
+    "--registration",
+    type=click.Choice(["enforce", "warn", "skip"]),
+    default="enforce",
+    show_default=True,
+    help=(
+        "Frame-registration pre-flight: 'enforce' stops when the coverage is periodic "
+        "in the wrong frame (e.g. a 1-nt P-site slip); 'warn' records it and scores "
+        "anyway; 'skip' does not check. The result is stored as provenance."
+    ),
+)
 def pipeline_cmd(
     out_dir,
     gtf_path,
@@ -2314,6 +2410,8 @@ def pipeline_cmd(
     context_flank,
     mappability_bigwig,
     psite_index_dir,
+    calibration_gtf,
+    registration,
 ):
     """One-shot event-scoring run: extract-events → score → report.
 
@@ -2398,6 +2496,8 @@ def pipeline_cmd(
         context_gtf=context_gtf,
         context_flank=context_flank,
         mappability_bigwig=mappability_bigwig,
+        calibration_gtf=calibration_gtf,
+        registration=registration,
         psite_index_dir=psite_index_dir,
         # feature source forwarded to extract-events
         sqlite_path=sqlite_path or None,

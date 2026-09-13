@@ -30,6 +30,7 @@ import polars as pl
 from TranslonScorer.consequential import apply_policy
 from TranslonScorer.events import SpliceContext, build_splice_context, run_extract
 from TranslonScorer.io.store import (
+    persist_provenance,
     persist_scores,
     read_event_overlap,
     read_events,
@@ -50,7 +51,7 @@ from TranslonScorer.scoring.evidence import (
 )
 from TranslonScorer.scoring.run import DEFAULT_THRESHOLDS, score_events
 from TranslonScorer.utils.chrom import resolve_chrom
-from TranslonScorer.utils.logging import log_warning
+from TranslonScorer.utils.logging import log_info, log_warning
 
 # ---------------------------------------------------------------------------
 # extract-events
@@ -335,6 +336,72 @@ def _overlaps_df_for_scoring(events_dir: str, events: pl.DataFrame) -> Optional[
     return overlap.join(phase_map, left_on="other_event_id", right_on="event_id", how="inner")
 
 
+def _preflight_registration(
+    provider,
+    events: pl.DataFrame,
+    *,
+    site: str,
+    calibration_gtf: Optional[str],
+    mode: str,
+    store_dir: str,
+    data_version: str,
+) -> Optional[dict]:
+    """Frame-registration pre-flight (coverage/registration.py) before scoring.
+
+    ``mode``: "enforce" raises RegistrationError when the coverage is clearly
+    periodic in the wrong frame; "warn" records the failure and scores anyway;
+    "skip" does not check. The result is written to the store as provenance in
+    every mode, so a scored run always says whether its frames were checked.
+
+    Reference: the annotated CDS of ``calibration_gtf`` (calibration input only,
+    never scoring context) when given, else the longest candidate elongation
+    events (docs/evidence_architecture.md §36).
+    """
+    if mode not in {"enforce", "warn", "skip"}:
+        raise ValueError(f"registration mode must be enforce, warn or skip; got {mode!r}")
+    if mode == "skip":
+        persist_provenance(
+            store_dir, data_version=data_version, name="registration", payload={"status": "skipped"}
+        )
+        return None
+    from TranslonScorer.coverage.registration import (
+        RegistrationError,
+        check_registration,
+        reference_blocks_from_events,
+        reference_blocks_from_gtf,
+    )
+
+    if calibration_gtf:
+        blocks, reference = reference_blocks_from_gtf(calibration_gtf), "annotated_cds"
+    else:
+        blocks, reference = reference_blocks_from_events(events), "candidate_events"
+    result = check_registration(provider, blocks, site=site, reference=reference)
+    persist_provenance(store_dir, data_version=data_version, name="registration", payload=result)
+    detail = "; ".join(
+        f"{strand} strand: best shift {v.get('best_shift', '-')}, "
+        f"{v['n_informative']} informative blocks"
+        for strand, v in result["strands"].items()
+    )
+    if result["status"] == "fail":
+        message = (
+            f"frame registration check failed against {reference} ({detail}). The coverage "
+            f"is periodic in a frame the reference does not predict, so every frame-resolved "
+            f"score would be wrong. Check the P-site offsets or how the track was generated; "
+            f"pass --registration warn to score anyway."
+        )
+        if mode == "enforce":
+            raise RegistrationError(message)
+        log_warning(message)
+    elif result["status"] == "inconclusive":
+        log_warning(
+            f"frame registration check inconclusive against {reference} ({detail}); "
+            f"scoring proceeds unchecked"
+        )
+    else:
+        log_info(f"frame registration check passed against {reference} ({detail})")
+    return result
+
+
 def _score_events_over_provider(
     events: pl.DataFrame,
     provider,
@@ -457,6 +524,8 @@ def score_matrix_workflow(
     thr: ScoreThresholds = DEFAULT_THRESHOLDS,
     context_gtf: Optional[str] = None,
     mappability_bigwig: Optional[str] = None,
+    calibration_gtf: Optional[str] = None,
+    registration: str = "enforce",
 ) -> str:
     """Score events against the sparse annotation-scale matrix; persist results.
 
@@ -498,6 +567,15 @@ def score_matrix_workflow(
     )
     splice_context = build_splice_context(context_gtf) if context_gtf else None
     map_provider = BigwigSetProvider([mappability_bigwig]) if mappability_bigwig else None
+    _preflight_registration(
+        provider,
+        events,
+        site=site,
+        calibration_gtf=calibration_gtf,
+        mode=registration,
+        store_dir=store_dir,
+        data_version=data_version,
+    )
     scored = _score_events_over_provider(
         events,
         provider,
@@ -540,6 +618,8 @@ def score_bams_workflow(
     thr: ScoreThresholds = DEFAULT_THRESHOLDS,
     context_gtf: Optional[str] = None,
     mappability_bigwig: Optional[str] = None,
+    calibration_gtf: Optional[str] = None,
+    registration: str = "enforce",
 ) -> str:
     """Score events against a set of genome- (or transcriptome-) aligned BAMs.
 
@@ -593,6 +673,15 @@ def score_bams_workflow(
     )
     splice_context = build_splice_context(context_gtf) if context_gtf else None
     map_provider = BigwigSetProvider([mappability_bigwig]) if mappability_bigwig else None
+    _preflight_registration(
+        provider,
+        events,
+        site=site,
+        calibration_gtf=calibration_gtf,
+        mode=registration,
+        store_dir=store_dir,
+        data_version=data_version,
+    )
     scored = _score_events_over_provider(
         events,
         provider,
@@ -655,6 +744,8 @@ def score_bigwigs_workflow(
     thr: ScoreThresholds = DEFAULT_THRESHOLDS,
     context_gtf: Optional[str] = None,
     mappability_bigwig: Optional[str] = None,
+    calibration_gtf: Optional[str] = None,
+    registration: str = "enforce",
 ) -> str:
     """Score events against 1-N genomic bigwig coverage tracks.
 
@@ -688,6 +779,15 @@ def score_bigwigs_workflow(
     )
     splice_context = build_splice_context(context_gtf) if context_gtf else None
     map_provider = BigwigSetProvider([mappability_bigwig]) if mappability_bigwig else None
+    _preflight_registration(
+        provider,
+        events,
+        site=site,
+        calibration_gtf=calibration_gtf,
+        mode=registration,
+        store_dir=store_dir,
+        data_version=data_version,
+    )
     scored = _score_events_over_provider(
         events,
         provider,
@@ -777,6 +877,8 @@ def pipeline_workflow(
     context_flank: int = 200,
     mappability_bigwig: Optional[str] = None,
     psite_index_dir: Optional[str] = None,
+    calibration_gtf: Optional[str] = None,
+    registration: str = "enforce",
     # feature source for extract-events (exactly one; forwarded verbatim)
     **source_kwargs,
 ) -> Dict[str, str]:
@@ -841,6 +943,8 @@ def pipeline_workflow(
             context_gtf=context_gtf,
             mappability_bigwig=mappability_bigwig,
             psite_index_dir=psite_index_dir,
+            calibration_gtf=calibration_gtf,
+            registration=registration,
         )
     elif bigwigs:
         score_bigwigs_workflow(
@@ -854,6 +958,8 @@ def pipeline_workflow(
             annotation_version=annotation_version,
             context_gtf=context_gtf,
             mappability_bigwig=mappability_bigwig,
+            calibration_gtf=calibration_gtf,
+            registration=registration,
         )
     else:
         score_bams_workflow(
@@ -870,6 +976,8 @@ def pipeline_workflow(
             mappability_bigwig=mappability_bigwig,
             context_gtf=context_gtf,
             exon_df=exon_df,
+            calibration_gtf=calibration_gtf,
+            registration=registration,
         )
     report_workflow(
         store_dir,

@@ -5,6 +5,7 @@ Append-only, partitioned by data_version / tier.  Pure I/O: no computation.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Optional
 
@@ -41,6 +42,17 @@ def persist_scores(
         scored.filter(pl.col("tier") == tier).write_parquet(path)
         written.append(str(path))
     return ";".join(written)
+
+
+def persist_provenance(store_dir: str, *, data_version: str, name: str, payload: dict) -> str:
+    """Write one provenance record (e.g. the registration check) as JSON beside
+    the scores it describes: ``<store>/data_version=<v>/provenance/<name>.json``.
+    Returns the path written."""
+    d = Path(store_dir) / f"data_version={data_version}" / "provenance"
+    d.mkdir(parents=True, exist_ok=True)
+    path = d / f"{name}.json"
+    path.write_text(json.dumps(payload, indent=2, sort_keys=True, default=str) + "\n")
+    return str(path)
 
 
 def read_scores(

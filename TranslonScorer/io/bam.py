@@ -35,6 +35,23 @@ def parse_read_id(qname: str) -> Optional[int]:
 
 
 # ---------------------------------------------------------------------------
+# Mapping uniqueness
+# ---------------------------------------------------------------------------
+
+
+def is_unique(rec) -> bool:
+    """Uniquely-mapped read. Prefer the NH tag (NH==1); fall back to STAR's
+    unique MAPQ of 255 when NH is absent. (MAPQ==0 alone is wrong: STAR gives
+    multimappers MAPQ 3/1/0, so it keeps 2–4-locus multimappers.)"""
+    try:
+        if rec.has_tag("NH"):
+            return int(rec.get_tag("NH")) == 1
+    except (KeyError, ValueError):
+        pass
+    return rec.mapping_quality == 255
+
+
+# ---------------------------------------------------------------------------
 # CIGAR helpers
 # ---------------------------------------------------------------------------
 

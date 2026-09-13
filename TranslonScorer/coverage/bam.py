@@ -27,13 +27,13 @@ import polars as pl
 
 from TranslonScorer.coverage.base import MAPPABILITY_LEDGER_SCHEMA
 from TranslonScorer.coverage.psite_profile import site_position
+from TranslonScorer.io.bam import is_unique
+from TranslonScorer.io.junctions import JunctionReadPolicy, junction_reads
 from TranslonScorer.model import OffsetParams, Region
 from TranslonScorer.offsets import global_offsets, make_offset_table, metagene_offsets
 from TranslonScorer.utils.chrom import resolve_chrom
 
 PathLike = Union[str, Path]
-
-_JUNC_OVERHANG = 6  # min flanking aligned length for confident junction span
 
 
 class BamSetProvider:
@@ -159,7 +159,7 @@ class BamSetProvider:
                 for rec in bam.fetch(fc, max(0, spos - win), spos + win):
                     if rec.is_unmapped or rec.is_secondary or rec.is_supplementary:
                         continue
-                    if self._multimap == "unique" and not _is_unique(rec):
+                    if self._multimap == "unique" and not is_unique(rec):
                         continue
                     length = rec.query_length or 0
                     if length == 0 or rec.reference_end is None:
@@ -237,7 +237,7 @@ class BamSetProvider:
                         for rec in bam.fetch(chrom, region.start, region.end):
                             if rec.is_unmapped or rec.is_secondary or rec.is_supplementary:
                                 continue
-                            if self._multimap == "unique" and not _is_unique(rec):
+                            if self._multimap == "unique" and not is_unique(rec):
                                 continue
                             length = rec.query_length or 0
                             if length == 0 or rec.reference_end is None:
@@ -367,10 +367,13 @@ class BamSetProvider:
         *,
         by_sample: bool = False,
     ) -> pl.DataFrame:
-        """Count reads spanning each junction via CIGAR block inspection.
+        """Count junction reads per event with the shared classifier.
 
         junctions: (chrom, donor_pos, acceptor_pos, strand_int, junction_id)
-        Reads are classified as span_conf, span_short, or unspliced.
+        Reads are classified as span_conf, span_short, or unspliced by
+        ``io.junctions`` — the same rules the matrix path uses. Only reads on
+        the junction's strand count, and multimappers follow this provider's
+        ``multimap`` policy.
         """
         try:
             import pysam
@@ -384,6 +387,7 @@ class BamSetProvider:
         if by_sample:
             out_schema["sample_id"] = pl.Utf8
 
+        policy = JunctionReadPolicy(multimap=self._multimap)
         rows: List[dict] = []
         for bam_path, sample_id in zip(self._bams, self._sample_names):
             try:
@@ -393,31 +397,11 @@ class BamSetProvider:
                         fc = resolve_chrom(chrom, refs)
                         if fc is None:
                             continue
-                        for rec in bam.fetch(fc, max(0, donor - 1), donor + 1):
-                            if rec.is_unmapped or rec.is_secondary:
-                                continue
-                            blocks = rec.get_blocks()
-                            kind = None
-                            for i in range(len(blocks) - 1):
-                                if blocks[i][1] == donor and blocks[i + 1][0] == acceptor:
-                                    overhang = min(
-                                        blocks[i][1] - blocks[i][0],
-                                        blocks[i + 1][1] - blocks[i + 1][0],
-                                    )
-                                    kind = (
-                                        "span_conf" if overhang >= _JUNC_OVERHANG else "span_short"
-                                    )
-                                    break
-                            if kind is None:
-                                for bs, be in blocks:
-                                    if bs <= donor - 1 and be >= donor + 1:
-                                        kind = "unspliced"
-                                        break
-                            if kind is not None:
-                                row = {"junction_id": int(junc_id), "kind": kind, "count": 1.0}
-                                if by_sample:
-                                    row["sample_id"] = sample_id
-                                rows.append(row)
+                        for _rec, kind in junction_reads(bam, fc, donor, acceptor, strand, policy):
+                            row = {"junction_id": int(junc_id), "kind": kind, "count": 1.0}
+                            if by_sample:
+                                row["sample_id"] = sample_id
+                            rows.append(row)
             except (OSError, ValueError):
                 continue
 
@@ -464,15 +448,3 @@ def _junction_rows_to_df(rows: List[dict], out_schema: dict, by_sample: bool) ->
         },
         schema=out_schema,
     )
-
-
-def _is_unique(rec) -> bool:
-    """Uniquely-mapped read. Prefer the NH tag (NH==1); fall back to STAR's
-    unique MAPQ of 255 when NH is absent. (MAPQ==0 alone is wrong: STAR gives
-    multimappers MAPQ 3/1/0, so it keeps 2–4-locus multimappers.)"""
-    try:
-        if rec.has_tag("NH"):
-            return int(rec.get_tag("NH")) == 1
-    except (KeyError, ValueError):
-        pass
-    return rec.mapping_quality == 255

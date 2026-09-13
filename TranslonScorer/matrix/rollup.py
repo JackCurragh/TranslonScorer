@@ -47,6 +47,7 @@ import pysam
 from TranslonScorer.io.matrix import require_bam
 from TranslonScorer.utils.narrow import as_int
 
+from ..io.junctions import JunctionReadPolicy, junction_reads
 from ..utils.chrom import resolve_chrom
 from ..utils.logging import log_info
 from .qc import (
@@ -1083,9 +1084,6 @@ def region_coverage(
     return pl.concat(parts).group_by(keys).agg(pl.col("count").sum().alias("count")).sort("pos")
 
 
-_JUNC_OVERHANG = 6  # min flanking aligned length on BOTH sides → confident span
-
-
 def _junc_worker_init(junctions, bam_refs, sample_map, group_level, cluster_labels) -> None:
     _PCTX.update(
         junctions=junctions,
@@ -1107,37 +1105,25 @@ def _junc_worker(pdir_str: str) -> bytes:
         empty.write_ipc(b)
         return b.getvalue()
     bam_refs = _PCTX["bam_refs"]
-    # Classify reads at each donor: span_conf (intron matches, overhang≥6 both
-    # sides), span_short (matches but short overhang → ambiguous mapping),
-    # unspliced (aligned straight through the donor → intron retention).
+    # Classification and read eligibility come from io.junctions, shared with
+    # the BAM provider. Partition BAMs hold sequence-collapsed reads ("unique"
+    # means unique sequence, not uniquely mapped) and the matrix coverage path
+    # does not filter multimappers, so junction counting here keeps them too:
+    # within a provider, junction and coverage evidence follow one policy.
+    policy = JunctionReadPolicy(multimap="all")
     rid, jid, kind = [], [], []
     with pysam.AlignmentFile(str(bam), "rb") as bf:
         for chrom, donor, acceptor, strand, jjid in _PCTX["junctions"]:
             fc = resolve_chrom(chrom, bam_refs)
             if fc is None:
                 continue
-            for rec in bf.fetch(fc, max(0, donor), donor + 1):
-                if rec.is_unmapped:
-                    continue
+            for rec, k in junction_reads(bf, fc, donor, acceptor, strand, policy):
                 r = _parse_read_id(rec.query_name)
                 if r is None:
                     continue
-                blocks = rec.get_blocks()
-                k = None
-                for i in range(len(blocks) - 1):
-                    if blocks[i][1] == donor and blocks[i + 1][0] == acceptor:
-                        oh = min(blocks[i][1] - blocks[i][0], blocks[i + 1][1] - blocks[i + 1][0])
-                        k = "span_conf" if oh >= _JUNC_OVERHANG else "span_short"
-                        break
-                if k is None:  # aligned straight through the donor (no intron there)?
-                    for bs, be in blocks:
-                        if bs <= donor - 1 and be >= donor + 1:
-                            k = "unspliced"
-                            break
-                if k is not None:
-                    rid.append(r)
-                    jid.append(jjid)
-                    kind.append(k)
+                rid.append(r)
+                jid.append(jjid)
+                kind.append(k)
     if not rid:
         b = io.BytesIO()
         empty.write_ipc(b)

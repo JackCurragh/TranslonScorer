@@ -31,6 +31,11 @@ class OffsetParams:
     method: str = "metagene"  # "metagene" | "file" | "global"
     global_offset: int = 12  # used when method == "global" (P-site)
     offsets_file: Optional[str] = None
+    # Per-read-length QC (docs/evidence_architecture.md §4.8): a length is kept
+    # only if this fraction of its reads land in frame over the reference blocks.
+    min_length_frame_fraction: float = 0.5
+    min_length_reads: int = 100  # reads per length needed to calibrate or judge it
+    max_calibration_blocks: int = 500  # longest reference blocks used
 
 
 # ---------------------------------------------------------------------------

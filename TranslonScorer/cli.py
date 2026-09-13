@@ -1808,9 +1808,16 @@ def score_matrix_cmd(
 @click.option(
     "--offset-method",
     type=click.Choice(["global", "file", "metagene"]),
-    default="global",
+    default="metagene",
     show_default=True,
-    help="P-site offset calibration method.",
+    help=(
+        "P-site offsets per read length. metagene (default): from read 5' ends around "
+        "the annotated start codons of --calibration-gtf, or without it the offset that "
+        "puts the most reads in frame over the longest candidate blocks; lengths whose "
+        "reads do not land in frame are dropped. file: a read_length,offset CSV. "
+        "global: one flat --global-offset for every length (degrades frame-resolved "
+        "evidence). Offsets and per-length QC are stored as provenance."
+    ),
 )
 @click.option(
     "--global-offset",
@@ -2272,9 +2279,16 @@ def consequential_cmd(
 @click.option(
     "--offset-method",
     type=click.Choice(["global", "file", "metagene"]),
-    default="global",
+    default="metagene",
     show_default=True,
-    help="P-site offset method (BAM mode).",
+    help=(
+        "P-site offsets per read length. metagene (default): from read 5' ends around "
+        "the annotated start codons of --calibration-gtf, or without it the offset that "
+        "puts the most reads in frame over the longest candidate blocks; lengths whose "
+        "reads do not land in frame are dropped. file: a read_length,offset CSV. "
+        "global: one flat --global-offset for every length (degrades frame-resolved "
+        "evidence). Offsets and per-length QC are stored as provenance."
+    ),
 )
 @click.option(
     "--global-offset",

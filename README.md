@@ -98,7 +98,7 @@ translonscorer pipeline \
   --gtf annotation.gtf --feature-type CDS \
   --bam sampleA.bam --bam sampleB.bam \
   --out-dir results/ \
-  --offset-method global --global-offset 12
+  --calibration-gtf annotation.gtf
 
 # results/report.parquet now has one row per translon with per-aspect calls
 ```
@@ -198,8 +198,10 @@ translonscorer consequential --report run/report.parquet \
     --out run/strict.parquet --min-tier-confidence 1.0
 ```
 
-Key options: `--offset-method {global,file,metagene}` and `--global-offset` /
-`--offsets-file` control P-site offsets (BAM mode); `--site {A,P}` picks the
+Key options: `--offset-method {metagene,file,global}` (default metagene, with
+`--calibration-gtf` as the annotated reference), `--global-offset` and
+`--offsets-file` control P-site offsets (BAM mode); `--registration
+{enforce,warn,skip}` controls the frame-registration pre-flight; `--site {A,P}` picks the
 queried site; `--multimap unique` keeps only unique mappers; `--min-tier-confidence`
 and `--min-expression-percentile` set the consequentiality floors.
 

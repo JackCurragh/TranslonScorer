@@ -60,7 +60,7 @@ from ..io.matrix import (
     require_bam,
 )
 from ..utils.chrom import resolve_chrom
-from ..utils.logging import log_info, log_warning
+from ..utils.logging import log_info
 from .qc import _bam_chroms, _build_frame_intervals, fast_reads_qc
 
 # ---------------------------------------------------------------------------
@@ -295,6 +295,15 @@ def _build_worker_init(frame_ivs, bam_refs, sample_map, offset_lookup) -> None:
     )
 
 
+def _calibrated_offsets(sample_ids, lengths, lookup: Dict[Tuple[int, int], int]):
+    """Offsets for reads whose (sample, length) has a calibrated offset, and the
+    mask of those reads. Reads without one are excluded, not defaulted."""
+    found = [lookup.get((int(s), int(ln))) for s, ln in zip(sample_ids, lengths)]
+    keep = np.array([o is not None for o in found], dtype=bool)
+    offsets = np.array([o for o in found if o is not None], dtype=np.int32)
+    return offsets, keep
+
+
 def _build_worker(pdir_str: str) -> bytes:
     """Scan one partition → IPC bytes of (chrom, p_site, strand, length, sample_id, count)."""
     from collections import defaultdict
@@ -315,7 +324,6 @@ def _build_worker(pdir_str: str) -> bytes:
     bam_refs = _BCTX["bam_refs"]
     sample_map: pl.DataFrame = _BCTX["sample_map"]
     offset_lookup: Dict[Tuple[int, int], int] = _BCTX["offset_lookup"]
-    default_offset: int = 15
 
     # scan BAM for all mapped reads, keep raw 5' end + metadata
     read_id_list: List[int] = []
@@ -404,16 +412,19 @@ def _build_worker(pdir_str: str) -> bytes:
         empty.write_ipc(buf)
         return buf.getvalue()
 
-    # bake calibrated offset into p_site at build time
-    sid_arr = joined["sample_id"].to_numpy()
-    len_arr = joined["length"].to_numpy()
+    # bake calibrated offset into p_site at build time. (sample, length) pairs
+    # with no calibrated offset are dropped, never indexed at a flat default
+    # (docs/evidence_architecture.md §4.8).
+    offset_arr, keep = _calibrated_offsets(
+        joined["sample_id"].to_numpy(), joined["length"].to_numpy(), offset_lookup
+    )
+    joined = joined.filter(pl.Series(keep))
+    if joined.is_empty():
+        buf = io.BytesIO()
+        empty.write_ipc(buf)
+        return buf.getvalue()
     pos5_arr = joined["pos5"].to_numpy()
     strand_arr = joined["strand"].to_numpy()
-
-    offset_arr = np.array(
-        [offset_lookup.get((int(s), int(l)), default_offset) for s, l in zip(sid_arr, len_arr)],
-        dtype=np.int32,
-    )
     # + strand: p_site = pos5 + offset; - strand: p_site = pos5 - offset
     p_site_arr = np.where(
         strand_arr, pos5_arr.astype(np.int64) + offset_arr, pos5_arr.astype(np.int64) - offset_arr
@@ -449,7 +460,6 @@ def build_psite_index(
     *,
     n_workers: Optional[int] = None,
     chrom: Optional[str] = None,
-    default_offset: int = 15,
 ) -> None:
     """Phase 2: build the P-site index using calibrated offsets.
 
@@ -464,7 +474,6 @@ def build_psite_index(
                         If None, loaded from out_dir/offsets.parquet.
         n_workers:      worker processes (default: cpu_count).
         chrom:          restrict output to one chromosome (for testing).
-        default_offset: fallback for (sample, length) pairs not in offsets_df.
     """
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -511,16 +520,14 @@ def build_psite_index(
             offset_lookup[(int(row["sample_id"]), int(row["length"]))] = int(row["offset"])
 
     if not offset_lookup:
-        # Calibration produced no usable per-(sample, length) offsets, so every
-        # read will be indexed with default_offset only — the P-site positions
-        # are NOT frame-corrected and elongation frame scoring will be
-        # unreliable. Usually means a too-thin / low-quality calibration set.
-        log_warning(
-            f"build-psite-index: 0 calibrated (sample, length) offsets — every read "
-            f"will use the flat default_offset={default_offset}, so p_site positions "
-            f"are NOT offset-corrected and frame scoring will be unreliable. Check "
-            f"{out_dir / 'qc_per_sample.parquet'} (likely low_quality library) and "
-            f"calibrate against a canonical CDS annotation (--calibration-gtf)."
+        # No calibrated (sample, length) offset means no read can be placed at a
+        # P-site. There is no flat-default fallback (it reproduces the ~0.33
+        # in-frame floor), so stop with the likely cause.
+        raise ValueError(
+            f"build-psite-index: 0 calibrated (sample, length) offsets, so no read can "
+            f"be placed at a P-site. Check {out_dir / 'qc_per_sample.parquet'} (likely "
+            f"low_quality libraries) and calibrate against a canonical CDS annotation "
+            f"(--calibration-gtf)."
         )
 
     # write numeric offsets table for reference / querying

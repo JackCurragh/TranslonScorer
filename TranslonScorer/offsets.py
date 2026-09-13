@@ -24,7 +24,7 @@ Contract (all functions)
 
 from __future__ import annotations
 
-from typing import Dict, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import polars as pl
 
@@ -157,6 +157,87 @@ def global_offsets(
     else:
         lengths = list(range(p.min_read_len, p.max_read_len + 1))
     return {length: p.global_offset for length in lengths}
+
+
+# ---------------------------------------------------------------------------
+# Frame-consistency calibration and per-length QC
+# ---------------------------------------------------------------------------
+
+# (read_length, candidate_offset) -> (reads whose P-site lands in frame, reads
+# whose P-site lands inside a reference block), over blocks of known frame.
+FrameHistogram = Dict[Tuple[int, int], Tuple[float, float]]
+
+# In-frame fractions within this of the best count as equally good offsets.
+_FRAME_TIE = 0.02
+
+
+def frame_consistent_offsets(hist: FrameHistogram, p: OffsetParams) -> Dict[int, int]:
+    """Per read length, the offset that puts the most reads in frame over
+    reference blocks of known frame — calibration without start codons.
+
+    Frame agreement fixes an offset only modulo 3: ``o`` and ``o ± 3`` place a
+    read in the same frame. Among offsets whose in-frame fraction is within
+    ``_FRAME_TIE`` of the best, the one closest to ``p.global_offset`` is taken,
+    so the absolute codon register is a convention, not a measurement — callers
+    must record it as such. Lengths outside the usable window, or with fewer
+    than ``p.min_length_reads`` reads in the blocks, get no offset.
+    """
+    by_len: Dict[int, list] = {}
+    for (length, off), (in_frame, total) in hist.items():
+        by_len.setdefault(length, []).append((off, in_frame, total))
+    out: Dict[int, int] = {}
+    for length, rows in by_len.items():
+        if not usable_read_length(length, p):
+            continue
+        lo, hi = plausible_offset_range(length, p)
+        cand = [
+            (off, in_frame / total)
+            for off, in_frame, total in rows
+            if lo <= off <= hi and total >= p.min_length_reads
+        ]
+        if not cand:
+            continue
+        best = max(frac for _, frac in cand)
+        near = [off for off, frac in cand if frac >= best - _FRAME_TIE]
+        out[length] = min(near, key=lambda o: (abs(o - p.global_offset), o))
+    return out
+
+
+def length_frame_qc(
+    hist: FrameHistogram, table: Dict[int, int], p: OffsetParams
+) -> List[Dict[str, object]]:
+    """Per read length in ``table``: how many of its reads land in frame at its
+    chosen offset over the reference blocks, and whether it is kept.
+
+    A length is dropped (``no_frame_signal``) when at least
+    ``p.min_length_reads`` of its reads fall in the blocks and fewer than
+    ``p.min_length_frame_fraction`` of them land in frame: a length that shows
+    it is out of frame adds noise to every frame-resolved measurement
+    (docs/evidence_architecture.md §4.8). With fewer reads it cannot be judged
+    and is kept, marked ``not_judged_too_few_reads``: a missing verdict is not
+    a failing one.
+    """
+    rows: List[Dict[str, object]] = []
+    for length, off in sorted(table.items()):
+        in_frame, total = hist.get((length, off), (0.0, 0.0))
+        frac = (in_frame / total) if total else None
+        if total < p.min_length_reads:
+            kept, reason = True, "not_judged_too_few_reads"
+        elif frac is None or frac < p.min_length_frame_fraction:
+            kept, reason = False, "no_frame_signal"
+        else:
+            kept, reason = True, None
+        rows.append(
+            {
+                "read_length": length,
+                "offset": off,
+                "n_reads": total,
+                "frame_fraction": frac,
+                "kept": kept,
+                "reason": reason,
+            }
+        )
+    return rows
 
 
 # ---------------------------------------------------------------------------

@@ -600,6 +600,61 @@ def score_matrix_workflow(
 # ---------------------------------------------------------------------------
 
 
+def _offset_calibration_inputs(
+    offsets: OffsetParams,
+    events: pl.DataFrame,
+    *,
+    calibration_gtf: Optional[str],
+    transcriptome: bool,
+):
+    """(start_codons, calibration_blocks) for BamSetProvider's calibration.
+
+    With ``calibration_gtf`` the annotated CDS are the reference — calibration
+    input only, never scoring context (docs/evidence_architecture.md §36):
+    metagene offsets from their start codons, per-length QC over their blocks.
+    Without it the longest candidate elongation events are the frame reference
+    and there are no start codons: the candidate starts under test are never
+    calibration truth. Transcriptome BAMs get no reference (calibration fetches
+    genome-aligned reads), so their offsets must be passed explicitly.
+    """
+    if transcriptome:
+        return None, None
+    from TranslonScorer.coverage.registration import (
+        reference_blocks_from_events,
+        reference_blocks_from_gtf,
+    )
+
+    if not calibration_gtf:
+        return None, reference_blocks_from_events(events)
+    starts = None
+    if offsets.method == "metagene":
+        from TranslonScorer.io import feature_sources as fs
+
+        _, translons = fs.from_gtf(calibration_gtf, feature_type="CDS")
+        t = translons.with_columns(pl.col("seq_region_strand").cast(pl.Int64).alias("_strand"))
+        first_base = (
+            pl.when(pl.col("_strand") > 0)
+            .then(pl.col("bed_start"))
+            .otherwise(pl.col("bed_end") - 1)
+            .cast(pl.Int64)
+        )
+        starts = list(
+            zip(
+                t["bed_chrom"].cast(pl.Utf8).to_list(),
+                t.select(first_base).to_series().to_list(),
+                t["_strand"].to_list(),
+            )
+        )
+    return starts, reference_blocks_from_gtf(calibration_gtf)
+
+
+def _persist_offset_report(provider, store_dir: str, data_version: str) -> None:
+    """Write the provider's offset calibration (table + per-length QC) as provenance."""
+    report = getattr(provider, "offset_report", None)
+    if callable(report):
+        persist_provenance(store_dir, data_version=data_version, name="offsets", payload=report())
+
+
 def score_bams_workflow(
     events_dir: str,
     bams: Sequence[Union[str, Path]],
@@ -633,16 +688,15 @@ def score_bams_workflow(
     projects init/term leader/UTR flanks across nearby introns — see
     score_matrix_workflow. Returns the written store path(s).
 
-    ``offsets.method == "metagene"`` needs genomic start-codon coordinates to
-    calibrate against; these are derived here from the extracted ``init``
-    events (free — events_dir is already read for scoring) and passed to
-    BamSetProvider. Previously score_bams_workflow never supplied them, so
-    metagene calibration silently fell back to the fixed global offset every
-    time. NB: the metagene histogram is built by fetching directly from the
-    BAM by genomic coordinate — it does not go through the transcriptome→
-    genome projection, so metagene calibration is only correct for
-    ``transcriptome=False`` (genome-aligned) BAMs; with ``transcriptome=True``
-    it will still find no reads and fall back to global, same as before.
+    Offsets (docs/evidence_architecture.md §4.8, §36): with ``calibration_gtf``
+    the annotated CDS are the calibration reference — metagene offsets from
+    reads around their start codons, and every read length is QC'd for frame
+    over their blocks. Without it the reference is the longest candidate
+    elongation events (frame-consistency calibration, offset fixed modulo 3).
+    The candidate starts under test are never calibration truth. Metagene
+    calibration needs genome-aligned BAMs; transcriptome BAMs must pass offsets
+    explicitly (``file`` or ``global``). The calibrated table and per-length QC
+    are written to the store as provenance (``offsets.json``).
 
     ``mappability_bigwig`` — see score_matrix_workflow.
     """
@@ -651,17 +705,9 @@ def score_bams_workflow(
 
     events = read_events(events_dir)
     overlaps_df = _overlaps_df_for_scoring(events_dir, events)
-    start_codons = None
-    if offsets.method == "metagene" and not transcriptome:
-        init_ev = events.filter(pl.col("type") == "init")
-        if not init_ev.is_empty():
-            start_codons = list(
-                zip(
-                    init_ev["chrom"].to_list(),
-                    init_ev["start"].to_list(),
-                    init_ev["strand"].to_list(),
-                )
-            )
+    start_codons, calibration_blocks = _offset_calibration_inputs(
+        offsets, events, calibration_gtf=calibration_gtf, transcriptome=transcriptome
+    )
     provider = BamSetProvider(
         list(bams),
         offsets=offsets,
@@ -670,7 +716,9 @@ def score_bams_workflow(
         transcriptome=transcriptome,
         exon_df=exon_df,
         start_codons=start_codons,
+        calibration_blocks=calibration_blocks,
     )
+    _persist_offset_report(provider, store_dir, data_version)
     splice_context = build_splice_context(context_gtf) if context_gtf else None
     map_provider = BigwigSetProvider([mappability_bigwig]) if mappability_bigwig else None
     _preflight_registration(

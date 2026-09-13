@@ -679,7 +679,7 @@ def test_junction_events_dont_crash_provider_that_raises_not_implemented():
 # ---------------------------------------------------------------------------
 
 
-def test_score_bams_workflow_supplies_start_codons_for_metagene(tmp_path: Path, monkeypatch):
+def test_score_bams_workflow_never_calibrates_on_candidate_starts(tmp_path: Path, monkeypatch):
     import TranslonScorer.coverage.bam as bam_mod
     import TranslonScorer.workflows as workflows_mod
     from TranslonScorer.model import OffsetParams
@@ -715,11 +715,15 @@ def test_score_bams_workflow_supplies_start_codons_for_metagene(tmp_path: Path, 
         data_version="d1",
         offsets=OffsetParams(method="metagene"),
     )
-    assert captured["start_codons"] == [("chr1", 500, 1)]
+    # Without a calibration GTF the candidate starts under test are not used
+    # as calibration truth; the candidate blocks are the frame reference.
+    assert captured["start_codons"] is None
+    assert captured["calibration_blocks"]["start"].to_list() == [600]
 
 
 def test_score_bams_workflow_omits_start_codons_for_global_method(tmp_path: Path, monkeypatch):
-    """No behaviour change for the (default) global/file methods."""
+    """A flat/file method gets no start codons, but still gets the frame
+    reference used for per-length QC."""
     import TranslonScorer.coverage.bam as bam_mod
     import TranslonScorer.workflows as workflows_mod
     from TranslonScorer.model import OffsetParams
@@ -756,6 +760,7 @@ def test_score_bams_workflow_omits_start_codons_for_global_method(tmp_path: Path
         offsets=OffsetParams(method="global"),
     )
     assert captured["start_codons"] is None
+    assert captured["calibration_blocks"].is_empty()  # init only: no blocks
 
 
 # ---------------------------------------------------------------------------

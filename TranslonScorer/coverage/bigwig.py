@@ -79,6 +79,9 @@ class BigwigSetProvider:
                   strand-sensitive event scoring).
     """
 
+    # Track values are whatever the file holds (often normalised), not read counts.
+    signal_unit = "track_units"
+
     @property
     def capabilities(self) -> frozenset:
         """Per-base signal only; strand when given forward/reverse tracks."""

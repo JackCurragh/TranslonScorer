@@ -87,6 +87,7 @@ class BamSetProvider:
     """
 
     capabilities = frozenset({"coverage", "strand", "read_length", "junctions"})
+    signal_unit = "raw_count"
 
     def __init__(
         self,

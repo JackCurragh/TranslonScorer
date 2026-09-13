@@ -11,7 +11,6 @@ separately in test_new_tree_units.)
 
 from __future__ import annotations
 
-import glob
 import json
 from pathlib import Path
 
@@ -32,9 +31,13 @@ _ORF_SEQ = "ATG" + "GCT" * 40 + "TAA"
 
 
 def _read_store(store_dir: str) -> pl.DataFrame:
-    files = glob.glob(f"{store_dir}/**/*.parquet", recursive=True)
-    assert files, f"no score parquet written under {store_dir}"
-    return pl.read_parquet(files)
+    # Through the store contract: the store also holds measurement and
+    # profile-group shards, which are not score rows.
+    from TranslonScorer.io.store import read_scores
+
+    df = read_scores(store_dir)
+    assert not df.is_empty(), f"no score parquet written under {store_dir}"
+    return df
 
 
 def _elong_covered(df: pl.DataFrame) -> int:

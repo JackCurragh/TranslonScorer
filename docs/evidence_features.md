@@ -1,0 +1,134 @@
+# Evidence features
+
+Generated from `TranslonScorer/scoring/registry.py` — edit the registry, then
+regenerate this file with
+`python -c 'from TranslonScorer.scoring.registry import render_markdown; print(render_markdown(), end="")' > docs/evidence_features.md`.
+
+Measurements are stored under `<store>/data_version=<v>/measurements/family=<name>/`,
+one row per event, profile group and window. Derived features are views over them
+(`TranslonScorer/scoring/derived.py`). See docs/evidence_architecture.md §6–§8, §22.
+
+## Columns on every row
+
+| column | meaning |
+|---|---|
+| `event_id` | deduplicated genomic event measured |
+| `group` | profile group: `aggregate`, or `cluster:<locus>:<k>` |
+| `tier` | `aggregate` or `cluster` |
+| `aspect` | init, elongation, term or junction |
+| `feature_family` | the family below |
+| `family_version` | version of the family definition |
+| `window_side` | which window of the event the row describes |
+| `window_nt` | window length in nucleotides |
+| `signal_unit` | `raw_count` (BAM, matrix) or `track_units` (bigWig, bedGraph) |
+| `measurable` | false when the input could not provide this measurement |
+| `testability_reason` | why not, when `measurable` is false |
+| `run_id` | run identity; leads to provenance/run-<run_id>.json |
+| `data_version` | the store partition |
+
+## `boundary_window` (version 1)
+
+**Question.** Does ribosome density, and its frame composition, change across the candidate's start or stop?
+
+**Aspects:** init, term. **Assays:** elongating_riboseq. **Kind:** count derivable.
+
+**Windows.** `upstream` and `downstream` of the boundary at 9, 18, 30 and 60 nt, codon-aligned so index 0 of each window is codon position 1. The start boundary is the start codon's first base; the stop boundary is the base after the stop codon, so the stop codon is the last codon upstream. Windows walk across annotated introns when a context GTF is given.
+
+| measurement | meaning |
+|---|---|
+| `signal` | total signal in the window |
+| `median_codon_signal` | median of per-codon sums (a level robust to spikes) |
+| `n_codons` | codons in the window |
+| `n_codons_covered` | codons with any signal |
+| `frame_0` | signal on codon position 1 (the candidate's frame) |
+| `frame_1` | signal on codon position 2 |
+| `frame_2` | signal on codon position 3 |
+| `spliced` | the window crossed an annotated intron |
+
+| derived feature | definition |
+|---|---|
+| `log_density_change` | log2((downstream + α) / (upstream + α)) of `median_codon_signal`, per window size; `init_rise` is its median over sizes, `term_drop` minus it |
+| `candidate_frame_fraction_upstream / _downstream` | frame_0 / (frame_0 + frame_1 + frame_2) on each side |
+| `candidate_frame_change` | downstream minus upstream candidate-frame fraction |
+
+**Other explanations of the same observation:** transcript 5′ or 3′ end inside the window; an upstream or overlapping ORF; a nearby candidate start or stop; an unannotated splice site; a pause site or stop-codon peak; a mappability drop.
+
+**Does not establish:** that initiation or termination happens here; which of several nearby candidates the change belongs to.
+
+## `frame_composition` (version 1)
+
+**Question.** Is the footprint profile over this block consistent with sustained translation in the candidate's frame?
+
+**Aspects:** elongation. **Assays:** elongating_riboseq. **Kind:** profile derived.
+
+**Windows.** `whole` block; `clean`, the part no other candidate claims in another frame; `contended`, the part another candidate claims in another frame
+
+| measurement | meaning |
+|---|---|
+| `candidate_frame_reads` | signal on the candidate's codon position 1 |
+| `alt_frame_1_reads` | signal one nucleotide 3′ of it (transcript orientation) |
+| `alt_frame_2_reads` | signal two nucleotides 3′ of it |
+| `total_reads` | all signal in the window |
+| `n_positions_covered` | positions with any signal (`whole` only) |
+| `n_codons` | whole codons in the block (`whole` only) |
+| `n_codons_any` | codons with any signal (`whole` only) |
+| `n_codons_candidate_frame` | codons with candidate-frame signal (`whole` only) |
+| `top_codon_reads` | signal in the highest codon (`whole` only) |
+| `top3_codon_reads` | signal in the three highest codons (`whole` only) |
+| `longest_zero_signal_gap_codons` | longest run of empty codons (`whole` only) |
+| `longest_no_candidate_frame_gap_codons` | longest run of codons without candidate-frame signal (`whole` only) |
+
+| derived feature | definition |
+|---|---|
+| `candidate_frame_fraction` | candidate / total (on `whole` this is PIF) |
+| `frame decoys` | the two alternative frames on the same coverage: best decoy fraction and the candidate's margin over it |
+| `codon_breadth_candidate_frame` | n_codons_candidate_frame / n_codons |
+| `codon_breadth_any` | n_codons_any / n_codons |
+| `top_codon_fraction` | top_codon_reads / total |
+
+**Other explanations of the same observation:** frame bleed from an overlapping translated feature; P-site registration and offsets; non-ribosomal footprints (small RNAs, RNPs); multimapping reads and paralogs.
+
+**Does not establish:** whether a weaker overlapping frame is translated below bleed level.
+
+## `junction_reads` (version 1)
+
+**Question.** Do ribosome footprints use this splice junction?
+
+**Aspects:** junction. **Assays:** elongating_riboseq. **Kind:** count derivable.
+
+**Windows.** reads overlapping the donor, classified by `io.junctions`
+
+| measurement | meaning |
+|---|---|
+| `span_conf` | reads with this intron and ≥6 nt aligned on both sides |
+| `span_short` | reads with this intron and a shorter overhang |
+| `unspliced` | reads aligned straight through the donor |
+
+| derived feature | definition |
+|---|---|
+| `psi` | (span_conf + span_short) / (span_conf + span_short + unspliced) |
+
+**Other explanations of the same observation:** the junction is shared with candidates in other frames; short overhangs map ambiguously; the provider's multimapper policy.
+
+**Does not establish:** anything about the candidate's frame or its translation.
+
+## `dropoff_window` (version 1)
+
+**Question.** Does in-frame signal stop at the stop codon (Chothani et al. 2022 drop-off)?
+
+**Aspects:** term. **Assays:** elongating_riboseq. **Kind:** count derivable.
+
+**Windows.** 33 nt frame-locked on the stop: 6 codons up to and including it, 5 after
+
+| measurement | meaning |
+|---|---|
+| `before_in_frame` | in-frame signal over the 6 codons up to the stop |
+| `after_in_frame` | in-frame signal over the 5 codons after it |
+
+| derived feature | definition |
+|---|---|
+| `dropoff` | before / (before + after) |
+
+**Other explanations of the same observation:** stop-codon readthrough; a downstream ORF; stop-codon pausing; the transcript 3′ end.
+
+**Does not establish:** canonical termination rather than readthrough.

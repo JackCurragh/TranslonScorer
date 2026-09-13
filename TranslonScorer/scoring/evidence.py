@@ -149,6 +149,7 @@ def elongation_evidence(
     cif_significance: Optional[dict] = None,
     cif_contiguity: Optional[dict] = None,
     body_uniformity_p: Optional[float] = None,
+    codon_profile: Optional[dict] = None,
 ) -> dict:
     """Turn per-event frame sums into evidence + eligibility/call.
 
@@ -179,7 +180,17 @@ def elongation_evidence(
     clean_in_frame = (clean_inf / clean_tot) if clean_tot else None
     identifiability = (cont_e / cont_tot) if cont_tot else None
     overall_in_frame = ((clean_inf + cont_e) / n) if n else 0.0
-    breadth = (covered / span_nt) if span_nt else 0.0
+    # Breadth over codons carrying candidate-frame signal. The nucleotide
+    # version (covered positions / span, kept as covered_nt_fraction) is
+    # capped at 1/3 by precise P-site assignment — only one position per
+    # codon is ever covered — so it rejected well-translated blocks. Without
+    # a codon profile (direct callers) the nucleotide version is used.
+    nt_breadth = (covered / span_nt) if span_nt else 0.0
+    if codon_profile is not None:
+        n_cod = codon_profile.get("n_codons") or 0
+        breadth = (codon_profile["n_codons_candidate_frame"] / n_cod) if n_cod else 0.0
+    else:
+        breadth = nt_breadth
 
     competitor_share: Dict[int, float] = {
         cid: ((cont_by_frame[af] / cont_tot) if cont_tot else 0.0) for cid, af in comp_frame.items()
@@ -221,6 +232,8 @@ def elongation_evidence(
         # halves, small p flags a local patch. Evidence-only.
         "body_uniformity_p": body_uniformity_p,
         "breadth": breadth,
+        "covered_nt_fraction": nt_breadth,
+        "codon_profile": codon_profile,
         "span_nt": span_nt,
         "clean_in_frame": clean_in_frame,
         "contended_nt": contended_nt,
@@ -258,6 +271,8 @@ def event_record(
         "n_codons",
         "confidence",
         "unavailable_reason",
+        "measurements",
+        "codon_profile",
     }
     evidence = {k: _jsonable(v) for k, v in raw.items() if k not in drop}
     m = raw.get("metric")

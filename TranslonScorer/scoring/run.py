@@ -23,6 +23,7 @@ import polars as pl
 from TranslonScorer.events import SpliceContext
 from TranslonScorer.model import ScoreThresholds
 from TranslonScorer.scoring.aspects import (
+    elongation_measurements,
     elongation_profile_stats,
     score_initiation_event,
     score_junction_event,
@@ -35,6 +36,7 @@ from TranslonScorer.scoring.evidence import (
     event_record,
 )
 from TranslonScorer.scoring.primitives import orf_signal_vector, prefix_sums, range_sums
+from TranslonScorer.scoring.registry import FAMILIES
 
 DEFAULT_THRESHOLDS = ScoreThresholds()
 
@@ -181,7 +183,7 @@ def score_elongation_batch(
             int(expected_frame[row]),
             int(strand[row]),
         )
-        out[int(event_id)] = elongation_evidence(
+        ev = elongation_evidence(
             float(total_reads[row]),
             int(covered_positions[row]),
             clean_total,
@@ -195,6 +197,17 @@ def score_elongation_batch(
             thr,
             **elongation_profile_stats(vec, frame_reads[row].tolist(), thr),
         )
+        ev["measurements"] = elongation_measurements(
+            frame_reads[row].tolist(),
+            list(map(float, contended_frame[row])),
+            int(expected_frame[row]),
+            int(strand[row]),
+            covered=int(covered_positions[row]),
+            span_nt=int(ends[row] - starts[row]),
+            contended_nt=int(contended_nt[row]),
+            profile=ev["codon_profile"],
+        )
+        out[int(event_id)] = ev
     return out
 
 
@@ -214,6 +227,9 @@ def score_events(
     thr: ScoreThresholds = DEFAULT_THRESHOLDS,
     splice_context: Optional[SpliceContext] = None,
     map_track: Optional[Dict[int, dict]] = None,
+    measurement_sink: Optional[List[dict]] = None,
+    junctions_measurable: bool = True,
+    signal_unit: str = "raw_count",
 ) -> pl.DataFrame:
     """Score every event in `events` → granular long-form table.
 
@@ -229,6 +245,10 @@ def score_events(
         events.build_splice_context). When given (and events carries a
         `chrom` column), init/term leader/UTR flanks are projected across
         nearby introns instead of read as raw flanking genomic bases.
+    measurement_sink: when given, every measurement row (scoring/registry.py)
+        is appended to it, stamped with event, group, tier and aspect.
+    junctions_measurable: False when the coverage source cannot count
+        junction reads; junction rows then say so instead of scoring zero.
     map_track: optional {event_id → {"map_track_mean": float, "map_track_low":
         bool}} (see workflows._map_track_for_chrom) — a region-context
         mappability annotation, merged into every event type uniformly. Never
@@ -275,6 +295,27 @@ def score_events(
             raw = score_junction_event(junction_support.get(eid, {}), thr=thr)
         else:
             continue
+        unmeasured = t == "junction" and not junctions_measurable
+        if unmeasured:
+            raw = {**raw, "unavailable_reason": "provider_cannot_measure"}
+        measurements = raw.pop("measurements", [])
+        if measurement_sink is not None:
+            for m in measurements:
+                row = {
+                    "event_id": int(eid),
+                    "group": group,
+                    "tier": tier,
+                    "aspect": t,
+                    "family_version": FAMILIES[m["feature_family"]].version,
+                    "signal_unit": signal_unit,
+                    "measurable": True,
+                    "testability_reason": None,
+                    **m,
+                }
+                if unmeasured:
+                    row["measurable"] = False
+                    row["testability_reason"] = "provider_cannot_measure"
+                measurement_sink.append(row)
         if eid in map_track:
             raw = {**raw, **map_track[eid]}
         raw = {**raw, "confidence": compose_confidence(t, raw, thr)}

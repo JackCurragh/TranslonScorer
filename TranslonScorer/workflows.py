@@ -34,6 +34,7 @@ from TranslonScorer.consequential import apply_policy
 from TranslonScorer.events import SpliceContext, build_splice_context, run_extract
 from TranslonScorer.io.store import (
     list_data_versions,
+    persist_measurements,
     persist_profile_groups,
     persist_provenance,
     persist_scores,
@@ -307,6 +308,36 @@ def _unavailable_rows(
     )
 
 
+_PRIMARY_FAMILY = {
+    "init": "boundary_window",
+    "term": "boundary_window",
+    "elongation": "frame_composition",
+    "junction": "junction_reads",
+}
+
+
+def _unavailable_measurements(
+    events: pl.DataFrame, reason: str, *, group: str, tier: str
+) -> List[dict]:
+    """One not-measurable row per event, in its aspect's main family."""
+    from TranslonScorer.scoring.registry import FAMILIES
+
+    return [
+        {
+            "event_id": int(eid),
+            "group": group,
+            "tier": tier,
+            "aspect": typ,
+            "feature_family": _PRIMARY_FAMILY[typ],
+            "family_version": FAMILIES[_PRIMARY_FAMILY[typ]].version,
+            "measurable": False,
+            "testability_reason": reason,
+        }
+        for eid, typ in zip(events["event_id"].to_list(), events["type"].to_list())
+        if typ in _PRIMARY_FAMILY
+    ]
+
+
 def _mark_unmeasurable(scored: pl.DataFrame, aspect: str, reason: str) -> pl.DataFrame:
     """Record ``reason`` on every ``aspect`` row the provider could not measure."""
     return scored.with_columns(
@@ -459,6 +490,7 @@ def _persist_with_provenance(
     thr: ScoreThresholds,
     annotation_version: str,
     data_version: str,
+    measurements: Optional[List[dict]] = None,
 ) -> str:
     """Persist scores stamped with their run_id, and the run manifest beside them."""
     run_id, manifest = _run_manifest(
@@ -475,6 +507,9 @@ def _persist_with_provenance(
         data_version=data_version,
         annotation_version=annotation_version,
         run_id=run_id,
+    )
+    persist_measurements(
+        store_dir, data_version=data_version, rows=measurements or [], run_id=run_id
     )
     persist_provenance(store_dir, data_version=data_version, name=f"run-{run_id}", payload=manifest)
     return written
@@ -543,6 +578,7 @@ def _score_cluster_groups(
     feature_event: Optional[pl.DataFrame],
     params,
     group_sink: Optional[List[dict]],
+    measurement_sink: Optional[List[dict]] = None,
 ) -> List[pl.DataFrame]:
     """Score one chromosome's events on every accepted cluster's raw profile
     (docs/evidence_architecture.md §25), tier "cluster", one group per cluster."""
@@ -598,6 +634,9 @@ def _score_cluster_groups(
                 splice_context=splice_context,
                 junction_support=support or {},
                 map_track=map_track,
+                measurement_sink=measurement_sink,
+                junctions_measurable=support is not None,
+                signal_unit=getattr(provider, "signal_unit", "raw_count"),
             )
             if support is None:
                 scored = _mark_unmeasurable(scored, "junction", "provider_cannot_measure")
@@ -636,6 +675,7 @@ def _score_events_over_provider(
     feature_event: Optional[pl.DataFrame] = None,
     cluster_params=None,
     group_sink: Optional[List[dict]] = None,
+    measurement_sink: Optional[List[dict]] = None,
 ) -> pl.DataFrame:
     """Score every event by querying ``provider`` per chromosome.
 
@@ -680,6 +720,12 @@ def _score_events_over_provider(
             parts.append(
                 _unavailable_rows(ev_chrom, "chromosome_not_found", group=group, tier=tier, thr=thr)
             )
+            if measurement_sink is not None:
+                measurement_sink.extend(
+                    _unavailable_measurements(
+                        ev_chrom, "chromosome_not_found", group=group, tier=tier
+                    )
+                )
             continue
         regions = _merge_event_regions(
             str(chrom),
@@ -713,6 +759,9 @@ def _score_events_over_provider(
                 splice_context=splice_context,
                 junction_support=junction_support or {},
                 map_track=map_track,
+                measurement_sink=measurement_sink,
+                junctions_measurable=junction_support is not None,
+                signal_unit=getattr(provider, "signal_unit", "raw_count"),
             )
             if junction_support is None:
                 scored = _mark_unmeasurable(scored, "junction", "provider_cannot_measure")
@@ -734,6 +783,7 @@ def _score_events_over_provider(
                     feature_event=feature_event,
                     params=cluster_params or ClusterParams(),
                     group_sink=group_sink,
+                    measurement_sink=measurement_sink,
                 )
             )
 
@@ -810,6 +860,7 @@ def score_matrix_workflow(
     splice_context = build_splice_context(context_gtf) if context_gtf else None
     map_provider = BigwigSetProvider([mappability_bigwig]) if mappability_bigwig else None
     group_sink: List[dict] = []
+    measurement_sink: List[dict] = []
     _preflight_registration(
         provider,
         events,
@@ -832,12 +883,14 @@ def score_matrix_workflow(
         cluster_profiles=cluster_profiles,
         feature_event=read_feature_event(events_dir) if cluster_profiles else None,
         group_sink=group_sink,
+        measurement_sink=measurement_sink,
     )
     persist_profile_groups(store_dir, data_version=data_version, groups=group_sink)
     return _persist_with_provenance(
         scored,
         provider,
         events,
+        measurements=measurement_sink,
         store_dir=store_dir,
         site=site,
         thr=thr,
@@ -974,6 +1027,7 @@ def score_bams_workflow(
     splice_context = build_splice_context(context_gtf) if context_gtf else None
     map_provider = BigwigSetProvider([mappability_bigwig]) if mappability_bigwig else None
     group_sink: List[dict] = []
+    measurement_sink: List[dict] = []
     _preflight_registration(
         provider,
         events,
@@ -996,12 +1050,14 @@ def score_bams_workflow(
         cluster_profiles=cluster_profiles,
         feature_event=read_feature_event(events_dir) if cluster_profiles else None,
         group_sink=group_sink,
+        measurement_sink=measurement_sink,
     )
     persist_profile_groups(store_dir, data_version=data_version, groups=group_sink)
     return _persist_with_provenance(
         scored,
         provider,
         events,
+        measurements=measurement_sink,
         store_dir=store_dir,
         site=site,
         thr=thr,
@@ -1090,6 +1146,7 @@ def score_bigwigs_workflow(
     splice_context = build_splice_context(context_gtf) if context_gtf else None
     map_provider = BigwigSetProvider([mappability_bigwig]) if mappability_bigwig else None
     group_sink: List[dict] = []
+    measurement_sink: List[dict] = []
     _preflight_registration(
         provider,
         events,
@@ -1112,12 +1169,14 @@ def score_bigwigs_workflow(
         cluster_profiles=cluster_profiles,
         feature_event=read_feature_event(events_dir) if cluster_profiles else None,
         group_sink=group_sink,
+        measurement_sink=measurement_sink,
     )
     persist_profile_groups(store_dir, data_version=data_version, groups=group_sink)
     return _persist_with_provenance(
         scored,
         provider,
         events,
+        measurements=measurement_sink,
         store_dir=store_dir,
         site=site,
         thr=thr,

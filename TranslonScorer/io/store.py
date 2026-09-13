@@ -120,6 +120,64 @@ def read_profile_groups(store_dir: str, *, data_version: str) -> pl.DataFrame:
     return pl.concat([pl.read_parquet(f) for f in files]) if files else pl.DataFrame()
 
 
+_MEASUREMENT_COMMON = {
+    "event_id",
+    "group",
+    "tier",
+    "aspect",
+    "feature_family",
+    "family_version",
+    "window_side",
+    "window_nt",
+    "signal_unit",
+    "measurable",
+    "testability_reason",
+    "data_version",
+    "run_id",
+}
+
+
+def persist_measurements(
+    store_dir: str, *, data_version: str, rows: List[dict], run_id: Optional[str] = None
+) -> List[str]:
+    """Write measurement rows (scoring/registry.py), one shard per feature
+    family: ``<store>/data_version=<v>/measurements/family=<name>/part-<id>.parquet``.
+    Each shard keeps the common columns plus its own family's columns."""
+    if not rows:
+        return []
+    # event ids are 64-bit hashes: left to inference, ids past 2**63 become Int128
+    df = pl.from_dicts(
+        rows, infer_schema_length=None, schema_overrides={"event_id": pl.UInt64}
+    ).with_columns(
+        pl.lit(data_version).alias("data_version"),
+        pl.lit(run_id, dtype=pl.Utf8).alias("run_id"),
+    )
+    name = f"part-{uuid.uuid4().hex[:12]}"
+    written = []
+    for family in sorted(df["feature_family"].unique().to_list()):
+        part = df.filter(pl.col("feature_family") == family)
+        keep = [
+            c
+            for c in part.columns
+            if c in _MEASUREMENT_COMMON or part[c].null_count() < part.height
+        ]
+        d = Path(store_dir) / f"data_version={data_version}" / "measurements" / f"family={family}"
+        d.mkdir(parents=True, exist_ok=True)
+        path = d / f"{name}.parquet"
+        part.select(keep).write_parquet(path)
+        written.append(str(path))
+    return written
+
+
+def read_measurements(store_dir: str, *, data_version: str, family: str) -> pl.DataFrame:
+    """One feature family's measurement rows for a data version."""
+    d = Path(store_dir) / f"data_version={data_version}" / "measurements" / f"family={family}"
+    files = sorted(d.glob("*.parquet")) if d.is_dir() else []
+    if not files:
+        return pl.DataFrame()
+    return pl.concat([pl.read_parquet(f) for f in files], how="diagonal_relaxed")
+
+
 def list_data_versions(store_dir: str) -> List[str]:
     """Data versions present in a store, sorted."""
     root = Path(store_dir)

@@ -45,7 +45,7 @@ class OffsetParams:
 
 @dataclass(frozen=True)
 class ScoreThresholds:
-    version: str = "v1"
+    version: str = "v2"  # v2: codon breadth; stop windows codon-aligned
     min_reads: float = 20.0  # eligibility floor (all aspects)
     init_rise: float = 1.00  # log2 fold-change (body vs leader) for SUPPORTED start
     term_drop: float = 1.00  # log2 fold-change (body vs UTR) for SUPPORTED stop
@@ -53,7 +53,7 @@ class ScoreThresholds:
     flank_peakiness: float = 6.0  # evidence-only review flag
     instability: float = 0.40  # evidence-only review flag
     elong_in_frame: float = 0.50  # in-frame fraction for SUPPORTED elongation
-    elong_breadth: float = 0.20  # fraction of in-frame codons covered
+    elong_breadth: float = 0.20  # fraction of codons with candidate-frame signal
     elong_identifiability: float = 0.50  # contended attribution below this → AMBIGUOUS
     junc_min_spanning: float = 20.0  # spanning reads for SUPPORTED junction
     mappability_low: float = 0.50  # map_track_mean below this -> map_track_low=True (evidence-only)

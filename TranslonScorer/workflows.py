@@ -34,6 +34,7 @@ from TranslonScorer.consequential import apply_policy
 from TranslonScorer.events import SpliceContext, build_splice_context, run_extract
 from TranslonScorer.io.store import (
     list_data_versions,
+    persist_profile_groups,
     persist_provenance,
     persist_scores,
     read_event_overlap,
@@ -47,7 +48,7 @@ from TranslonScorer.model import (
     Region,
     ScoreThresholds,
 )
-from TranslonScorer.report import compose_report
+from TranslonScorer.report import compose_group_consistency, compose_report
 from TranslonScorer.scoring.evidence import (
     _RECORD_SCHEMA,
     METRIC_NAMES,
@@ -498,6 +499,128 @@ def _resolve_report_version(store_dir: str, data_version: Optional[str]) -> Opti
     return versions[0] if versions else None
 
 
+def _junction_support_by_sample(provider, ev_chrom: pl.DataFrame):
+    """{sample: {junction_id: {kind: count}}} for the chromosome's junction
+    events, or None when the provider cannot measure junctions per sample."""
+    if not _provider_measures_junctions(provider):
+        return None
+    junc_ev = ev_chrom.filter(pl.col("type") == "junction")
+    if junc_ev.is_empty():
+        return {}
+    junctions = list(
+        zip(
+            junc_ev["chrom"].to_list(),
+            junc_ev["start"].to_list(),
+            junc_ev["end"].to_list(),
+            junc_ev["strand"].to_list(),
+            junc_ev["event_id"].to_list(),
+        )
+    )
+    try:
+        df = provider.junction_support(junctions, by_sample=True)
+    except (NotImplementedError, TypeError):
+        return None
+    out: Dict[str, Dict[int, dict]] = {}
+    if df is None or df.is_empty():
+        return out
+    sample_col = "sample_id" if "sample_id" in df.columns else "group"
+    for row in df.iter_rows(named=True):
+        d = out.setdefault(str(row[sample_col]), {}).setdefault(int(row["junction_id"]), {})
+        d[row["kind"]] = d.get(row["kind"], 0.0) + float(row["count"])
+    return out
+
+
+def _score_cluster_groups(
+    provider,
+    ev_chrom: pl.DataFrame,
+    regions: List[Region],
+    *,
+    site: str,
+    thr: ScoreThresholds,
+    splice_context: Optional[SpliceContext],
+    map_track: Dict[int, dict],
+    overlaps_df: Optional[pl.DataFrame],
+    feature_event: Optional[pl.DataFrame],
+    params,
+    group_sink: Optional[List[dict]],
+) -> List[pl.DataFrame]:
+    """Score one chromosome's events on every accepted cluster's raw profile
+    (docs/evidence_architecture.md §25), tier "cluster", one group per cluster."""
+    from TranslonScorer.alignments.provenance import fingerprint_payload
+    from TranslonScorer.coverage.profile_groups import cluster_locus, group_id, loci_for_events
+
+    try:
+        per_sample = provider.coverage(regions, site=site, by_sample=True)
+    except TypeError:
+        log_warning(
+            f"{type(provider).__name__} cannot report per-sample coverage; "
+            f"cluster profiles skipped"
+        )
+        return []
+    sample_col = next((c for c in ("sample_id", "sample_name") if c in per_sample.columns), None)
+    if sample_col is None or per_sample.is_empty():
+        return []
+    per_sample = per_sample.rename({sample_col: "sample"})
+    has_strand = "strand" in per_sample.columns
+    junctions = _junction_support_by_sample(provider, ev_chrom)
+    loci = loci_for_events(ev_chrom, feature_event)
+    parts: List[pl.DataFrame] = []
+    for (locus_id,), locus_events in loci.group_by(["locus_id"], maintain_order=True):
+        first = locus_events.row(0, named=True)
+        lo, hi = first["start"] - _EVENT_FLANK_PAD, first["end"] + _EVENT_FLANK_PAD
+        cov = per_sample.filter((pl.col("pos") >= lo) & (pl.col("pos") < hi))
+        if has_strand:
+            cov = cov.filter(pl.col("strand") == first["strand"])
+        groups = cluster_locus(cov.select(["sample", "pos", "count"]), params)
+        if not groups:
+            continue
+        ev_locus = ev_chrom.filter(pl.col("event_id").is_in(locus_events["event_id"].implode()))
+        clustering_id = fingerprint_payload(
+            {"params": asdict(params), "samples": sorted(set(cov["sample"].cast(pl.Utf8)))}
+        )
+        for g in groups:
+            gid = group_id(str(locus_id), g["cluster_id"])
+            support: Optional[Dict[int, dict]] = None
+            if junctions is not None:
+                support = {}
+                for sample in g["samples"]:
+                    for jid, kinds in junctions.get(sample, {}).items():
+                        d = support.setdefault(jid, {})
+                        for kind, n in kinds.items():
+                            d[kind] = d.get(kind, 0.0) + n
+            scored = score_events(
+                ev_locus,
+                g["profile"],
+                overlaps_df=overlaps_df,
+                group=gid,
+                tier="cluster",
+                thr=thr,
+                splice_context=splice_context,
+                junction_support=support or {},
+                map_track=map_track,
+            )
+            if support is None:
+                scored = _mark_unmeasurable(scored, "junction", "provider_cannot_measure")
+            parts.append(scored)
+            if group_sink is not None:
+                group_sink.append(
+                    {
+                        "group_id": gid,
+                        "locus_id": str(locus_id),
+                        "chrom": first["chrom"],
+                        "strand": first["strand"],
+                        "start": first["start"],
+                        "end": first["end"],
+                        "cluster_id": g["cluster_id"],
+                        "samples": g["samples"],
+                        "sample_count": len(g["samples"]),
+                        "total_raw_reads": g["total_raw_reads"],
+                        "clustering_id": clustering_id,
+                    }
+                )
+    return parts
+
+
 def _score_events_over_provider(
     events: pl.DataFrame,
     provider,
@@ -509,6 +632,10 @@ def _score_events_over_provider(
     splice_context: Optional[SpliceContext] = None,
     map_provider=None,
     overlaps_df: Optional[pl.DataFrame] = None,
+    cluster_profiles: bool = False,
+    feature_event: Optional[pl.DataFrame] = None,
+    cluster_params=None,
+    group_sink: Optional[List[dict]] = None,
 ) -> pl.DataFrame:
     """Score every event by querying ``provider`` per chromosome.
 
@@ -591,6 +718,24 @@ def _score_events_over_provider(
                 scored = _mark_unmeasurable(scored, "junction", "provider_cannot_measure")
             if not scored.is_empty():
                 parts.append(scored)
+        if cluster_profiles:
+            from TranslonScorer.coverage.profile_groups import ClusterParams
+
+            parts.extend(
+                _score_cluster_groups(
+                    provider,
+                    ev_chrom,
+                    regions,
+                    site=site,
+                    thr=thr,
+                    splice_context=splice_context,
+                    map_track=map_track,
+                    overlaps_df=overlaps_df,
+                    feature_event=feature_event,
+                    params=cluster_params or ClusterParams(),
+                    group_sink=group_sink,
+                )
+            )
 
     if not parts:
         from TranslonScorer.scoring.evidence import _RECORD_SCHEMA
@@ -622,6 +767,7 @@ def score_matrix_workflow(
     mappability_bigwig: Optional[str] = None,
     calibration_gtf: Optional[str] = None,
     registration: str = "enforce",
+    cluster_profiles: bool = False,
 ) -> str:
     """Score events against the sparse annotation-scale matrix; persist results.
 
@@ -663,6 +809,7 @@ def score_matrix_workflow(
     )
     splice_context = build_splice_context(context_gtf) if context_gtf else None
     map_provider = BigwigSetProvider([mappability_bigwig]) if mappability_bigwig else None
+    group_sink: List[dict] = []
     _preflight_registration(
         provider,
         events,
@@ -682,7 +829,11 @@ def score_matrix_workflow(
         splice_context=splice_context,
         map_provider=map_provider,
         overlaps_df=overlaps_df,
+        cluster_profiles=cluster_profiles,
+        feature_event=read_feature_event(events_dir) if cluster_profiles else None,
+        group_sink=group_sink,
     )
+    persist_profile_groups(store_dir, data_version=data_version, groups=group_sink)
     return _persist_with_provenance(
         scored,
         provider,
@@ -775,6 +926,7 @@ def score_bams_workflow(
     mappability_bigwig: Optional[str] = None,
     calibration_gtf: Optional[str] = None,
     registration: str = "enforce",
+    cluster_profiles: bool = False,
 ) -> str:
     """Score events against a set of genome- (or transcriptome-) aligned BAMs.
 
@@ -821,6 +973,7 @@ def score_bams_workflow(
     _persist_offset_report(provider, store_dir, data_version)
     splice_context = build_splice_context(context_gtf) if context_gtf else None
     map_provider = BigwigSetProvider([mappability_bigwig]) if mappability_bigwig else None
+    group_sink: List[dict] = []
     _preflight_registration(
         provider,
         events,
@@ -840,7 +993,11 @@ def score_bams_workflow(
         splice_context=splice_context,
         map_provider=map_provider,
         overlaps_df=overlaps_df,
+        cluster_profiles=cluster_profiles,
+        feature_event=read_feature_event(events_dir) if cluster_profiles else None,
+        group_sink=group_sink,
     )
+    persist_profile_groups(store_dir, data_version=data_version, groups=group_sink)
     return _persist_with_provenance(
         scored,
         provider,
@@ -898,6 +1055,7 @@ def score_bigwigs_workflow(
     mappability_bigwig: Optional[str] = None,
     calibration_gtf: Optional[str] = None,
     registration: str = "enforce",
+    cluster_profiles: bool = False,
 ) -> str:
     """Score events against 1-N genomic bigwig coverage tracks.
 
@@ -931,6 +1089,7 @@ def score_bigwigs_workflow(
     )
     splice_context = build_splice_context(context_gtf) if context_gtf else None
     map_provider = BigwigSetProvider([mappability_bigwig]) if mappability_bigwig else None
+    group_sink: List[dict] = []
     _preflight_registration(
         provider,
         events,
@@ -950,7 +1109,11 @@ def score_bigwigs_workflow(
         splice_context=splice_context,
         map_provider=map_provider,
         overlaps_df=overlaps_df,
+        cluster_profiles=cluster_profiles,
+        feature_event=read_feature_event(events_dir) if cluster_profiles else None,
+        group_sink=group_sink,
     )
+    persist_profile_groups(store_dir, data_version=data_version, groups=group_sink)
     return _persist_with_provenance(
         scored,
         provider,
@@ -1008,9 +1171,16 @@ def report_workflow(
                 f"scores hold several tiers {sorted(scores['tier'].unique().to_list())}; "
                 f"pass --tier"
             )
+        cluster_scores = scores.filter(pl.col("tier") == "cluster")
         scores = scores.filter(pl.col("tier") == "aggregate")
+    else:
+        cluster_scores = scores.clear()
     feature_event = read_feature_event(events_dir)
     report = compose_report(scores, feature_event)
+    if not cluster_scores.is_empty():
+        report = report.join(
+            compose_group_consistency(cluster_scores, feature_event), on="feature_id", how="left"
+        )
     report = apply_policy(report, policy or ConsequentialityPolicy())
     report.write_parquet(out_path)
     return report
@@ -1045,6 +1215,7 @@ def pipeline_workflow(
     psite_index_dir: Optional[str] = None,
     calibration_gtf: Optional[str] = None,
     registration: str = "enforce",
+    cluster_profiles: bool = False,
     # feature source for extract-events (exactly one; forwarded verbatim)
     **source_kwargs,
 ) -> Dict[str, str]:
@@ -1111,6 +1282,7 @@ def pipeline_workflow(
             psite_index_dir=psite_index_dir,
             calibration_gtf=calibration_gtf,
             registration=registration,
+            cluster_profiles=cluster_profiles,
         )
     elif bigwigs:
         score_bigwigs_workflow(
@@ -1126,6 +1298,7 @@ def pipeline_workflow(
             mappability_bigwig=mappability_bigwig,
             calibration_gtf=calibration_gtf,
             registration=registration,
+            cluster_profiles=cluster_profiles,
         )
     else:
         score_bams_workflow(
@@ -1144,6 +1317,7 @@ def pipeline_workflow(
             exon_df=exon_df,
             calibration_gtf=calibration_gtf,
             registration=registration,
+            cluster_profiles=cluster_profiles,
         )
     report_workflow(
         store_dir,

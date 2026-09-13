@@ -265,6 +265,55 @@ def _compose_per_translon(
     return out.sort("feature_id")
 
 
+def compose_group_consistency(
+    scores: pl.DataFrame,
+    feature_event: pl.DataFrame,
+    *,
+    supported_frac_min: float = 0.5,
+) -> pl.DataFrame:
+    """Per translon and aspect, across profile groups (the clusters at its
+    locus): how many groups there are, how many could test the aspect, and how
+    many support it — ``{aspect}_n_cluster_groups``,
+    ``{aspect}_n_cluster_groups_testable``, ``{aspect}_n_cluster_groups_supported``.
+
+    Each group's aspect state uses the same four-state rule as the report, so
+    "supported in 1 of 3 clusters" and "supported everywhere it could be
+    tested" are distinguishable (docs/evidence_architecture.md §25, §26).
+    """
+    joined = feature_event.select(["feature_id", "event_id"]).join(
+        scores.select(["event_id", "group", "aspect", "call"]), on="event_id"
+    )
+    if joined.is_empty():
+        return pl.DataFrame(schema={"feature_id": pl.Utf8})
+    per_group = (
+        joined.group_by(["feature_id", "group", "aspect"])
+        .agg(
+            pl.col("call").is_not_null().sum().alias("n_testable"),
+            (pl.col("call") == _SUPPORTED).fill_null(False).sum().alias("n_supported"),
+            (pl.col("call") == _AMBIGUOUS).fill_null(False).sum().alias("n_ambiguous"),
+        )
+        .with_columns(_aspect_state(supported_frac_min).alias("state"))
+    )
+    per_aspect = per_group.group_by(["feature_id", "aspect"]).agg(
+        pl.len().alias("n_groups"),
+        (pl.col("state") != UNTESTABLE).sum().alias("n_groups_testable"),
+        (pl.col("state") == _SUPPORTED).sum().alias("n_groups_supported"),
+    )
+    out = joined.select("feature_id").unique()
+    for aspect in _ordered_aspects(per_aspect["aspect"].unique().to_list()):
+        out = out.join(
+            per_aspect.filter(pl.col("aspect") == aspect).select(
+                "feature_id",
+                pl.col("n_groups").alias(f"{aspect}_n_cluster_groups"),
+                pl.col("n_groups_testable").alias(f"{aspect}_n_cluster_groups_testable"),
+                pl.col("n_groups_supported").alias(f"{aspect}_n_cluster_groups_supported"),
+            ),
+            on="feature_id",
+            how="left",
+        )
+    return out.sort("feature_id")
+
+
 def compose_block_detail(
     scores: pl.DataFrame,
     feature_event: pl.DataFrame,

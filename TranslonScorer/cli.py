@@ -1729,6 +1729,17 @@ def build_matrix_cache_cmd(matrix_dir, n_workers):
         "anyway; 'skip' does not check. The result is stored as provenance."
     ),
 )
+@click.option(
+    "--cluster-profiles",
+    is_flag=True,
+    default=False,
+    help=(
+        "Also score every locus on per-cluster profiles: runs are clustered on "
+        "depth-normalised profiles and each cluster is scored on its members' RAW "
+        "summed coverage (tier 'cluster'); the report counts, per aspect, how many "
+        "clusters support it. Needs a multi-sample source."
+    ),
+)
 def score_matrix_cmd(
     events_dir,
     matrix_dir,
@@ -1744,6 +1755,7 @@ def score_matrix_cmd(
     mappability_bigwig,
     calibration_gtf,
     registration,
+    cluster_profiles,
 ):
     """Score extracted events against the sparse annotation-scale matrix.
 
@@ -1781,6 +1793,7 @@ def score_matrix_cmd(
         mappability_bigwig=mappability_bigwig,
         calibration_gtf=calibration_gtf,
         registration=registration,
+        cluster_profiles=cluster_profiles,
     )
     log_info(f"Scores written: {written or '(no events scored)'}")
 
@@ -1894,6 +1907,17 @@ def score_matrix_cmd(
         "anyway; 'skip' does not check. The result is stored as provenance."
     ),
 )
+@click.option(
+    "--cluster-profiles",
+    is_flag=True,
+    default=False,
+    help=(
+        "Also score every locus on per-cluster profiles: runs are clustered on "
+        "depth-normalised profiles and each cluster is scored on its members' RAW "
+        "summed coverage (tier 'cluster'); the report counts, per aspect, how many "
+        "clusters support it. Needs a multi-sample source."
+    ),
+)
 def score_bams_cmd(
     events_dir,
     bams,
@@ -1912,6 +1936,7 @@ def score_bams_cmd(
     mappability_bigwig,
     calibration_gtf,
     registration,
+    cluster_profiles,
 ):
     """Score extracted events against 1-20 genome- or transcriptome-aligned BAMs."""
     setup_logging()
@@ -1946,6 +1971,7 @@ def score_bams_cmd(
         mappability_bigwig=mappability_bigwig,
         calibration_gtf=calibration_gtf,
         registration=registration,
+        cluster_profiles=cluster_profiles,
     )
     log_info(f"Scores written: {written or '(no events scored)'}")
 
@@ -2026,6 +2052,17 @@ def score_bams_cmd(
         "anyway; 'skip' does not check. The result is stored as provenance."
     ),
 )
+@click.option(
+    "--cluster-profiles",
+    is_flag=True,
+    default=False,
+    help=(
+        "Also score every locus on per-cluster profiles: runs are clustered on "
+        "depth-normalised profiles and each cluster is scored on its members' RAW "
+        "summed coverage (tier 'cluster'); the report counts, per aspect, how many "
+        "clusters support it. Needs a multi-sample source."
+    ),
+)
 def score_bigwig_cmd(
     events_dir,
     bigwigs,
@@ -2039,6 +2076,7 @@ def score_bigwig_cmd(
     mappability_bigwig,
     calibration_gtf,
     registration,
+    cluster_profiles,
 ):
     """Score extracted events against 1-N genomic bigwig coverage tracks.
 
@@ -2084,6 +2122,7 @@ def score_bigwig_cmd(
         mappability_bigwig=mappability_bigwig,
         calibration_gtf=calibration_gtf,
         registration=registration,
+        cluster_profiles=cluster_profiles,
     )
     log_info(f"Scores written: {written or '(no events scored)'}")
 
@@ -2399,6 +2438,17 @@ def consequential_cmd(
         "anyway; 'skip' does not check. The result is stored as provenance."
     ),
 )
+@click.option(
+    "--cluster-profiles",
+    is_flag=True,
+    default=False,
+    help=(
+        "Also score every locus on per-cluster profiles: runs are clustered on "
+        "depth-normalised profiles and each cluster is scored on its members' RAW "
+        "summed coverage (tier 'cluster'); the report counts, per aspect, how many "
+        "clusters support it. Needs a multi-sample source."
+    ),
+)
 def pipeline_cmd(
     out_dir,
     gtf_path,
@@ -2433,6 +2483,7 @@ def pipeline_cmd(
     psite_index_dir,
     calibration_gtf,
     registration,
+    cluster_profiles,
 ):
     """One-shot event-scoring run: extract-events → score → report.
 
@@ -2519,6 +2570,7 @@ def pipeline_cmd(
         mappability_bigwig=mappability_bigwig,
         calibration_gtf=calibration_gtf,
         registration=registration,
+        cluster_profiles=cluster_profiles,
         psite_index_dir=psite_index_dir,
         # feature source forwarded to extract-events
         sqlite_path=sqlite_path or None,

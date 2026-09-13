@@ -86,6 +86,40 @@ def persist_scores(
     return ";".join(written)
 
 
+def persist_profile_groups(store_dir: str, *, data_version: str, groups: List[dict]) -> str:
+    """Write cluster-group membership (one row per group) beside the scores:
+    ``<store>/data_version=<v>/profile_groups/part-<id>.parquet``."""
+    if not groups:
+        return ""
+    d = Path(store_dir) / f"data_version={data_version}" / "profile_groups"
+    d.mkdir(parents=True, exist_ok=True)
+    path = d / f"part-{uuid.uuid4().hex[:12]}.parquet"
+    pl.DataFrame(
+        groups,
+        schema={
+            "group_id": pl.Utf8,
+            "locus_id": pl.Utf8,
+            "chrom": pl.Utf8,
+            "strand": pl.Int64,
+            "start": pl.Int64,
+            "end": pl.Int64,
+            "cluster_id": pl.Int64,
+            "samples": pl.List(pl.Utf8),
+            "sample_count": pl.Int64,
+            "total_raw_reads": pl.Float64,
+            "clustering_id": pl.Utf8,
+        },
+    ).write_parquet(path)
+    return str(path)
+
+
+def read_profile_groups(store_dir: str, *, data_version: str) -> pl.DataFrame:
+    """Cluster-group membership written by persist_profile_groups."""
+    d = Path(store_dir) / f"data_version={data_version}" / "profile_groups"
+    files = sorted(d.glob("*.parquet")) if d.is_dir() else []
+    return pl.concat([pl.read_parquet(f) for f in files]) if files else pl.DataFrame()
+
+
 def list_data_versions(store_dir: str) -> List[str]:
     """Data versions present in a store, sorted."""
     root = Path(store_dir)
@@ -117,8 +151,12 @@ def read_scores(
 ) -> pl.DataFrame:
     """Read event scores from the fact_event_score store, optionally filtered."""
     root = Path(store_dir)
-    pattern = "**/*.parquet"
-    paths = [str(p) for p in sorted(root.rglob(pattern))]
+    # Score shards only: data_version=*/tier=*/ (or tier=*/ when pointed at one
+    # version) — never provenance or profile-group tables beside them.
+    shards = list(root.glob("data_version=*/tier=*/*.parquet")) + list(
+        root.glob("tier=*/*.parquet")
+    )
+    paths = [str(p) for p in sorted(shards)]
     if not paths:
         return pl.DataFrame()
     # Stores written by earlier versions lack newer columns (confidence,

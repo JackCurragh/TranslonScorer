@@ -71,6 +71,70 @@ evidence record described in docs/evidence_architecture.md.
   Docker dependency layer) now mirrors `pyproject.toml` and adds `scipy`,
   without which the significance statistics were silently null in the image.
 
+### Scores backed by stored measurements
+
+The score store keeps every run and says which run produced each row, the
+translon report separates "not supported" from "could not be tested",
+candidates carry their geometric relationships, loci can also be scored on
+per-cluster profiles, and every score is backed by stored measurements. Two
+scoring defects are fixed, so elongation and termination values change
+(thresholds version `v2`). See docs/evidence_architecture.md and
+docs/evidence_features.md.
+
+**Breaking behaviour changes**
+
+- Elongation `breadth` is the fraction of codons carrying candidate-frame
+  signal (was covered positions over span). With precise P-site assignment
+  only one position per codon carries signal, so the old value could not
+  exceed 1/3 and well-translated blocks failed the 0.2 gate. Expect many
+  elongation calls to move from UNSUPPORTED to SUPPORTED. The old value stays
+  in evidence as `covered_nt_fraction`.
+- The termination step is measured across the base after the stop codon (was
+  the stop codon's last base), so its windows start on codon position 1 and
+  the stop codon is the last upstream codon. `term_drop` and the
+  frame-resolved termination evidence change; the drop-off window was
+  already aligned.
+- `ScoreThresholds.version` is `v2`.
+- The store is append-only. Each run writes a uniquely named shard, and
+  writing an (event, profile group) already present in that data version and
+  tier raises `ScoreStoreConflict` instead of overwriting it: score changed
+  inputs under a new `--data-version`.
+- Report aspect calls have four states — SUPPORTED, AMBIGUOUS, UNSUPPORTED,
+  UNTESTABLE — with per-aspect counts (`{aspect}_n_events`, `_n_testable`,
+  `_n_supported`, `_n_ambiguous`, `_n_unsupported`), `_supported_frac` and
+  `_untestable_reason`. An aspect none of whose events could be measured is
+  UNTESTABLE, not UNSUPPORTED; on the pancreas bigWig cohort most former
+  UNSUPPORTED aspect labels are untestable. `consequential` leaves untestable
+  aspects out of its denominator.
+- A report is built from one data version; with several in the store, name
+  one with `--data-version`.
+
+**Added**
+
+- Run identity: every score row carries `run_id`, the fingerprint of
+  software and method version, thresholds, event set, coverage source, site,
+  annotation version and data version (`alignments.provenance.ScoreRunKey`).
+  The manifest is `provenance/run-<run_id>.json`.
+- `extract` writes `candidate_relationships/` (overlapping in the same or
+  another frame, nested in, contains, nearby start, nearby stop within 60 nt)
+  and `feature_contention/` to the events directory (`relationships.py`).
+  Geometry only: a relationship is not an explanation.
+- `--cluster-profiles` on the scoring commands. At each locus, runs are
+  clustered on depth-normalised profiles; each accepted cluster is scored on
+  the raw sum of its members' profiles as profile group `cluster:<locus>:<k>`
+  (`coverage/profile_groups.py`). Membership is stored in `profile_groups/`,
+  and the report adds `{aspect}_n_cluster_groups`,
+  `_n_cluster_groups_testable` and `_n_cluster_groups_supported`.
+- Measurement tables under `<store>/data_version=<v>/measurements/family=<name>/`
+  for four families — `boundary_window`, `frame_composition`,
+  `junction_reads`, `dropoff_window` — each row stamped with its `run_id`.
+  Rows an input cannot provide are kept with `measurable=false` and a reason.
+  Families are defined in `scoring/registry.py` (rendered to
+  docs/evidence_features.md); `scoring/derived.py` recomputes the scores from
+  the stored rows; `io.store.read_measurements` reads them.
+- Providers declare a `signal_unit`: `raw_count` (BAM, matrix) or
+  `track_units` (bigWig, bedGraph).
+
 ### Fixed
 
 - Three real runtime bugs surfaced by making `mypy` fatal:

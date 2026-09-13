@@ -5,7 +5,7 @@ init_rise/term_drop reads raw flanking *genomic* bases. When the true leader
 (or UTR) sits on the other side of a nearby intron, that flat window reads
 mostly intronic (zero-coverage) sequence instead of the correct spliced
 leader/UTR — spuriously inflating the step metric. See
-TranslonScorer.scoring.aspects._project_flank.
+TranslonScorer.scoring.primitives.project_flank.
 
 These tests build small synthetic (chrom, strand) intron maps and assert:
   1. flank_spliced=False / identical output when no splice_context is given
@@ -23,17 +23,17 @@ import polars as pl
 from tests.reference_scorer import score_events_scalar
 from TranslonScorer.model import ScoreThresholds
 from TranslonScorer.scoring.aspects import (
-    _project_flank,
     score_initiation_event,
     score_termination_event,
 )
+from TranslonScorer.scoring.primitives import project_flank
 from TranslonScorer.scoring.run import score_events
 
 _THR = ScoreThresholds()
 
 
 def test_project_flank_no_context_matches_flat():
-    pos_true, spliced = _project_flank(99, 1, 9, body_side=False, chrom=None, splice_context=None)
+    pos_true, spliced = project_flank(99, 1, 9, body_side=False, chrom=None, splice_context=None)
     assert not spliced
     assert pos_true == list(range(90, 99))
 
@@ -41,9 +41,7 @@ def test_project_flank_no_context_matches_flat():
 def test_project_flank_jumps_intron_plus_strand_outer():
     # Intron [40, 99): last exonic base upstream = 39.
     splice_ctx = {("chr1", "+"): [(40, 99)]}
-    pos, spliced = _project_flank(
-        99, 1, 9, body_side=False, chrom="chr1", splice_context=splice_ctx
-    )
+    pos, spliced = project_flank(99, 1, 9, body_side=False, chrom="chr1", splice_context=splice_ctx)
     assert spliced
     # 9nt immediately preceding pos in TRANSCRIPT order, jumping the intron:
     # 31..39 (ascending, ending at the exon boundary just before pos).
@@ -55,7 +53,7 @@ def test_project_flank_jumps_intron_minus_strand_outer():
     # positioned downstream (higher genomic coord) of pos is the "outer"
     # (leader) side for a minus-strand init event.
     splice_ctx = {("chr1", "-"): [(100, 160)]}
-    pos, spliced = _project_flank(
+    pos, spliced = project_flank(
         99, -1, 9, body_side=False, chrom="chr1", splice_context=splice_ctx
     )
     assert spliced
@@ -69,9 +67,7 @@ def test_project_flank_jumps_intron_minus_strand_outer():
 
 def test_project_flank_no_nearby_intron_falls_back_to_flat():
     splice_ctx = {("chr1", "+"): [(5000, 5100)]}  # far away, irrelevant
-    pos, spliced = _project_flank(
-        99, 1, 9, body_side=False, chrom="chr1", splice_context=splice_ctx
-    )
+    pos, spliced = project_flank(99, 1, 9, body_side=False, chrom="chr1", splice_context=splice_ctx)
     assert not spliced
     assert pos == list(range(90, 99))
 

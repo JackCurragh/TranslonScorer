@@ -10,8 +10,8 @@ Public API
 ----------
 _RECORD_SCHEMA      — Polars schema for the long-form score table
 _jsonable           — JSON-safe value coercion (inf → string)
-_decide_step        — coverage step evidence → (eligibility, call)
-_elong_evidence     — frame-sum tallies → elongation evidence dict
+decide_step        — coverage step evidence → (eligibility, call)
+elongation_evidence     — frame-sum tallies → elongation evidence dict
 event_record        — raw evidence dict → one long-form record dict
 """
 
@@ -83,7 +83,7 @@ def _jsonable(v):
 # ---------------------------------------------------------------------------
 
 
-def _decide_step(
+def decide_step(
     ev: dict,
     *,
     rise_thr: float,
@@ -126,7 +126,7 @@ def _decide_step(
     return "ELIGIBLE", "AMBIGUOUS"
 
 
-def _elong_evidence(
+def elongation_evidence(
     n: float,
     covered: int,
     clean_tot: float,

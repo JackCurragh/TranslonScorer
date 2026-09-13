@@ -697,18 +697,12 @@ def test_coverage_profile_apply_offsets_empty():
 
 
 def test_coverage_profile_prefix_sums_bit_identical():
-    """_prefix_sums/_range_sums in coverage/profile.py produce same results
-    as the re-exported versions in scoring/run.py (bit-identical after migration)."""
+    """primitives.prefix_sums / range_sums — the range-query kernel the
+    batched elongation scorer is built on."""
     import numpy as np
 
-    from TranslonScorer.coverage.psite_profile import _prefix_sums as prof_ps
-    from TranslonScorer.coverage.psite_profile import _range_sums as prof_rs
-    from TranslonScorer.scoring.run import _prefix_sums as run_ps
-    from TranslonScorer.scoring.run import _range_sums as run_rs
-
-    # They should be the same function object after the re-import
-    assert prof_ps is run_ps
-    assert prof_rs is run_rs
+    from TranslonScorer.scoring.primitives import prefix_sums as prof_ps
+    from TranslonScorer.scoring.primitives import range_sums as prof_rs
 
     pos = np.array([100, 101, 102, 103, 104, 105], dtype=np.int64)
     cnt = np.array([10.0, 5.0, 3.0, 8.0, 2.0, 6.0], dtype=np.float64)

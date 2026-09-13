@@ -8,7 +8,7 @@ Two separate jobs live here, deliberately kept apart:
    lenses agree? This is the `confidence` basis for §6 (see
    ``scoring/evidence.py``'s ``_RECORD_SCHEMA`` and ``compose_confidence``),
    not a new eligibility/call gate -- batteries never override
-   ``_decide_step``/``_elong_evidence``'s existing decisions.
+   ``decide_step``/``elongation_evidence``'s existing decisions.
 
 2. **Neighbor attribution** (`classify_neighbor_outcome` + the
    ``pair_*`` functions): given two candidate events in different frames at
@@ -45,7 +45,7 @@ def _agree(flags: Iterable[Optional[bool]]) -> Tuple[int, int]:
 
 def init_battery(evidence: dict, thr: ScoreThresholds) -> dict:
     """Initiation: Level (did density rise at all), Phase (periodicity_p
-    significant at most flanks -- reuses `_decide_step`'s own majority-of-
+    significant at most flanks -- reuses `decide_step`'s own majority-of-
     flanks logic), and two independent Uniformity readings that answer
     different questions (see significance_testing_plan.md §1's
     implementation note): `uniformity_gini` (magnitude concentration, low
@@ -271,7 +271,7 @@ def pair_elongation_neighbors(
     thr: ScoreThresholds,
 ) -> Dict[int, dict]:
     """Attribution outcome per elongation event against its competitors,
-    using the identifiability/competitor_share fields `_elong_evidence`
+    using the identifiability/competitor_share fields `elongation_evidence`
     already computes from `overlaps_df` -- no new neighbor-finding needed,
     since overlapping elongation candidates are already separate,
     independently-scored events (`score_elongation_batch`) by construction.
@@ -361,7 +361,7 @@ def pair_boundary_neighbors(
     event_id/type/chrom/strand/start/phase; events missing `chrom` or
     `phase` are skipped (evidence-only degrade, not a crash).
     """
-    from TranslonScorer.scoring.aspects import abs_frame
+    from TranslonScorer.scoring.primitives import abs_frame
 
     by_key: Dict[Tuple[str, int, str], List[dict]] = {}
     for r in events:

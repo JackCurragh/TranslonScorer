@@ -3,7 +3,7 @@
 
 These are evidence, not headline metrics (see scoring_model.md) -- riding in
 `boundary_axes_by_flank`, per flank length, both sides of the boundary. The
-one place they *can* change behaviour is `_decide_step`'s borderline band,
+one place they *can* change behaviour is `decide_step`'s borderline band,
 covered separately in this file and in test_splice_aware_flank.py.
 """
 
@@ -16,7 +16,6 @@ from TranslonScorer.model import ScoreThresholds
 from TranslonScorer.scoring.aspects import (
     _boundary_axes_for_flank,
     _breadth,
-    _codon_bins,
     _dropoff_after_share,
     _dropoff_continuity,
     _dropoff_significance,
@@ -27,20 +26,21 @@ from TranslonScorer.scoring.aspects import (
     score_initiation_event,
     score_termination_event,
 )
+from TranslonScorer.scoring.primitives import codon_bins
 
 _THR = ScoreThresholds()
 
 
 def test_codon_bins_frame0_is_first_of_each_triple():
     coverage = {0: 10.0, 1: 1.0, 2: 1.0, 3: 20.0, 4: 2.0, 5: 2.0}
-    total, frame0 = _codon_bins(coverage, list(range(6)))
+    total, frame0 = codon_bins(coverage, list(range(6)))
     assert total.tolist() == [12.0, 24.0]
     assert frame0.tolist() == [10.0, 20.0]
 
 
 def test_codon_bins_drops_trailing_partial_codon():
     coverage = {p: 1.0 for p in range(8)}
-    total, _ = _codon_bins(coverage, list(range(8)))
+    total, _ = codon_bins(coverage, list(range(8)))
     assert len(total) == 2  # 8 // 3, trailing 2 positions dropped
 
 

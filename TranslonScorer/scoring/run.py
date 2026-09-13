@@ -23,8 +23,7 @@ import polars as pl
 from TranslonScorer.events import SpliceContext
 from TranslonScorer.model import ScoreThresholds
 from TranslonScorer.scoring.aspects import (
-    _elong_body_uniformity,
-    _elong_frame_chisq,
+    elongation_profile_stats,
     score_initiation_event,
     score_junction_event,
     score_termination_event,
@@ -32,26 +31,13 @@ from TranslonScorer.scoring.aspects import (
 from TranslonScorer.scoring.attribution import compose_confidence
 from TranslonScorer.scoring.evidence import (
     _RECORD_SCHEMA,
-    _elong_evidence,
+    elongation_evidence,
     event_record,
 )
-from TranslonScorer.scoring.signature import (
-    cif,
-    cif_codon_contiguity,
-    cif_codon_significance,
-    orf_signal_vector,
-)
+from TranslonScorer.scoring.primitives import orf_signal_vector, prefix_sums, range_sums
 
 DEFAULT_THRESHOLDS = ScoreThresholds()
 
-
-# ---------------------------------------------------------------------------
-# Prefix-sum helpers — canonical implementation in coverage/profile.py
-# ---------------------------------------------------------------------------
-from TranslonScorer.coverage.psite_profile import (  # noqa: E402, F401
-    _prefix_sums,
-    _range_sums,
-)
 
 # ---------------------------------------------------------------------------
 # Vectorised elongation kernel
@@ -100,7 +86,7 @@ def _accumulate_contended_coverage(
         return contended_total, contended_frame, contended_nt, competitor_frames
 
     # Merge each event's overlap intervals, collecting flat (start, end, row)
-    # segments to sum in one vectorised _range_sums call.
+    # segments to sum in one vectorised range_sums call.
     seg_starts: List[int] = []
     seg_ends: List[int] = []
     seg_rows: List[int] = []
@@ -129,7 +115,7 @@ def _accumulate_contended_coverage(
     seg_start = _np.array(seg_starts, dtype=_np.int64)
     seg_end = _np.array(seg_ends, dtype=_np.int64)
     seg_row = _np.array(seg_rows)
-    seg_total, seg_frame, _ = _range_sums(pos_sorted, cum_total, cum_by_frame, seg_start, seg_end)
+    seg_total, seg_frame, _ = range_sums(pos_sorted, cum_total, cum_by_frame, seg_start, seg_end)
     _np.add.at(contended_total, seg_row, seg_total)
     _np.add.at(contended_frame, seg_row, seg_frame)
     _np.add.at(contended_nt, seg_row, (seg_end - seg_start))
@@ -144,11 +130,11 @@ def score_elongation_batch(
     thr: ScoreThresholds = DEFAULT_THRESHOLDS,
 ) -> Dict[int, dict]:
     """Vectorised elongation: per-event per-frame sums via coverage prefix sums,
-    then shared _elong_evidence. Identical decision logic to the scalar path;
+    then shared elongation_evidence. Identical decision logic to the scalar path;
     only the summation is vectorised."""
     if elong.is_empty():
         return {}
-    pos_sorted, cum_total, cum_by_frame = _prefix_sums(cov_pos, cov_cnt)
+    pos_sorted, cum_total, cum_by_frame = prefix_sums(cov_pos, cov_cnt)
     # cum_total is a prefix array (len n+1, [0] = 0), so this recovers the
     # sorted counts without a second argsort. Needed because CIF is per-codon
     # and cannot be derived from event-level frame sums.
@@ -160,7 +146,7 @@ def score_elongation_batch(
     strand = elong["strand"].to_numpy().astype(_np.int64)
     expected_frame = _np.where(strand > 0, _np.mod(-phase, 3), _np.mod(phase, 3))
 
-    total_reads, frame_reads, covered_positions = _range_sums(
+    total_reads, frame_reads, covered_positions = range_sums(
         pos_sorted, cum_total, cum_by_frame, starts, ends
     )
     row_of_event = {int(e): i for i, e in enumerate(event_ids)}
@@ -195,11 +181,7 @@ def score_elongation_batch(
             int(expected_frame[row]),
             int(strand[row]),
         )
-        cif_sig = cif_codon_significance(
-            vec, min_reads=thr.cif_codon_min_reads, alpha=thr.periodicity_significance_alpha
-        )
-        cif_contig = cif_codon_contiguity(cif_sig["sig_mask"]) if cif_sig else None
-        out[int(event_id)] = _elong_evidence(
+        out[int(event_id)] = elongation_evidence(
             float(total_reads[row]),
             int(covered_positions[row]),
             clean_total,
@@ -211,14 +193,7 @@ def score_elongation_batch(
             int(contended_nt[row]),
             int(ends[row] - starts[row]),
             thr,
-            cif_value=cif(vec),
-            n_codons=(len(vec) // 3) if len(vec) else None,
-            frame_chisq_p=_elong_frame_chisq(frame_reads[row].tolist()),
-            cif_significance=cif_sig,
-            cif_contiguity=cif_contig,
-            body_uniformity_p=_elong_body_uniformity(
-                vec, min_codons=thr.elong_uniformity_min_codons
-            ),
+            **elongation_profile_stats(vec, frame_reads[row].tolist(), thr),
         )
     return out
 

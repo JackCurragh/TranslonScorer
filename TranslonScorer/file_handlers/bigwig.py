@@ -37,6 +37,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from ..utils.chrom import resolve_chrom
 from ..utils.logging import log_error, log_warning
 
 
@@ -364,16 +365,11 @@ def process_genomic_bigwig(bw_handle, exon_df):
         # Get chromosome for this transcript
         chrom = tran_exons["chr"][0]
 
-        # Skip if chromosome not in BigWig
-        if chrom not in bw_chroms:
-            # Try without 'chr' prefix
-            if chrom.startswith("chr") and chrom[3:] in bw_chroms:
-                chrom = chrom[3:]
-            # Try with 'chr' prefix
-            elif f"chr{chrom}" in bw_chroms:
-                chrom = f"chr{chrom}"
-            else:
-                continue
+        # Skip if the BigWig has no equivalent of this chromosome
+        resolved = resolve_chrom(chrom, bw_chroms)
+        if resolved is None:
+            continue
+        chrom = resolved
 
         # Collect sparse positions/values directly (vectorized)
         sparse_pos: list[int] = []

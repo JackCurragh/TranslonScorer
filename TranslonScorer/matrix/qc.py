@@ -248,7 +248,6 @@ from TranslonScorer.events import (  # noqa: F401, E402
     _build_frame_intervals,
     _deconflict_intervals,
 )
-from TranslonScorer.io.bam import normalise_chrom as _normalise_chrom  # noqa: F401
 
 # Re-export shims — implementations live in TranslonScorer.qc / TranslonScorer.events
 from TranslonScorer.qc import (  # noqa: F401, E402
@@ -257,6 +256,7 @@ from TranslonScorer.qc import (  # noqa: F401, E402
     _nudge_to_frame0,
     _ribometric_frame_scores,
 )
+from TranslonScorer.utils.chrom import resolve_chrom
 
 
 def periodicity_qc(
@@ -366,7 +366,7 @@ def periodicity_qc(
         if frame_ivs:
             groups: Dict[Tuple[str, str], Tuple[List[int], List[int]]] = {}
             for rid, (asite, chrom, length, strand) in read_pos.items():
-                norm = _normalise_chrom(chrom, bam_refs) or chrom
+                norm = resolve_chrom(chrom, bam_refs) or chrom
                 key = (norm, strand)
                 if key not in groups:
                     groups[key] = ([], [])
@@ -512,7 +512,7 @@ def _scan_partition_loci(
 
     groups: Dict[Tuple[str, str], Tuple[List[int], List[int]]] = {}
     for rid, (asite, chrom, strand) in read_pos.items():
-        key = (_normalise_chrom(chrom, bam_refs) or chrom, strand)
+        key = (resolve_chrom(chrom, bam_refs) or chrom, strand)
         groups.setdefault(key, ([], []))
         groups[key][0].append(rid)
         groups[key][1].append(asite)

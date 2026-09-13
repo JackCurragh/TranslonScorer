@@ -29,6 +29,7 @@ from TranslonScorer.coverage.base import MAPPABILITY_LEDGER_SCHEMA
 from TranslonScorer.coverage.psite_profile import site_position
 from TranslonScorer.model import OffsetParams, Region
 from TranslonScorer.offsets import global_offsets, make_offset_table, metagene_offsets
+from TranslonScorer.utils.chrom import resolve_chrom
 
 PathLike = Union[str, Path]
 
@@ -152,7 +153,7 @@ class BamSetProvider:
         with pysam.AlignmentFile(str(bam_path), "rb") as bam:
             refs = set(bam.references)
             for chrom, spos, strand in self._start_codons:
-                fc = _resolve_chrom(chrom, refs)
+                fc = resolve_chrom(chrom, refs)
                 if fc is None:
                     continue
                 for rec in bam.fetch(fc, max(0, spos - win), spos + win):
@@ -230,7 +231,7 @@ class BamSetProvider:
                 with pysam.AlignmentFile(str(bam_path), "rb") as bam:
                     refs = set(bam.references)
                     for region in regions:
-                        chrom = _resolve_chrom(region.chrom, refs)
+                        chrom = resolve_chrom(region.chrom, refs)
                         if chrom is None:
                             continue
                         for rec in bam.fetch(chrom, region.start, region.end):
@@ -389,7 +390,7 @@ class BamSetProvider:
                 with pysam.AlignmentFile(str(bam_path), "rb") as bam:
                     refs = set(bam.references)
                     for chrom, donor, acceptor, strand, junc_id in junctions:
-                        fc = _resolve_chrom(chrom, refs)
+                        fc = resolve_chrom(chrom, refs)
                         if fc is None:
                             continue
                         for rec in bam.fetch(fc, max(0, donor - 1), donor + 1):
@@ -463,14 +464,6 @@ def _junction_rows_to_df(rows: List[dict], out_schema: dict, by_sample: bool) ->
         },
         schema=out_schema,
     )
-
-
-def _resolve_chrom(chrom: str, refs: set) -> Optional[str]:
-    """Resolve a chromosome name against the set of BAM references."""
-    if chrom in refs:
-        return chrom
-    alt = f"chr{chrom}" if not chrom.startswith("chr") else chrom[3:]
-    return alt if alt in refs else None
 
 
 def _is_unique(rec) -> bool:

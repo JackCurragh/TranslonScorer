@@ -8,6 +8,7 @@ them to other formats, including coordinate transformations.
 import polars as pl
 import pyBigWig as bw
 
+from ..utils.chrom import resolve_chrom
 from ..utils.logging import log_error, log_info, log_warning
 
 
@@ -113,7 +114,6 @@ def bedtobigwig(bedfile, chromsize, filename):
 
     # Get unique chromosomes from bedGraph
     bed_chroms = set(bed_data["chrom"].unique())
-    bed_has_chr = any(c.startswith("chr") for c in bed_chroms)
 
     log_info("Reading chromosome sizes")
     # Read chromosome sizes file and normalize to match bedGraph format
@@ -121,11 +121,8 @@ def bedtobigwig(bedfile, chromsize, filename):
     with open(chromsize, "r") as f:
         for line in f:
             chrom, size = line.strip().split("\t")
-            # Normalize chromosome name to match bedGraph format
-            if bed_has_chr and not chrom.startswith("chr"):
-                chrom = f"chr{chrom}"
-            elif not bed_has_chr and chrom.startswith("chr"):
-                chrom = chrom[3:]  # Remove 'chr' prefix
+            # Use the bedGraph's own spelling of this chromosome where it has one
+            chrom = resolve_chrom(chrom, bed_chroms) or chrom
             chrom_sizes[chrom] = int(size)
 
     log_info(f"Found {len(chrom_sizes)} chromosomes in sizes file")

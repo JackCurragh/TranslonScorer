@@ -35,19 +35,6 @@ def parse_read_id(qname: str) -> Optional[int]:
 
 
 # ---------------------------------------------------------------------------
-# Chromosome name normalisation
-# ---------------------------------------------------------------------------
-
-
-def normalise_chrom(chrom: str, bam_refs: set) -> Optional[str]:
-    """Return the BAM-reference name matching `chrom`, handling chr-prefix mismatches."""
-    if chrom in bam_refs:
-        return chrom
-    alt = f"chr{chrom}" if not chrom.startswith("chr") else chrom[3:]
-    return alt if alt in bam_refs else None
-
-
-# ---------------------------------------------------------------------------
 # CIGAR helpers
 # ---------------------------------------------------------------------------
 

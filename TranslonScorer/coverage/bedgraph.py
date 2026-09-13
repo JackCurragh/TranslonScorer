@@ -36,6 +36,7 @@ import numpy as np
 import polars as pl
 
 from TranslonScorer.model import Region
+from TranslonScorer.utils.chrom import resolve_chrom
 
 PathLike = Union[str, Path]
 
@@ -162,7 +163,8 @@ class BedgraphSetProvider:
             for path, strand_val in sources:
                 index = self._index(path)
                 for region in regions:
-                    hit = index.get(region.chrom)
+                    src_chrom = resolve_chrom(region.chrom, index)
+                    hit = index.get(src_chrom) if src_chrom is not None else None
                     if hit is None:
                         continue
                     starts, ends, values = hit

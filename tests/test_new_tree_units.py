@@ -178,16 +178,6 @@ def test_parse_read_id():
     assert parse_read_id("no-id-here") is None
 
 
-def test_normalise_chrom():
-    from TranslonScorer.io.bam import normalise_chrom
-
-    refs = {"chr1", "chr2"}
-    assert normalise_chrom("chr1", refs) == "chr1"  # direct
-    assert normalise_chrom("1", refs) == "chr1"  # add prefix
-    assert normalise_chrom("chr3", refs) is None  # absent
-    assert normalise_chrom("2", {"2"}) == "2"  # strip prefix path
-
-
 def test_cigar_blocks_splits_on_intron():
     from TranslonScorer.io.bam import cigar_blocks
 

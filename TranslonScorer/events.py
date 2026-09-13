@@ -19,7 +19,7 @@ from typing import Dict, List, Optional, Set, Tuple
 
 import polars as pl
 
-from TranslonScorer.io.bam import normalise_chrom as _normalise_chrom
+from TranslonScorer.utils.chrom import resolve_chrom
 
 # ---------------------------------------------------------------------------
 # Splice-context helpers
@@ -651,7 +651,7 @@ def _build_frame_intervals(
 
     for row in cds_df.iter_rows(named=True):
         chrom = str(row["chr"])
-        norm = _normalise_chrom(chrom, bam_refs)
+        norm = resolve_chrom(chrom, bam_refs)
         if norm is None:
             continue
         strand = str(row["strand"])

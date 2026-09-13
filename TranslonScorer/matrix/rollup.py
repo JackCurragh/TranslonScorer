@@ -47,6 +47,7 @@ import pysam
 from TranslonScorer.io.matrix import require_bam
 from TranslonScorer.utils.narrow import as_int
 
+from ..utils.chrom import resolve_chrom
 from ..utils.logging import log_info
 from .qc import (
     _assign_frames_sweep,
@@ -55,7 +56,6 @@ from .qc import (
     _count_parquets,
     _discover_bam,
     _manifest,
-    _normalise_chrom,
     _parse_read_id,
     _ribometric_frame_scores,
     _samples_df,
@@ -137,7 +137,7 @@ def _scan_partition_alignments(
             aln_rid.append(rid)
             aln_len.append(length)
             aln_strand.append(strand)
-            aln_chrom.append(_normalise_chrom(rec.reference_name, bam_refs) or rec.reference_name)
+            aln_chrom.append(resolve_chrom(rec.reference_name, bam_refs) or rec.reference_name)
             aln_asite.append(asite)
 
     n = len(aln_rid)
@@ -691,15 +691,7 @@ def _prof_worker(pdir_str: str) -> bytes:
     rid, gcode, pos = [], [], []
     with pysam.AlignmentFile(str(bam), "rb") as bf:
         for chrom, strand, start, stop, gc in _PCTX["regions"]:
-            fetch_chrom = (
-                chrom
-                if chrom in bam_refs
-                else (
-                    f"chr{chrom}"
-                    if f"chr{chrom}" in bam_refs
-                    else (chrom[3:] if chrom[3:] in bam_refs else None)
-                )
-            )
+            fetch_chrom = resolve_chrom(chrom, bam_refs)
             if fetch_chrom is None:
                 continue
             want_rev = strand == "-"
@@ -952,15 +944,7 @@ def _cov_worker(pdir_str: str) -> bytes:
     _t0 = time.perf_counter()
     with pysam.AlignmentFile(str(bam), "rb") as bf:
         for chrom, start, stop in _PCTX["regions"]:
-            fc = (
-                chrom
-                if chrom in bam_refs
-                else (
-                    f"chr{chrom}"
-                    if f"chr{chrom}" in bam_refs
-                    else (chrom[3:] if chrom[3:] in bam_refs else None)
-                )
-            )
+            fc = resolve_chrom(chrom, bam_refs)
             if fc is None:
                 continue
             for rec in bf.fetch(fc, max(0, start), stop):
@@ -1129,15 +1113,7 @@ def _junc_worker(pdir_str: str) -> bytes:
     rid, jid, kind = [], [], []
     with pysam.AlignmentFile(str(bam), "rb") as bf:
         for chrom, donor, acceptor, strand, jjid in _PCTX["junctions"]:
-            fc = (
-                chrom
-                if chrom in bam_refs
-                else (
-                    f"chr{chrom}"
-                    if f"chr{chrom}" in bam_refs
-                    else (chrom[3:] if chrom[3:] in bam_refs else None)
-                )
-            )
+            fc = resolve_chrom(chrom, bam_refs)
             if fc is None:
                 continue
             for rec in bf.fetch(fc, max(0, donor), donor + 1):
@@ -1622,7 +1598,7 @@ def build_feature_exon_index(
     raw: Dict[Tuple[str, str], List[Tuple[int, int, str, int]]] = {}
     for row in cds_df.iter_rows(named=True):
         chrom = str(row.get("chr", row.get("chrom", "")))
-        norm = _normalise_chrom(chrom, bam_refs)
+        norm = resolve_chrom(chrom, bam_refs)
         if norm is None:
             continue
         strand = str(row["strand"])
@@ -1716,7 +1692,7 @@ def _scan_partition_tx(
                 continue
             rec_count[rid] += 1
             strand = "-" if rec.is_reverse else "+"
-            chrom = _normalise_chrom(rec.reference_name, bam_refs) or rec.reference_name
+            chrom = resolve_chrom(rec.reference_name, bam_refs) or rec.reference_name
             if rec.is_reverse:
                 five_prime = as_int(rec.reference_end) - 1
             else:

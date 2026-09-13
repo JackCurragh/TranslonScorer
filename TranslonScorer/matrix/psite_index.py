@@ -51,7 +51,6 @@ import pysam
 
 from TranslonScorer.utils.narrow import as_int
 
-from ..io.bam import normalise_chrom as _normalise_chrom
 from ..io.matrix import (
     _count_parquets,
     _discover_bam,
@@ -60,6 +59,7 @@ from ..io.matrix import (
     _samples_df,
     require_bam,
 )
+from ..utils.chrom import resolve_chrom
 from ..utils.logging import log_info, log_warning
 from .qc import _bam_chroms, _build_frame_intervals, fast_reads_qc
 
@@ -142,10 +142,8 @@ def calibrate_cohort(
     # Phase 1a: offset calibration via matrix rollup
     cal_cds = cds_df
     if chrom:
-        cal_cds = cds_df.filter(pl.col("chr") == chrom)
-        if cal_cds.is_empty():
-            alt = chrom[3:] if chrom.startswith("chr") else f"chr{chrom}"
-            cal_cds = cds_df.filter(pl.col("chr") == alt)
+        cal_chrom = resolve_chrom(chrom, set(cds_df["chr"].unique().to_list()))
+        cal_cds = cds_df.filter(pl.col("chr") == cal_chrom) if cal_chrom else cds_df.clear()
         if cal_cds.is_empty():
             log_info(
                 f"calibrate_cohort: no CDS entries for chrom={chrom}; "
@@ -338,7 +336,7 @@ def _build_worker(pdir_str: str) -> bytes:
                 continue
             is_rev = rec.is_reverse
             p5 = as_int(rec.reference_end) - 1 if is_rev else int(rec.reference_start)
-            chrom = _normalise_chrom(rec.reference_name, bam_refs) or rec.reference_name
+            chrom = resolve_chrom(rec.reference_name, bam_refs) or rec.reference_name
             read_id_list.append(rid)
             pos5_list.append(p5)
             length_list.append(length)
@@ -495,7 +493,8 @@ def build_psite_index(
     frame_ivs = _build_frame_intervals(cds_df, cds_df, bam_refs)
     if chrom:
         # restrict CDS intervals to target chrom — reads on other chroms are skipped
-        frame_ivs = {k: v for k, v in frame_ivs.items() if k[0] == chrom or k[0] == f"chr{chrom}"}
+        target = resolve_chrom(chrom, bam_refs) or chrom
+        frame_ivs = {k: v for k, v in frame_ivs.items() if k[0] == target}
 
     mp0, manifest0 = _manifest(dirs[0])
     sample_map = _samples_df(mp0, manifest0).select(

@@ -27,6 +27,7 @@ from typing import Dict, List, Optional, Tuple, Union
 import polars as pl
 
 from TranslonScorer.model import Region
+from TranslonScorer.utils.chrom import resolve_chrom
 
 PathLike = Union[str, Path]
 
@@ -158,15 +159,16 @@ class BigwigSetProvider:
                         # out-of-bounds intervals — which would otherwise drop all
                         # coverage for the whole (merged) region. Skip chroms the
                         # bigwig doesn't carry.
-                        clen = chrom_lens.get(region.chrom)
-                        if clen is None:
+                        src_chrom = resolve_chrom(region.chrom, chrom_lens)
+                        if src_chrom is None:
                             continue
+                        clen = chrom_lens[src_chrom]
                         rstart = max(0, region.start)
                         rend = min(region.end, int(clen))
                         if rstart >= rend:
                             continue
                         try:
-                            vals = bw.values(region.chrom, rstart, rend, numpy=False)
+                            vals = bw.values(src_chrom, rstart, rend, numpy=False)
                         except RuntimeError:
                             vals = None
                         if vals is None:

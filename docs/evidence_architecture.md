@@ -1,7 +1,7 @@
 # TranslonScorer: evidence architecture and scoring redesign
 
-**Status:** agreed direction, 2026-09-13. Nothing here is implemented yet. Once
-Phase 1a lands, this supersedes the aspect-call output model described in
+**Status:** agreed direction, 2026-09-13. Phase 0 (§4, §39) is implemented;
+Phase 1 onward is not. Once Phase 1a lands, this supersedes the aspect-call output model described in
 `scoring_model.md`. The motivating defects are recorded in the scoring audit of
 `main @ 152ce68` (v0.3.1).
 

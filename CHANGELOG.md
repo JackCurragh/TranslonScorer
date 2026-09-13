@@ -6,6 +6,71 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Trusted inputs and explicit missing evidence
+
+No scoring metric changes: what changes is which inputs are trusted (P-site
+offsets, frame registration, chromosome names, junction reads) and what the
+output says when something could not be measured. Part of the move to an
+evidence record described in docs/evidence_architecture.md.
+
+**Breaking behaviour changes**
+
+- `score-bams` and `pipeline` default to `--offset-method metagene` (was
+  `global`, a flat offset for every read length). Offsets come from reads
+  around the annotated start codons of the new `--calibration-gtf`, or,
+  without it, from frame consistency over the longest candidate blocks. The
+  candidate starts under test are no longer used as calibration truth.
+- Read lengths are QC'd per BAM: a length whose reads land out of frame over
+  the reference blocks is dropped. A read of a length with no calibrated
+  offset is skipped instead of being given the global offset; metagene on
+  transcriptome BAMs is an error asking for explicit offsets.
+  `build-psite-index` drops uncalibrated (sample, length) pairs instead of
+  indexing them at a flat default of 15, and fails when none remain.
+- Scoring commands run a frame-registration pre-flight before scoring
+  (`--registration {enforce,warn,skip}`, default `enforce`): coverage that is
+  clearly periodic in the wrong frame stops the run.
+- Every event gets a score row. Events on a chromosome the coverage source
+  lacks, and junction events from a source that cannot measure junctions, are
+  recorded with the new `unavailable_reason` column instead of being dropped
+  or silently scored as zero; an empty coverage result is scored (zero reads)
+  instead of skipping the chromosome.
+- Coverage-provider read failures raise `ProviderReadError` naming the file
+  instead of being swallowed per file.
+- BAM junction evidence follows the provider's multimapper policy (unique by
+  default) and counts only sense-strand, non-supplementary reads, as coverage
+  already did. On the GAPDH cohort BAM this lowers confident spanning reads
+  from 2,342 to 352 (GAPDH's processed pseudogenes make most of its reads
+  multimappers). The matrix path no longer counts secondary, supplementary
+  or antisense reads.
+
+**Added**
+
+- `coverage/registration.py`: per-strand frame-registration check against
+  annotated CDS or the longest candidate blocks; result stored as
+  `<store>/data_version=<v>/provenance/registration.json`.
+- Offset provenance (`provenance/offsets.json`): per-BAM source, whether the
+  absolute codon register was calibrated, the offset table and per-length QC.
+- Provider `capabilities` and `chromosomes()`; `coverage.base.ProviderReadError`.
+- `utils/chrom.py` (one chromosome-name resolver: `1`/`chr1`, `M`/`MT`/`chrM`),
+  `io/junctions.py` (one junction-read classifier), `scoring/primitives.py`
+  (the scorer's measurement helpers as a public interface).
+- `tests/synthetic_riboseq.py`: a deterministic, sub-second Ribo-seq-like
+  dataset with known offsets, junctions and a misregistered track, so CI
+  exercises the BAM, offset, junction, registration and track paths (35
+  real-data tests still skip in CI for want of cohort data).
+
+**Fixed**
+
+- The bigWig and bedGraph providers matched chromosome names exactly, so an
+  Ensembl GTF (`12`) against a UCSC track (`chr12`) silently produced no
+  coverage for the whole chromosome.
+- polars `is_in` called with a same-dtype Series (deprecated) in four places.
+- `read_scores` reads stores written before newer columns existed.
+- Removed `run_test.sh` (called a command that no longer exists), its
+  `test_output/` fixtures and a dead README link; `requirements.txt` (the
+  Docker dependency layer) now mirrors `pyproject.toml` and adds `scipy`,
+  without which the significance statistics were silently null in the image.
+
 ### Fixed
 
 - Three real runtime bugs surfaced by making `mypy` fatal:

@@ -165,8 +165,7 @@ translonscorer pipeline \
 
 `--chrom` restricts which **events** are extracted (a tractable scope); it does
 not restrict the matrix — all partitions are still read. Omit it for the whole
-genome. See [`runs/run_matrix_scoring.sh`](runs/run_matrix_scoring.sh) for a
-reproducible matrix run you can copy.
+genome.
 
 BAM/bigWig mode needs no index — it calibrates its own offsets per file (see
 `--offset-method`). That is the only difference between the two modes: the

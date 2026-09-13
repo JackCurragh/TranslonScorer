@@ -428,7 +428,9 @@ def test_score_events_over_provider_empty_events():
     assert out.is_empty()
 
 
-def test_score_events_over_provider_empty_coverage_skips():
+def test_score_events_over_provider_empty_coverage_keeps_every_event():
+    """No reads near the events is a measurement (zero), not a reason to drop
+    them: every event still gets a row (docs/evidence_architecture.md §4.6)."""
     from TranslonScorer.events import extract_events
     from TranslonScorer.scoring.run import DEFAULT_THRESHOLDS
     from TranslonScorer.workflows import _score_events_over_provider
@@ -443,7 +445,11 @@ def test_score_events_over_provider_empty_coverage_skips():
         tier="t",
         thr=DEFAULT_THRESHOLDS,
     )
-    assert out.is_empty()
+    assert out.height == events.height
+    assert out["n_reads"].sum() == 0
+    assert out["eligibility"].unique().to_list() == ["INSUFFICIENT"]
+    measured = out.filter(pl.col("aspect") != "junction")
+    assert measured["unavailable_reason"].is_null().all()
 
 
 # ===========================================================================

@@ -21,11 +21,11 @@ oxbow   — optional faster reader (falls back to pysam when unavailable)
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Dict, List, Optional, Set, Tuple, Union
 
 import polars as pl
 
-from TranslonScorer.coverage.base import MAPPABILITY_LEDGER_SCHEMA
+from TranslonScorer.coverage.base import MAPPABILITY_LEDGER_SCHEMA, ProviderReadError
 from TranslonScorer.coverage.psite_profile import site_position
 from TranslonScorer.io.bam import is_unique
 from TranslonScorer.io.junctions import JunctionReadPolicy, junction_reads
@@ -55,6 +55,8 @@ class BamSetProvider:
                    genome coordinates via exon_df before profiling).
     sample_names  : optional list of sample names (one per BAM in order).
     """
+
+    capabilities = frozenset({"coverage", "strand", "read_length", "junctions"})
 
     def __init__(
         self,
@@ -253,8 +255,8 @@ class BamSetProvider:
                             bam_rows.append(
                                 {"sample_id": sample_id, "strand": strand, "pos": pos, "count": 1.0}
                             )
-            except (OSError, ValueError):
-                continue
+            except (OSError, ValueError) as exc:
+                raise ProviderReadError(f"failed reading BAM {bam_path}: {exc}") from exc
 
             rows.extend(bam_rows)
 
@@ -314,8 +316,8 @@ class BamSetProvider:
                     if length == 0:
                         continue
                     per_read[rec.query_name].append((tran_id, int(rec.reference_start), length))
-        except (OSError, ValueError):
-            return []
+        except (OSError, ValueError) as exc:
+            raise ProviderReadError(f"failed reading BAM {bam_path}: {exc}") from exc
 
         # Region membership test (genomic span, chrom-aware).
         def _in_regions(chrom: str, pos: int) -> bool:
@@ -352,6 +354,26 @@ class BamSetProvider:
                         {"sample_id": sample_id, "strand": strand, "pos": gpos, "count": weight}
                     )
         return out
+
+    def chromosomes(self) -> Set[str]:
+        """Genomic contigs this provider can report on.
+
+        Genome BAMs: the union of their references. Transcriptome BAMs project
+        onto the exon model, so its chromosomes are the ones reported.
+        """
+        if self._transcriptome:
+            assert self._exon_df is not None  # guaranteed by __init__ guard
+            return set(self._exon_df["chr"].cast(pl.Utf8).unique().to_list())
+        import pysam
+
+        names: Set[str] = set()
+        for bam_path in self._bams:
+            try:
+                with pysam.AlignmentFile(str(bam_path), "rb") as bam:
+                    names.update(bam.references)
+            except (OSError, ValueError) as exc:
+                raise ProviderReadError(f"failed reading BAM {bam_path}: {exc}") from exc
+        return names
 
     def size_factors(self) -> Dict[str, float]:
         """Library-size normalisation factors (median-ratio; 1.0 per sample until computed)."""
@@ -402,8 +424,8 @@ class BamSetProvider:
                             if by_sample:
                                 row["sample_id"] = sample_id
                             rows.append(row)
-            except (OSError, ValueError):
-                continue
+            except (OSError, ValueError) as exc:
+                raise ProviderReadError(f"failed reading BAM {bam_path}: {exc}") from exc
 
         if not rows:
             return pl.DataFrame(schema=out_schema)

@@ -30,7 +30,7 @@ from __future__ import annotations
 
 import gzip
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Dict, List, Optional, Set, Tuple, Union
 
 import numpy as np
 import polars as pl
@@ -94,6 +94,11 @@ class BedgraphSetProvider:
     stranded    : if True every entry must be a {'forward','reverse'} dict and
                   coverage() emits a `strand` column (1 forward, -1 reverse).
     """
+
+    @property
+    def capabilities(self) -> frozenset:
+        """Per-base signal only; strand when given forward/reverse tracks."""
+        return frozenset({"coverage", "strand"} if self._stranded else {"coverage"})
 
     def __init__(
         self,
@@ -188,6 +193,17 @@ class BedgraphSetProvider:
             ["pos"] + (["strand"] if self._stranded else []) + (["sample_id"] if by_sample else [])
         )
         return df.group_by(group_cols).agg(pl.col("count").sum()).sort(group_cols)
+
+    def chromosomes(self) -> Set[str]:
+        """Contig names present in any of this provider's bedGraph files."""
+        names: Set[str] = set()
+        for entry in self._bedgraphs:
+            paths = (
+                [v for v in entry.values() if v is not None] if isinstance(entry, dict) else [entry]
+            )
+            for path in paths:
+                names.update(self._index(path).keys())
+        return names
 
     def size_factors(self) -> Dict[str, float]:
         """Return 1.0 per file (external normalisation assumed)."""

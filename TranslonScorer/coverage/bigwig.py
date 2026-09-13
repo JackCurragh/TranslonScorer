@@ -22,14 +22,38 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Dict, Iterable, List, Optional, Set, Tuple, Union
 
 import polars as pl
 
+from TranslonScorer.coverage.base import ProviderReadError
 from TranslonScorer.model import Region
 from TranslonScorer.utils.chrom import resolve_chrom
 
 PathLike = Union[str, Path]
+
+
+def _open_bigwig(pyBigWig, path: PathLike):
+    """Open a bigwig or raise ProviderReadError — pyBigWig returns None or
+    raises RuntimeError depending on the failure."""
+    try:
+        bw = pyBigWig.open(str(path))
+    except RuntimeError as exc:
+        raise ProviderReadError(f"cannot open bigwig {path}: {exc}") from exc
+    if bw is None:
+        raise ProviderReadError(f"cannot open bigwig {path}")
+    return bw
+
+
+def _entry_paths(entries: Iterable) -> List[PathLike]:
+    """Every file path named by a list of path or {'forward','reverse'} entries."""
+    paths: List[PathLike] = []
+    for entry in entries:
+        if isinstance(entry, dict):
+            paths.extend(v for v in entry.values() if v is not None)
+        elif entry is not None:
+            paths.append(entry)
+    return paths
 
 
 class BigwigSetProvider:
@@ -54,6 +78,11 @@ class BigwigSetProvider:
                   one unstranded pileup — only useful for coverage QC, not
                   strand-sensitive event scoring).
     """
+
+    @property
+    def capabilities(self) -> frozenset:
+        """Per-base signal only; strand when given forward/reverse tracks."""
+        return frozenset({"coverage", "strand"} if self._stranded else {"coverage"})
 
     def __init__(
         self,
@@ -149,8 +178,8 @@ class BigwigSetProvider:
             for path, strand_val in sources:
                 if path is None:
                     continue
+                bw = _open_bigwig(pyBigWig, path)
                 try:
-                    bw = pyBigWig.open(str(path))
                     chrom_lens = bw.chroms()
                     for region in regions:
                         # Clamp the (padded) window to the chromosome bounds: an
@@ -169,8 +198,11 @@ class BigwigSetProvider:
                             continue
                         try:
                             vals = bw.values(src_chrom, rstart, rend, numpy=False)
-                        except RuntimeError:
-                            vals = None
+                        except RuntimeError as exc:
+                            raise ProviderReadError(
+                                f"failed reading {src_chrom}:{rstart}-{rend} from bigwig "
+                                f"{path}: {exc}"
+                            ) from exc
                         if vals is None:
                             continue
                         for i, v in enumerate(vals):
@@ -185,9 +217,8 @@ class BigwigSetProvider:
                             if by_sample:
                                 row["sample_id"] = sample_id
                             all_rows.append(row)
+                finally:
                     bw.close()
-                except Exception:
-                    continue
 
         if not all_rows:
             return pl.DataFrame(schema=schema)
@@ -197,6 +228,19 @@ class BigwigSetProvider:
             ["pos"] + (["strand"] if self._stranded else []) + (["sample_id"] if by_sample else [])
         )
         return df.group_by(group_cols).agg(pl.col("count").sum()).sort(group_cols)
+
+    def chromosomes(self) -> Set[str]:
+        """Contig names carried by any of this provider's bigwig files."""
+        import pyBigWig
+
+        names: Set[str] = set()
+        for path in _entry_paths(self._bigwigs):
+            bw = _open_bigwig(pyBigWig, path)
+            try:
+                names.update(bw.chroms())
+            finally:
+                bw.close()
+        return names
 
     def size_factors(self) -> Dict[str, float]:
         """Return 1.0 per bigwig (external normalisation assumed)."""

@@ -21,7 +21,7 @@ mappability_ledger()          — per-event unique/multimapper accounting (stub)
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Dict, List, Optional, Set, Tuple, Union
 
 import polars as pl
 
@@ -53,6 +53,8 @@ class MatrixProvider:
                       (junction_support only — coverage reads pre-built
                       Parquet shards directly, no scanning).
     """
+
+    capabilities = frozenset({"coverage", "strand", "read_length", "junctions"})
 
     def __init__(
         self,
@@ -116,6 +118,12 @@ class MatrixProvider:
             sample_names=self._sample_names,
             group_level="sample" if by_sample else "aggregate",
         )
+
+    def chromosomes(self) -> Set[str]:
+        """Chromosomes with a shard in the P-site index."""
+        from TranslonScorer.matrix.psite_index import available_chroms
+
+        return set(available_chroms(self._psite_index_dir))
 
     def size_factors(self) -> Dict[str, float]:
         """Per-sample library-size factors (stub: all 1.0 until ledger is built)."""

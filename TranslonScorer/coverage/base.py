@@ -15,8 +15,19 @@ exposes and honoured by duck typing at the single call site that needs it:
     catch NotImplementedError (see workflows._junction_support_for_chrom).
 - ``mappability_ledger(events) -> DataFrame(MAPPABILITY_LEDGER_SCHEMA)``
     BAM/matrix only.
+- ``chromosomes() -> set[str]``
+    the contig names the source carries, so the caller can record events on a
+    contig the source lacks as ``chromosome_not_found`` instead of losing them.
+- ``capabilities``
+    a subset of ``CAPABILITIES`` naming what the source can measure; drives
+    which evidence is recorded as ``provider_cannot_measure``.
 
-This module keeps the shared MAPPABILITY_LEDGER_SCHEMA that ledger callers need.
+Both ``chromosomes()`` and ``capabilities`` are optional for duck-typed
+providers (test doubles): without them the caller falls back to method checks.
+
+Read failures raise :class:`ProviderReadError`. They are never swallowed: an
+unreadable file that silently yields no coverage is indistinguishable, further
+down, from a locus with no ribosomes.
 """
 
 from __future__ import annotations
@@ -24,6 +35,16 @@ from __future__ import annotations
 from typing import Dict
 
 import polars as pl
+
+# What a provider can measure. "coverage" is per-position signal; "strand"
+# separates +/- signal; "read_length" means per-read lengths were available
+# (so offsets could be applied); "junctions" means CIGAR-level splice support.
+CAPABILITIES = frozenset({"coverage", "strand", "read_length", "junctions"})
+
+
+class ProviderReadError(RuntimeError):
+    """A coverage source could not be read (missing, corrupt or unreadable)."""
+
 
 # ---------------------------------------------------------------------------
 # Mappability ledger schema

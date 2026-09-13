@@ -61,6 +61,11 @@ _RECORD_SCHEMA = {
     # not just display it. Null where no battery exists yet for that aspect
     # (junction) or no lens could be evaluated for this event.
     "confidence": pl.Float64,
+    # Why no measurement could be made for this event (docs/
+    # evidence_architecture.md §4.6, §10): e.g. "chromosome_not_found",
+    # "provider_cannot_measure". Null when the event was measured — including
+    # when it was measured and had zero reads, which is evidence, not absence.
+    "unavailable_reason": pl.Utf8,
 }
 
 
@@ -252,6 +257,7 @@ def event_record(
         "cif",
         "n_codons",
         "confidence",
+        "unavailable_reason",
     }
     evidence = {k: _jsonable(v) for k, v in raw.items() if k not in drop}
     m = raw.get("metric")
@@ -276,4 +282,43 @@ def event_record(
         "cif": (None if cif_val is None else float(cif_val)),
         "n_codons": (None if n_codons is None else int(n_codons)),
         "confidence": (None if confidence is None else float(confidence)),
+        "unavailable_reason": raw.get("unavailable_reason"),
     }
+
+
+# ---------------------------------------------------------------------------
+# Events that could not be measured
+# ---------------------------------------------------------------------------
+
+# Headline metric name per aspect, so an unmeasured row still says what it
+# would have held.
+METRIC_NAMES = {
+    "init": "init_rise",
+    "elongation": "elong_in_frame",
+    "term": "term_drop",
+    "junction": "junc_confident_spanning",
+}
+
+
+def unavailable_record(
+    event_id: int,
+    aspect: str,
+    group: str,
+    tier: str,
+    reason: str,
+    thr_version: str = "v0",
+) -> dict:
+    """A record for an event whose measurement could not be made at all.
+
+    Every event gets a row: an unmeasured event is reported as such, with the
+    reason, instead of disappearing (docs/evidence_architecture.md §4.6).
+    """
+    raw = {
+        "n_reads": 0.0,
+        "metric": None,
+        "metric_name": METRIC_NAMES[aspect],
+        "eligibility": "INSUFFICIENT",
+        "call": None,
+        "unavailable_reason": reason,
+    }
+    return event_record(event_id, aspect, group, tier, raw, thr_version)

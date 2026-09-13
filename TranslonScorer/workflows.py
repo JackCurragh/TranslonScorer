@@ -43,7 +43,13 @@ from TranslonScorer.model import (
     ScoreThresholds,
 )
 from TranslonScorer.report import compose_report
+from TranslonScorer.scoring.evidence import (
+    _RECORD_SCHEMA,
+    METRIC_NAMES,
+    unavailable_record,
+)
 from TranslonScorer.scoring.run import DEFAULT_THRESHOLDS, score_events
+from TranslonScorer.utils.chrom import resolve_chrom
 from TranslonScorer.utils.logging import log_warning
 
 # ---------------------------------------------------------------------------
@@ -153,7 +159,7 @@ def _merge_event_regions(
     return merged
 
 
-def _junction_support_for_chrom(provider, ev_chrom: pl.DataFrame) -> Dict[int, dict]:
+def _junction_support_for_chrom(provider, ev_chrom: pl.DataFrame) -> Optional[Dict[int, dict]]:
     """Spanning-read support for every junction event on one chromosome.
 
     Was previously never called: score_matrix_workflow/score_bams_workflow
@@ -168,10 +174,14 @@ def _junction_support_for_chrom(provider, ev_chrom: pl.DataFrame) -> Dict[int, d
     BigwigSetProvider defines one that always raises NotImplementedError (bigwigs
     have no CIGAR) — so NotImplementedError is also caught explicitly below.
 
-    Returns {junction_event_id: {"span_conf": n, "span_short": n, "unspliced": n}}.
+    Returns {junction_event_id: {"span_conf": n, "span_short": n, "unspliced": n}},
+    or None when the provider cannot measure junctions at all — so the caller
+    records ``provider_cannot_measure`` rather than a silent zero.
     """
+    if not _provider_measures_junctions(provider):
+        return None
     junc_ev = ev_chrom.filter(pl.col("type") == "junction")
-    if junc_ev.is_empty() or not hasattr(provider, "junction_support"):
+    if junc_ev.is_empty():
         return {}
 
     junctions = list(
@@ -186,7 +196,7 @@ def _junction_support_for_chrom(provider, ev_chrom: pl.DataFrame) -> Dict[int, d
     try:
         supp_df = provider.junction_support(junctions)
     except NotImplementedError:
-        return {}
+        return None
     out: Dict[int, dict] = {}
     if supp_df is None or supp_df.is_empty():
         return out
@@ -262,6 +272,45 @@ def _map_track_for_chrom(
     return out
 
 
+def _provider_chromosomes(provider) -> Optional[set]:
+    """The contigs a provider carries, or None if it does not say (duck-typed
+    test doubles), in which case no chromosome is treated as missing."""
+    fn = getattr(provider, "chromosomes", None)
+    return set(fn()) if callable(fn) else None
+
+
+def _provider_measures_junctions(provider) -> bool:
+    """Declared capability when present; otherwise the legacy method check."""
+    caps = getattr(provider, "capabilities", None)
+    if caps is not None:
+        return "junctions" in caps
+    return hasattr(provider, "junction_support")
+
+
+def _unavailable_rows(
+    events: pl.DataFrame, reason: str, *, group: str, tier: str, thr: ScoreThresholds
+) -> pl.DataFrame:
+    """One record per scoreable event, carrying ``reason`` and no measurement."""
+    rows = [
+        unavailable_record(int(eid), typ, group, tier, reason, thr.version)
+        for eid, typ in zip(events["event_id"].to_list(), events["type"].to_list())
+        if typ in METRIC_NAMES
+    ]
+    return (
+        pl.from_dicts(rows, schema=_RECORD_SCHEMA) if rows else pl.DataFrame(schema=_RECORD_SCHEMA)
+    )
+
+
+def _mark_unmeasurable(scored: pl.DataFrame, aspect: str, reason: str) -> pl.DataFrame:
+    """Record ``reason`` on every ``aspect`` row the provider could not measure."""
+    return scored.with_columns(
+        pl.when((pl.col("aspect") == aspect) & pl.col("unavailable_reason").is_null())
+        .then(pl.lit(reason))
+        .otherwise(pl.col("unavailable_reason"))
+        .alias("unavailable_reason")
+    )
+
+
 def _overlaps_df_for_scoring(events_dir: str, events: pl.DataFrame) -> Optional[pl.DataFrame]:
     """Load ``event_overlap`` and join ``comp_phase`` back onto it from
     ``events``, in the shape ``scoring.run.score_events`` expects
@@ -326,17 +375,28 @@ def _score_events_over_provider(
 
         return pl.DataFrame(schema=_RECORD_SCHEMA)
 
+    # Every event gets a row. Events on a contig the source does not carry
+    # are recorded as chromosome_not_found; a contig that is present but has
+    # no reads near the events is scored (zero reads is a measurement).
+    available = _provider_chromosomes(provider)
     parts: List[pl.DataFrame] = []
     for chrom in events["chrom"].unique().sort().to_list():
         ev_chrom = events.filter(pl.col("chrom") == chrom)
+        if available is not None and resolve_chrom(str(chrom), available) is None:
+            log_warning(
+                f"{ev_chrom.height} event(s) on chromosome {chrom!r} recorded as "
+                f"chromosome_not_found: the coverage source has no equivalent contig"
+            )
+            parts.append(
+                _unavailable_rows(ev_chrom, "chromosome_not_found", group=group, tier=tier, thr=thr)
+            )
+            continue
         regions = _merge_event_regions(
             str(chrom),
             ev_chrom["start"].to_list(),
             ev_chrom["end"].to_list(),
         )
         cov_df = provider.coverage(regions, site=site)
-        if cov_df.is_empty():
-            continue
         junction_support = _junction_support_for_chrom(provider, ev_chrom)
         map_track = _map_track_for_chrom(map_provider, ev_chrom, thr)
         # Score each strand against its OWN coverage. Ribo-seq is stranded: a
@@ -361,9 +421,11 @@ def _score_events_over_provider(
                 tier=tier,
                 thr=thr,
                 splice_context=splice_context,
-                junction_support=junction_support,
+                junction_support=junction_support or {},
                 map_track=map_track,
             )
+            if junction_support is None:
+                scored = _mark_unmeasurable(scored, "junction", "provider_cannot_measure")
             if not scored.is_empty():
                 parts.append(scored)
 

@@ -55,7 +55,9 @@ def read_scores(
     paths = [str(p) for p in sorted(root.rglob(pattern))]
     if not paths:
         return pl.DataFrame()
-    df = pl.read_parquet(paths)
+    # Stores written by earlier versions lack newer columns (confidence,
+    # unavailable_reason); a diagonal concat reads them together with nulls.
+    df = pl.concat([pl.read_parquet(p) for p in paths], how="diagonal_relaxed")
     if data_version is not None:
         df = df.filter(pl.col("data_version") == data_version)
     if tier is not None:

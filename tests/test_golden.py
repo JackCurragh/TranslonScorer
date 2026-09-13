@@ -237,8 +237,16 @@ def _contend_overlaps_df() -> pl.DataFrame:
 
 def _assert_identical(a: pl.DataFrame, b: pl.DataFrame, label: str) -> None:
     key = ["event_id", "aspect"]
-    a = a.sort(key)
-    b = b.sort(key)
+    # A column added to the record schema after the golden was committed is
+    # tolerated only while it is entirely null: new *values* need a new golden.
+    for extra in sorted(set(a.columns) ^ set(b.columns)):
+        side = a if extra in a.columns else b
+        assert (
+            side[extra].null_count() == side.height
+        ), f"[{label}] column {extra!r} is not in both frames and carries values"
+    shared = [c for c in a.columns if c in b.columns]
+    a = a.select(shared).sort(key)
+    b = b.select(shared).sort(key)
     assert a.shape == b.shape, f"[{label}] shape mismatch: {a.shape} vs {b.shape}"
 
     m_a = a["metric"].fill_null(0.0)

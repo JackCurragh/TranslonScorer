@@ -386,7 +386,7 @@ def periodicity_qc(
         if not count_files:
             continue
         counts_df = pl.concat([pl.read_parquet(f) for f in count_files]).filter(
-            pl.col("read_id").is_in(sampled_ids)
+            pl.col("read_id").is_in(sampled_ids.implode())
         )
 
         for row in counts_df.iter_rows(named=True):

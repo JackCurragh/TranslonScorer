@@ -402,7 +402,7 @@ def process_transcriptomic_bam(df_namesplit, cds_df):
 
     # Filter for transcripts present in CDS annotation
     bam_to_cds = (
-        df_with_tran.with_columns(shared=pl.col("tran_id").is_in(cds_df["tran_id"]))
+        df_with_tran.with_columns(shared=pl.col("tran_id").is_in(cds_df["tran_id"].implode()))
         .filter(pl.col("shared") == True)
         .select(pl.all().exclude("shared"))
     )

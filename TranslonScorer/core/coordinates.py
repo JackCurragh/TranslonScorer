@@ -35,7 +35,7 @@ def change_point_analysis(offset_df):
         chunk_lengths = unique_lengths[chunk_start:chunk_end]
 
         # Filter DataFrame for current chunk of lengths
-        chunk_df = offset_df.filter(pl.col("length").is_in(chunk_lengths))
+        chunk_df = offset_df.filter(pl.col("length").is_in(chunk_lengths.implode()))
 
         for length in chunk_lengths:
             # Get data for this length and sort

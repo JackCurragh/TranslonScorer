@@ -93,7 +93,7 @@ def _accumulate_contended_coverage(
                 pl.col("other_event_id").cast(pl.UInt64),
             ]
         )
-        .filter(pl.col("event_id").is_in(elong["event_id"].cast(pl.UInt64)))
+        .filter(pl.col("event_id").is_in(elong["event_id"].cast(pl.UInt64).implode()))
         .sort(["event_id", "overlap_start"])
     )
     if overlaps.is_empty():

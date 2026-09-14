@@ -9,9 +9,15 @@ Public API
 ----------
 frame_fractions          — frame_composition → candidate / alternative-frame fractions, decoy margin
                            and its one-sided binomial p
-codon_breadth            — frame_composition (whole) → codon breadth and top-codon share
+codon_breadth            — frame_composition (whole) → codon breadth, concentration, long gaps
+bleed_baseline           — frame_composition (whole) → per-group alternative-frame bleed baseline
+group_consistency        — frame_composition (whole) → per-event agreement across profile groups
+local_frame_stability    — frame_windows → candidate-frame dominance along a block
+boundary_profile         — boundary_window → frame composition, entropy, decoy test, profile shape
 boundary_density_change  — boundary_window → per-window log density and frame change
+readthrough              — boundary_window (stops) → candidate-frame signal persisting past the stop
 dropoff                  — dropoff_window → Chothani drop-off
+site_peak_enrichment     — site_peak → candidate-codon enrichment over the local background
 """
 
 from __future__ import annotations
@@ -84,14 +90,173 @@ def frame_fractions(frame_composition: pl.DataFrame) -> pl.DataFrame:
 
 
 def codon_breadth(frame_composition: pl.DataFrame) -> pl.DataFrame:
-    """Codon breadth and concentration from the ``whole`` rows."""
+    """Codon breadth, concentration and gap structure from the ``whole`` rows
+    (§17.3–§17.5)."""
     whole = frame_composition.filter(pl.col("window_side") == "whole")
+    total = pl.col("total_reads")
+    extra = []
+    if "top5pct_codon_reads" in whole.columns:
+        extra.append(
+            _ratio(pl.col("top5pct_codon_reads"), total).alias("top_5_percent_codons_fraction")
+        )
+    if "n_codons_in_long_zero_gaps" in whole.columns:
+        extra.append(
+            _ratio(pl.col("n_codons_in_long_zero_gaps"), pl.col("n_codons")).alias(
+                "fraction_body_in_long_gaps"
+            )
+        )
     return whole.with_columns(
         _ratio(pl.col("n_codons_any"), pl.col("n_codons")).alias("codon_breadth_any"),
         _ratio(pl.col("n_codons_candidate_frame"), pl.col("n_codons")).alias(
             "codon_breadth_candidate_frame"
         ),
-        _ratio(pl.col("top_codon_reads"), pl.col("total_reads")).alias("top_codon_fraction"),
+        _ratio(pl.col("top_codon_reads"), total).alias("top_codon_fraction"),
+        _ratio(pl.col("top3_codon_reads"), total).alias("top3_codon_fraction"),
+        *extra,
+    )
+
+
+def bleed_baseline(
+    frame_composition: pl.DataFrame, *, min_reads: float = 50.0, top_fraction: float = 0.1
+) -> pl.DataFrame:
+    """Per profile group, how much signal leaks into each alternative frame
+    when the candidate frame is plainly the translated one (§17.7): among
+    ``whole`` blocks with at least ``min_reads``, the ``top_fraction`` with the
+    highest candidate-frame fraction, and the median alternative-frame
+    fractions over them. Self-consistent — no reference set. Expected bleed
+    from *accepted* features is a resolution-layer quantity, not this."""
+    whole = frame_fractions(
+        frame_composition.filter(
+            (pl.col("window_side") == "whole") & (pl.col("total_reads") >= min_reads)
+        )
+    )
+    keys = [c for c in ("group", "tier", "signal_unit") if c in whole.columns]
+    if whole.is_empty():
+        return pl.DataFrame(schema={k: pl.Utf8 for k in keys})
+    cut = pl.col("candidate_frame_fraction").quantile(1 - top_fraction).over(keys)
+    return (
+        whole.filter(pl.col("candidate_frame_fraction") >= cut)
+        .group_by(keys)
+        .agg(
+            pl.len().alias("n_blocks"),
+            pl.col("candidate_frame_fraction").min().alias("min_candidate_frame_fraction"),
+            pl.col("alt_frame_1_fraction").median().alias("alt_frame_1_bleed"),
+            pl.col("alt_frame_2_fraction").median().alias("alt_frame_2_bleed"),
+        )
+        .sort(keys)
+    )
+
+
+def group_consistency(
+    frame_composition: pl.DataFrame, *, min_reads: float = 20.0, tier: str | None = "cluster"
+) -> pl.DataFrame:
+    """Per elongation event, across profile groups (§17.8): how many groups
+    measured it, how many had at least ``min_reads``, in how many the candidate
+    frame out-read both alternatives, and the median and spread of the
+    candidate-frame fraction over the informative ones. ``tier`` restricts the
+    groups (default: cluster groups; None for all)."""
+    whole = frame_composition.filter(pl.col("window_side") == "whole")
+    if tier is not None and "tier" in whole.columns:
+        whole = whole.filter(pl.col("tier") == tier)
+    rows = frame_fractions(whole).with_columns(
+        (pl.col("total_reads") >= min_reads).alias("_informative")
+    )
+    dominant = pl.col("_informative") & (
+        pl.col("candidate_frame_reads")
+        > pl.max_horizontal("alt_frame_1_reads", "alt_frame_2_reads")
+    )
+    frac = pl.col("candidate_frame_fraction").filter(pl.col("_informative"))
+    return (
+        rows.group_by("event_id")
+        .agg(
+            pl.col("group").n_unique().alias("n_groups"),
+            pl.col("_informative").sum().alias("n_informative_groups"),
+            dominant.sum().alias("n_candidate_dominant_groups"),
+            frac.median().alias("median_candidate_frame_fraction"),
+            (frac.quantile(0.75) - frac.quantile(0.25)).alias("candidate_frame_fraction_iqr"),
+        )
+        .sort("event_id")
+    )
+
+
+_WINDOW_LISTS = [
+    "window_n_codons",
+    "window_candidate_frame_reads",
+    "window_alt_frame_1_reads",
+    "window_alt_frame_2_reads",
+]
+
+
+def local_frame_stability(
+    frame_windows: pl.DataFrame, *, min_window_reads: float = 10.0
+) -> pl.DataFrame:
+    """Candidate-frame dominance along each block (§17.6), from the stored
+    per-window frame counts: windows with at least ``min_window_reads`` are
+    informative; ``fraction_candidate_dominant`` is the share of informative
+    windows where the candidate frame out-reads both alternatives, with the
+    mean and variance of the candidate-frame fraction across them. A block
+    whose evidence comes from one stretch has a low dominant fraction."""
+    keys: list[str] = [
+        c for c in ("event_id", "group", "tier", "assay") if c in frame_windows.columns
+    ]
+    cand, a1, a2 = (
+        pl.col("window_candidate_frame_reads"),
+        pl.col("window_alt_frame_1_reads"),
+        pl.col("window_alt_frame_2_reads"),
+    )
+    exploded = (
+        frame_windows.select(keys + _WINDOW_LISTS)
+        .with_row_index("_row")
+        .explode(_WINDOW_LISTS)
+        .with_columns((cand + a1 + a2).alias("_total"))
+        .with_columns((pl.col("_total") >= min_window_reads).fill_null(False).alias("_informative"))
+    )
+    frac = (cand / pl.col("_total")).filter(pl.col("_informative"))
+    stats = exploded.group_by("_row").agg(
+        cand.is_not_null().sum().alias("n_windows"),
+        pl.col("_informative").sum().alias("n_informative_windows"),
+        (pl.col("_informative") & (cand > pl.max_horizontal(a1, a2))).sum().alias("_dominant"),
+        frac.mean().alias("candidate_fraction_mean"),
+        frac.var(ddof=0).alias("candidate_fraction_variance"),
+    )
+    return (
+        frame_windows.select(keys)
+        .with_row_index("_row")
+        .join(stats, on="_row")
+        .with_columns(
+            _ratio(pl.col("_dominant"), pl.col("n_informative_windows")).alias(
+                "fraction_candidate_dominant"
+            )
+        )
+        .drop("_row", "_dominant")
+    )
+
+
+def boundary_profile(boundary_window: pl.DataFrame) -> pl.DataFrame:
+    """Per boundary window (§16.2–§16.4, §18.2): frame composition relative to
+    the candidate — candidate-frame fraction, frame entropy in bits, the best
+    decoy and the directional decoy test — and profile shape: codon breadth,
+    top-codon shares and dispersion of codon signal (variance over mean)."""
+    f0, f1, f2 = pl.col("frame_0"), pl.col("frame_1"), pl.col("frame_2")
+    total = f0 + f1 + f2
+    shares = [_ratio(f, total) for f in (f0, f1, f2)]
+    entropy = pl.sum_horizontal([pl.when(p > 0).then(-p * p.log(2)).otherwise(0.0) for p in shares])
+    mean = _ratio(pl.col("signal"), pl.col("n_codons"))
+    return boundary_window.with_columns(
+        shares[0].alias("candidate_frame_fraction"),
+        _ratio(pl.max_horizontal(f1, f2), total).alias("best_decoy_fraction"),
+        pl.when(total > 0).then(entropy).otherwise(None).alias("frame_entropy_bits"),
+        candidate_vs_best_decoy_p(
+            f0, pl.max_horizontal(f1, f2), _count_units(boundary_window)
+        ).alias("candidate_vs_best_decoy_p"),
+        _ratio(pl.col("n_codons_candidate_frame"), pl.col("n_codons")).alias(
+            "codon_breadth_candidate_frame"
+        ),
+        _ratio(pl.col("top_codon_signal"), pl.col("signal")).alias("top_codon_fraction"),
+        _ratio(pl.col("top3_codon_signal"), pl.col("signal")).alias("top3_codon_fraction"),
+        _ratio(_ratio(pl.col("codon_signal_sumsq"), pl.col("n_codons")) - mean.pow(2), mean).alias(
+            "codon_dispersion"
+        ),
     )
 
 
@@ -103,7 +268,7 @@ def boundary_density_change(boundary_window: pl.DataFrame, *, alpha: float = 1.0
     For a start a rise is positive; for a stop a drop is negative (the stored
     ``term_drop`` score is minus this).
     """
-    cols = ["median_codon_signal", "frame_0", "frame_1", "frame_2"]
+    cols = ["median_codon_signal", "frame_0", "frame_1", "frame_2", "n_codons"]
 
     def side(name: str, tag: str) -> pl.DataFrame:
         return boundary_window.filter(pl.col("window_side") == name).select(
@@ -116,6 +281,9 @@ def boundary_density_change(boundary_window: pl.DataFrame, *, alpha: float = 1.0
         total = pl.col(f"{tag}_frame_0") + pl.col(f"{tag}_frame_1") + pl.col(f"{tag}_frame_2")
         return _ratio(pl.col(f"{tag}_frame_0"), total)
 
+    def cand_density(tag: str) -> pl.Expr:
+        return _ratio(pl.col(f"{tag}_frame_0"), pl.col(f"{tag}_n_codons")).fill_null(0.0)
+
     return (
         both.with_columns(
             (
@@ -124,6 +292,11 @@ def boundary_density_change(boundary_window: pl.DataFrame, *, alpha: float = 1.0
             )
             .log(2)
             .alias("log_density_change"),
+            # The same change restricted to the candidate's frame: does density
+            # rise (start) or fall (stop) in this frame, not merely in total.
+            ((cand_density("down") + alpha) / (cand_density("up") + alpha))
+            .log(2)
+            .alias("log_candidate_frame_density_change"),
             frac("up").alias("candidate_frame_fraction_upstream"),
             frac("down").alias("candidate_frame_fraction_downstream"),
         )
@@ -134,6 +307,64 @@ def boundary_density_change(boundary_window: pl.DataFrame, *, alpha: float = 1.0
             ).alias("candidate_frame_change")
         )
         .sort(_KEYS)
+    )
+
+
+def readthrough(boundary_window: pl.DataFrame) -> pl.DataFrame:
+    """Candidate-frame signal persisting past each stop (§18.3), per window
+    size: candidate-frame density (codon-position-1 signal per codon) upstream
+    and downstream, ``candidate_frame_persistence`` = downstream / upstream,
+    and the downstream candidate-frame fraction and codon breadth. Possible
+    readthrough, a downstream ORF or no termination — recorded, not judged."""
+    stops = (
+        boundary_window.filter(pl.col("aspect") == "term")
+        if "aspect" in boundary_window.columns
+        else boundary_window
+    )
+    cols = ["frame_0", "frame_1", "frame_2", "n_codons", "n_codons_candidate_frame"]
+
+    def side(name: str, tag: str) -> pl.DataFrame:
+        return stops.filter(pl.col("window_side") == name).select(
+            _KEYS + [pl.col(c).alias(f"{tag}_{c}") for c in cols]
+        )
+
+    both = side("upstream", "up").join(side("downstream", "down"), on=_KEYS)
+    up = _ratio(pl.col("up_frame_0"), pl.col("up_n_codons"))
+    down = _ratio(pl.col("down_frame_0"), pl.col("down_n_codons"))
+    down_total = pl.col("down_frame_0") + pl.col("down_frame_1") + pl.col("down_frame_2")
+    return both.select(
+        _KEYS
+        + [
+            up.alias("candidate_frame_density_upstream"),
+            down.alias("candidate_frame_density_downstream"),
+            _ratio(down, up).alias("candidate_frame_persistence"),
+            _ratio(pl.col("down_frame_0"), down_total).alias("downstream_candidate_frame_fraction"),
+            _ratio(pl.col("down_n_codons_candidate_frame"), pl.col("down_n_codons")).alias(
+                "downstream_codon_breadth_candidate_frame"
+            ),
+        ]
+    ).sort(_KEYS)
+
+
+def site_peak_enrichment(site_peak: pl.DataFrame, *, alpha: float = 1.0) -> pl.DataFrame:
+    """Candidate-codon signal over the local background (pseudocount
+    ``alpha``, in the rows' signal units), whether the candidate is the
+    window's highest codon, and its codon-position-1 share."""
+    cand = pl.col("candidate_codon_signal")
+    f0, f1, f2 = (
+        pl.col("candidate_frame_0"),
+        pl.col("candidate_frame_1"),
+        pl.col("candidate_frame_2"),
+    )
+    return site_peak.with_columns(
+        ((cand + alpha) / (pl.col("background_median_codon_signal") + alpha))
+        .log(2)
+        .alias("log2_enrichment_over_median"),
+        ((cand + alpha) / (pl.col("background_mean_codon_signal") + alpha))
+        .log(2)
+        .alias("log2_enrichment_over_mean"),
+        (pl.col("candidate_rank") == 1).alias("candidate_is_window_max"),
+        _ratio(f0, f0 + f1 + f2).alias("candidate_codon_frame_0_fraction"),
     )
 
 

@@ -205,6 +205,41 @@ elongation frame test is directional.
 - The per-codon frame test is one vectorised binomial call per block (same
   p-values as `scipy.stats.binomtest`).
 
+### Elongating-assay evidence: shape, local frames, bleed inputs and peaks
+
+Measurement method `v4`. More of what the design asks of elongating (CHX)
+Ribo-seq is measured and stored, each as a measurement family or a view over
+one (docs/evidence_architecture.md §16–§18, §20; docs/evidence_features.md).
+No call changes: the aspect-call policy reads none of it.
+
+**Added**
+
+- `boundary_window` version 3: per window, codons with candidate-frame
+  signal, the top and top-three codon signal, the longest empty run and the
+  sum of squared codon signal.
+- `frame_composition` version 3: signal in the top 5% of codons and codons in
+  long empty runs (`MeasurementParams.long_gap_codons`, 10) on `whole` rows;
+  on `contended` rows, the number of competing candidates and how many sit in
+  each alternative frame (bleed inputs).
+- `frame_windows` family: candidate and alternative-frame signal in
+  consecutive 20-codon windows along each block
+  (`MeasurementParams.frame_window_codons`), stored as lists.
+- `site_peak` family, on start codons (P-site) and stop codons (A-site): the
+  candidate codon's signal and its three positions, the local background,
+  the candidate's rank, the distance to the window's highest codon and that
+  peak's width, at 9, 18, 30 and 60 nt either side.
+- Views in `scoring/derived.py`: `boundary_profile` (candidate-frame
+  fraction, frame entropy, best decoy and its directional test, codon
+  breadth, top-codon shares, dispersion per window),
+  `log_candidate_frame_density_change` in `boundary_density_change` (does
+  density change in the candidate's frame, not merely in total),
+  `readthrough` (candidate-frame persistence past a stop),
+  `local_frame_stability`, `top_5_percent_codons_fraction` and
+  `fraction_body_in_long_gaps` in `codon_breadth`, `bleed_baseline` (per
+  profile group, alternative-frame bleed among the most candidate-dominant
+  blocks), `group_consistency` (per event, agreement across profile groups)
+  and `site_peak_enrichment`.
+
 ### Fixed
 
 - Start-codon offset calibration took each read length's P-site offset from a

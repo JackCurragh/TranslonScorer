@@ -247,12 +247,13 @@ def _boundary_window_row(
     spliced: bool,
 ) -> dict:
     """One ``boundary_window`` measurement (scoring/registry.py): signal, robust
-    level and codon-position composition of a codon-aligned window whose index 0
-    is codon position 1."""
+    level, codon-position composition and profile shape of a codon-aligned
+    window whose index 0 is codon position 1."""
     n_codons = len(positions) // 3
     vals = [coverage.get(p, 0.0) for p in list(positions)[: n_codons * 3]]
     codon_sums = [sum(vals[i : i + 3]) for i in range(0, len(vals), 3)]
     median, _, total = codon_levels(coverage, positions)
+    ranked = sorted(codon_sums, reverse=True)
     return {
         "feature_family": "boundary_window",
         "window_side": side,
@@ -264,8 +265,95 @@ def _boundary_window_row(
         "frame_0": float(sum(vals[0::3])),
         "frame_1": float(sum(vals[1::3])),
         "frame_2": float(sum(vals[2::3])),
+        "n_codons_candidate_frame": sum(1 for v in vals[0::3] if v > 0),
+        "top_codon_signal": float(ranked[0]) if ranked else 0.0,
+        "top3_codon_signal": float(sum(ranked[:3])),
+        "longest_zero_signal_gap_codons": _longest_run(_np.array(codon_sums) == 0),
+        "codon_signal_sumsq": float(sum(s * s for s in codon_sums)),
         "spliced": bool(spliced),
     }
+
+
+def site_peak_rows(
+    first_base: int,
+    strand: int,
+    coverage: Dict[int, float],
+    flanks: Sequence[int],
+    *,
+    chrom: Optional[str] = None,
+    splice_context: Optional[SpliceContext] = None,
+) -> List[dict]:
+    """``site_peak`` rows (scoring/registry.py), one per flank: the candidate
+    codon — three bases from ``first_base`` in transcript order — against the
+    codons within ``flank`` nt either side. How much signal sits on the
+    candidate codon, the local background, where the candidate ranks, how far
+    the window's peak is from it and how wide that peak is.
+
+    Used for the start codon (P-site coverage: an initiating ribosome), the
+    stop codon (A-site coverage: a terminating ribosome), and the start codon
+    on initiation-enriched assays (LTM, HARR). Descriptive only: a peak is not
+    an initiation or termination call.
+    """
+    codon = project_flank(
+        first_base, strand, 3, body_side=True, chrom=chrom, splice_context=splice_context
+    )[0]
+    cand = [float(coverage.get(p, 0.0)) for p in codon]
+    c = sum(cand)
+    rows: List[dict] = []
+    for L in flanks:
+        up, sp_up = project_flank(
+            first_base, strand, L, body_side=False, chrom=chrom, splice_context=splice_context
+        )
+        down_all, sp_down = project_flank(
+            first_base, strand, 3 + L, body_side=True, chrom=chrom, splice_context=splice_context
+        )
+        up_codons = [
+            sum(coverage.get(p, 0.0) for p in up[i : i + 3]) for i in range(0, len(up) - 2, 3)
+        ]
+        down = down_all[3:]
+        down_codons = [
+            sum(coverage.get(p, 0.0) for p in down[i : i + 3]) for i in range(0, len(down) - 2, 3)
+        ]
+        window = up_codons + [c] + down_codons
+        centre = len(up_codons)
+        background = up_codons + down_codons
+        top = max(window)
+        offset: Optional[int] = None
+        width: Optional[int] = None
+        if top > 0:
+            offset = min(
+                (i - centre for i, s in enumerate(window) if s == top), key=lambda d: (abs(d), d)
+            )
+            lo = hi = centre + offset
+            while lo > 0 and window[lo - 1] >= top / 2:
+                lo -= 1
+            while hi < len(window) - 1 and window[hi + 1] >= top / 2:
+                hi += 1
+            width = hi - lo + 1
+        rows.append(
+            {
+                "feature_family": "site_peak",
+                "window_side": "centred",
+                "window_nt": L,
+                "candidate_codon_signal": c,
+                "candidate_frame_0": cand[0],
+                "candidate_frame_1": cand[1],
+                "candidate_frame_2": cand[2],
+                "n_background_codons": len(background),
+                "background_median_codon_signal": (
+                    float(statistics.median(background)) if background else 0.0
+                ),
+                "background_mean_codon_signal": (
+                    float(sum(background) / len(background)) if background else 0.0
+                ),
+                "window_max_codon_signal": float(top),
+                "candidate_rank": 1 + sum(1 for s in background if s > c),
+                "max_codon_offset": offset,
+                "peak_width_codons": width,
+                "spliced": bool(sp_up or sp_down),
+            }
+        )
+    return rows
 
 
 def _step_score(
@@ -391,6 +479,9 @@ def score_initiation_event(
     )
     s["metric"] = s["consensus_rise"]
     s["metric_name"] = "init_rise"
+    s["measurements"] += site_peak_rows(
+        start_pos, strand, coverage, flanks, chrom=chrom, splice_context=splice_context
+    )
     return s
 
 
@@ -457,6 +548,12 @@ def score_termination_event(
     )
     s["measurements"].append(
         _dropoff_row(term_pos, strand, coverage, chrom=chrom, splice_context=splice_context)
+    )
+    stop_codon_first = project_flank(
+        term_pos, strand, 2, body_side=False, chrom=chrom, splice_context=splice_context
+    )[0][0]
+    s["measurements"] += site_peak_rows(
+        stop_codon_first, strand, coverage, flanks, chrom=chrom, splice_context=splice_context
     )
     return s
 
@@ -712,10 +809,23 @@ def _longest_run(mask: _np.ndarray) -> int:
     return best
 
 
-def codon_profile(vec: _np.ndarray) -> dict:
+def _runs(mask: _np.ndarray) -> List[int]:
+    runs, cur = [], 0
+    for v in mask:
+        if v:
+            cur += 1
+        elif cur:
+            runs.append(cur)
+            cur = 0
+    if cur:
+        runs.append(cur)
+    return runs
+
+
+def codon_profile(vec: _np.ndarray, *, long_gap_codons: int = 10) -> dict:
     """Codon-level shape of a transcript-ordered, codon-aligned signal vector:
     how many codons carry any / candidate-frame signal, how concentrated the
-    signal is, and the longest gaps (scoring/registry.py, frame_composition)."""
+    signal is, and the gaps (scoring/registry.py, frame_composition)."""
     n = len(vec) // 3
     if n == 0:
         return {
@@ -724,20 +834,49 @@ def codon_profile(vec: _np.ndarray) -> dict:
             "n_codons_candidate_frame": 0,
             "top_codon_reads": 0.0,
             "top3_codon_reads": 0.0,
+            "top5pct_codon_reads": 0.0,
             "longest_zero_signal_gap_codons": 0,
             "longest_no_candidate_frame_gap_codons": 0,
+            "n_codons_in_long_zero_gaps": 0,
         }
     codons = vec[: n * 3].reshape(-1, 3)
     totals = codons.sum(axis=1)
     candidate = codons[:, 0]
+    ranked = _np.sort(totals)[::-1]
+    zero_runs = _runs(totals == 0)
     return {
         "n_codons": int(n),
         "n_codons_any": int((totals > 0).sum()),
         "n_codons_candidate_frame": int((candidate > 0).sum()),
-        "top_codon_reads": float(totals.max()),
-        "top3_codon_reads": float(_np.sort(totals)[::-1][:3].sum()),
-        "longest_zero_signal_gap_codons": _longest_run(totals == 0),
+        "top_codon_reads": float(ranked[0]),
+        "top3_codon_reads": float(ranked[:3].sum()),
+        # the highest-signal 5% of codons, at least one
+        "top5pct_codon_reads": float(ranked[: max(1, math.ceil(0.05 * n))].sum()),
+        "longest_zero_signal_gap_codons": max(zero_runs, default=0),
         "longest_no_candidate_frame_gap_codons": _longest_run(candidate == 0),
+        "n_codons_in_long_zero_gaps": int(sum(r for r in zero_runs if r >= long_gap_codons)),
+    }
+
+
+def frame_window_row(vec: _np.ndarray, window_codons: int) -> dict:
+    """``frame_windows`` row: frame composition in consecutive windows of
+    ``window_codons`` codons along a block, in transcript order (the last
+    window may be shorter). Kept per window, not summarised, so local frame
+    stability is a view (``derived.local_frame_stability``)."""
+    n = len(vec) // 3
+    codons = vec[: n * 3].reshape(-1, 3) if n else _np.zeros((0, 3))
+    starts = range(0, n, window_codons)
+    return {
+        "feature_family": "frame_windows",
+        "window_side": "whole",
+        "window_nt": 3 * window_codons,
+        "n_windows": len(starts),
+        "window_n_codons": [int(min(window_codons, n - i)) for i in starts],
+        "window_candidate_frame_reads": [
+            float(codons[i : i + window_codons, 0].sum()) for i in starts
+        ],
+        "window_alt_frame_1_reads": [float(codons[i : i + window_codons, 1].sum()) for i in starts],
+        "window_alt_frame_2_reads": [float(codons[i : i + window_codons, 2].sum()) for i in starts],
     }
 
 
@@ -751,12 +890,21 @@ def elongation_measurements(
     span_nt: int,
     contended_nt: int,
     profile: dict,
+    competitor_frames: Optional[Dict[int, int]] = None,
+    vec: Optional[_np.ndarray] = None,
+    window_codons: int = 20,
 ) -> List[dict]:
     """``frame_composition`` rows for one block — ``whole``, ``clean`` and
     ``contended`` — from per-genomic-residue sums, with frames relative to the
     candidate: alt frame 1 is one nucleotide 3' of its codon position 1 in
-    transcript orientation (genomic +1 on the plus strand, -1 on the minus)."""
+    transcript orientation (genomic +1 on the plus strand, -1 on the minus).
+    The ``contended`` row also counts the competing candidates in each
+    alternative frame (bleed inputs, docs/evidence_architecture.md §17.7);
+    ``competitor_frames`` maps competitor event id to its genomic frame.
+    With ``vec`` (the block's codon-aligned signal vector) a ``frame_windows``
+    row follows."""
     alt1, alt2 = ((a_e + 1) % 3, (a_e + 2) % 3) if strand > 0 else ((a_e + 2) % 3, (a_e + 1) % 3)
+    comp = list((competitor_frames or {}).values())
 
     def relative(frames: Sequence[float]) -> dict:
         f = [float(x) for x in frames]
@@ -769,7 +917,7 @@ def elongation_measurements(
 
     clean = [float(t) - float(c) for t, c in zip(frame_totals, contended_frames)]
     family = {"feature_family": "frame_composition"}
-    return [
+    rows = [
         {
             **family,
             "window_side": "whole",
@@ -784,8 +932,14 @@ def elongation_measurements(
             "window_side": "contended",
             "window_nt": contended_nt,
             **relative(contended_frames),
+            "n_competitors": len(comp),
+            "competitors_in_alt_frame_1": sum(1 for f in comp if f == alt1),
+            "competitors_in_alt_frame_2": sum(1 for f in comp if f == alt2),
         },
     ]
+    if vec is not None:
+        rows.append(frame_window_row(vec, window_codons))
+    return rows
 
 
 def elongation_profile_stats(
@@ -821,7 +975,7 @@ def elongation_profile_stats(
         "body_uniformity_p": _elong_body_uniformity(
             vec, min_codons=params.elong_uniformity_min_codons
         ),
-        "codon_profile": codon_profile(vec),
+        "codon_profile": codon_profile(vec, long_gap_codons=params.long_gap_codons),
         "count_statistics_unavailable": None if count_units else "non_count_units",
     }
 
@@ -902,6 +1056,9 @@ def score_elongation_event(
         span_nt=end - start,
         contended_nt=len(contended),
         profile=ev["codon_profile"],
+        competitor_frames=comp_frame,
+        vec=_vec,
+        window_codons=params.frame_window_codons,
     )
     return ev
 

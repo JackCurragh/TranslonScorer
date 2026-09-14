@@ -206,6 +206,9 @@ def score_elongation_batch(
             span_nt=int(ends[row] - starts[row]),
             contended_nt=int(contended_nt[row]),
             profile=ev["codon_profile"],
+            competitor_frames=competitor_frames.get(row, {}),
+            vec=vec,
+            window_codons=params.frame_window_codons,
         )
         out[int(event_id)] = ev
     return out

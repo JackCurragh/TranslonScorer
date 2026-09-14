@@ -27,13 +27,13 @@ one row per event, profile group and window. Derived features are views over the
 | `run_id` | run identity; leads to provenance/run-<run_id>.json |
 | `data_version` | the store partition |
 
-## `boundary_window` (version 2)
+## `boundary_window` (version 3)
 
 **Question.** Does ribosome density, and its frame composition, change across the candidate's start or stop?
 
 **Aspects:** init, term. **Assays:** elongating_riboseq. **Kind:** count derivable.
 
-**Windows.** `upstream` and `downstream` of the boundary at 9, 18, 30 and 60 nt, codon-aligned so index 0 of each window is codon position 1. The start boundary is the start codon's first base; the stop boundary is the base after the stop codon, so the stop codon is the last codon upstream. Start windows read P-site coverage (an initiating ribosome's P-site is on the start codon); stop windows read A-site coverage (a terminating ribosome's A-site is on the stop codon). Windows walk across annotated introns when a context GTF is given. Version 2: stop windows at the A-site (were at whichever site the input supplied).
+**Windows.** `upstream` and `downstream` of the boundary at 9, 18, 30 and 60 nt, codon-aligned so index 0 of each window is codon position 1. The start boundary is the start codon's first base; the stop boundary is the base after the stop codon, so the stop codon is the last codon upstream. Start windows read P-site coverage (an initiating ribosome's P-site is on the start codon); stop windows read A-site coverage (a terminating ribosome's A-site is on the stop codon). Windows walk across annotated introns when a context GTF is given. Version 2: stop windows at the A-site (were at whichever site the input supplied). Version 3: profile-shape columns.
 
 | measurement | meaning |
 |---|---|
@@ -44,6 +44,11 @@ one row per event, profile group and window. Derived features are views over the
 | `frame_0` | signal on codon position 1 (the candidate's frame) |
 | `frame_1` | signal on codon position 2 |
 | `frame_2` | signal on codon position 3 |
+| `n_codons_candidate_frame` | codons with signal on codon position 1 |
+| `top_codon_signal` | signal in the highest codon |
+| `top3_codon_signal` | signal in the three highest codons |
+| `longest_zero_signal_gap_codons` | longest run of empty codons |
+| `codon_signal_sumsq` | sum of squared per-codon signal (for dispersion) |
 | `spliced` | the window crossed an annotated intron |
 
 | derived feature | definition |
@@ -51,18 +56,22 @@ one row per event, profile group and window. Derived features are views over the
 | `log_density_change` | log2((downstream + α) / (upstream + α)) of `median_codon_signal`, per window size; `init_rise` is its median over sizes, `term_drop` minus it |
 | `candidate_frame_fraction_upstream / _downstream` | frame_0 / (frame_0 + frame_1 + frame_2) on each side |
 | `candidate_frame_change` | downstream minus upstream candidate-frame fraction |
+| `log_candidate_frame_density_change` | the density change restricted to codon position 1: log2((downstream + α) / (upstream + α)) of frame_0 per codon |
+| `frame_entropy_bits, best_decoy_fraction, candidate_vs_best_decoy_p` | per window: spread of signal over the three codon positions, the stronger alternative position, and the one-sided test that the candidate beats it (raw counts only) — `derived.boundary_profile` |
+| `codon_breadth_candidate_frame, top_codon_fraction, codon_dispersion` | profile shape per window: codons with candidate-frame signal, share of the top codon(s), variance / mean of codon signal |
+| `candidate_frame_persistence` | stops: candidate-frame density downstream / upstream, with the downstream candidate-frame fraction and breadth — possible readthrough (`derived.readthrough`) |
 
 **Other explanations of the same observation:** transcript 5′ or 3′ end inside the window; an upstream or overlapping ORF; a nearby candidate start or stop; an unannotated splice site; a pause site or stop-codon peak; a mappability drop.
 
 **Does not establish:** that initiation or termination happens here; which of several nearby candidates the change belongs to.
 
-## `frame_composition` (version 2)
+## `frame_composition` (version 3)
 
 **Question.** Is the footprint profile over this block consistent with sustained translation in the candidate's frame?
 
 **Aspects:** elongation. **Assays:** elongating_riboseq. **Kind:** profile derived.
 
-**Windows.** `whole` block; `clean`, the part no other candidate claims in another frame; `contended`, the part another candidate claims in another frame. Read at the A-site. Version 2: A-site (was whichever site the input supplied)
+**Windows.** `whole` block; `clean`, the part no other candidate claims in another frame; `contended`, the part another candidate claims in another frame. Read at the A-site. Version 2: A-site (was whichever site the input supplied). Version 3: concentration, long gaps and competitor frames
 
 | measurement | meaning |
 |---|---|
@@ -78,6 +87,10 @@ one row per event, profile group and window. Derived features are views over the
 | `top3_codon_reads` | signal in the three highest codons (`whole` only) |
 | `longest_zero_signal_gap_codons` | longest run of empty codons (`whole` only) |
 | `longest_no_candidate_frame_gap_codons` | longest run of codons without candidate-frame signal (`whole` only) |
+| `top5pct_codon_reads` | signal in the highest 5% of codons, at least one (`whole`) |
+| `n_codons_in_long_zero_gaps` | codons in empty runs of at least `long_gap_codons` (10) codons (`whole`) |
+| `n_competitors` | competing candidates overlapping in another frame (`contended`) |
+| `competitors_in_alt_frame_1 / _2` | how many of them sit in each alternative frame (`contended`): bleed inputs |
 
 | derived feature | definition |
 |---|---|
@@ -87,10 +100,39 @@ one row per event, profile group and window. Derived features are views over the
 | `codon_breadth_candidate_frame` | n_codons_candidate_frame / n_codons |
 | `codon_breadth_any` | n_codons_any / n_codons |
 | `top_codon_fraction` | top_codon_reads / total |
+| `top_5_percent_codons_fraction` | top5pct_codon_reads / total |
+| `fraction_body_in_long_gaps` | n_codons_in_long_zero_gaps / n_codons |
+| `alt_frame_1_bleed / _2_bleed` | per profile group: median alternative-frame fractions among the most candidate-frame-dominant blocks (`derived.bleed_baseline`) |
+| `n_candidate_dominant_groups` | per event: profile groups where the candidate frame out-reads both alternatives, with median and spread (`derived.group_consistency`) |
 
 **Other explanations of the same observation:** frame bleed from an overlapping translated feature; P-site registration and offsets; non-ribosomal footprints (small RNAs, RNPs); multimapping reads and paralogs.
 
 **Does not establish:** whether a weaker overlapping frame is translated below bleed level.
+
+## `frame_windows` (version 1)
+
+**Question.** Does the candidate frame dominate all along the block, or only in one stretch?
+
+**Aspects:** elongation. **Assays:** elongating_riboseq. **Kind:** profile derived.
+
+**Windows.** consecutive windows of 20 codons (`MeasurementParams.frame_window_codons`) along the block in transcript order, the last possibly shorter; A-site
+
+| measurement | meaning |
+|---|---|
+| `n_windows` | windows along the block |
+| `window_n_codons` | codons per window (list) |
+| `window_candidate_frame_reads` | candidate-frame signal per window (list) |
+| `window_alt_frame_1_reads` | alternative frame 1 signal per window (list) |
+| `window_alt_frame_2_reads` | alternative frame 2 signal per window (list) |
+
+| derived feature | definition |
+|---|---|
+| `fraction_candidate_dominant` | informative windows where the candidate frame out-reads both alternatives, over informative windows (`derived.local_frame_stability`) |
+| `candidate_fraction_mean / _variance` | candidate-frame fraction across informative windows |
+
+**Other explanations of the same observation:** an overlapping feature covering part of the block; local pausing; mappability gaps.
+
+**Does not establish:** which feature a locally dominant alternative frame belongs to.
 
 ## `junction_reads` (version 1)
 
@@ -134,3 +176,34 @@ one row per event, profile group and window. Derived features are views over the
 **Other explanations of the same observation:** stop-codon readthrough; a downstream ORF; stop-codon pausing; the transcript 3′ end.
 
 **Does not establish:** canonical termination rather than readthrough.
+
+## `site_peak` (version 1)
+
+**Question.** Does signal peak on the candidate start or stop codon itself, compared with the codons around it?
+
+**Aspects:** init, term. **Assays:** elongating_riboseq. **Kind:** profile derived.
+
+**Windows.** the candidate codon and the codons within 9, 18, 30 and 60 nt either side; the start codon at the P-site (an initiating ribosome), the stop codon at the A-site (a terminating ribosome)
+
+| measurement | meaning |
+|---|---|
+| `candidate_codon_signal` | signal on the candidate codon |
+| `candidate_frame_0 / _1 / _2` | the candidate codon's three positions |
+| `n_background_codons` | codons around it in the window |
+| `background_median_codon_signal` | median codon signal around it |
+| `background_mean_codon_signal` | mean codon signal around it |
+| `window_max_codon_signal` | highest codon in the window, candidate included |
+| `candidate_rank` | 1 + codons around it with more signal |
+| `max_codon_offset` | codons from the candidate to the window's highest codon (negative = 5′; the nearest when tied) |
+| `peak_width_codons` | contiguous codons around that peak with at least half its signal |
+| `spliced` | the window crossed an annotated intron |
+
+| derived feature | definition |
+|---|---|
+| `log2_enrichment_over_median / _mean` | log2((candidate + α) / (background + α)) (`derived.site_peak_enrichment`) |
+| `candidate_is_window_max` | candidate_rank == 1 |
+| `candidate_codon_frame_0_fraction` | candidate_frame_0 over the codon's signal |
+
+**Other explanations of the same observation:** a pause at a nearby codon; a nearby candidate start or stop; drug-induced accumulation on start codons; ligation and sequence bias.
+
+**Does not establish:** that initiation or termination happens at this codon.

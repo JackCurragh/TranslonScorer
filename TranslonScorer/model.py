@@ -53,13 +53,16 @@ class MeasurementParams:
     their cut-offs live in ``policy.AspectCallPolicy``."""
 
     # v2: codon breadth; stop windows codon-aligned. v3: starts read at the P-site,
-    # elongation and stops at the A-site; no count tests on track units.
-    version: str = "v3"
+    # elongation and stops at the A-site; no count tests on track units. v4: window
+    # profile shape, local frame windows, stop/start-local peaks, bleed inputs.
+    version: str = "v4"
     step_pseudocount: float = 1.0  # density floor α in the boundary log2 change
     periodicity_min_codons: int = 5  # per-side codon floor for the boundary share tests
     codon_test_min_reads: int = 10  # reads a codon needs before its frame is tested
     codon_test_alpha: float = 0.05  # per-codon level behind cif_significance
     elong_uniformity_min_codons: int = 5  # per-half codon floor, elongation body-split test
+    frame_window_codons: int = 20  # codons per local frame window along a block
+    long_gap_codons: int = 10  # a run of empty codons at least this long is a "long gap"
 
 
 # ---------------------------------------------------------------------------

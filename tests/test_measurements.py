@@ -134,9 +134,12 @@ def test_every_event_yields_its_families():
     }
     assert counts == {
         ("init", "boundary_window"): 8,  # 4 window sizes x upstream/downstream
+        ("init", "site_peak"): 4,  # one per window size
         ("term", "boundary_window"): 8,
         ("term", "dropoff_window"): 1,
+        ("term", "site_peak"): 4,
         ("elongation", "frame_composition"): 3,  # whole, clean, contended
+        ("elongation", "frame_windows"): 1,
         ("junction", "junction_reads"): 1,
     }
     versions = dict(zip(m["feature_family"], m["family_version"]))

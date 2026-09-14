@@ -41,7 +41,9 @@ def _measure(strand, cov, **kw):
     )
     whole = next(r for r in sink if r["window_side"] == "whole")
     init = {
-        r["window_side"]: r["signal"] for r in sink if r["aspect"] == "init" and r["window_nt"] == 9
+        r["window_side"]: r["signal"]
+        for r in sink
+        if r["feature_family"] == "boundary_window" and r["window_nt"] == 9
     }
     return whole["total_reads"], init
 

@@ -170,6 +170,15 @@ docs/evidence_features.md.
 - Dropped an unreachable polars <1.0 `scan_csv(dtypes=...)` fallback
   (`schema_overrides` is the 1.x spelling; polars is pinned `==1.36.1`).
 
+### Known limitations
+
+- **The matrix path is not validated on real partitions.** `build-psite-index`
+  and `score-matrix` follow the same contracts as the BAM and bigWig paths but
+  have only been run on synthetic partitions since the offset, junction and
+  measurement changes above. This is a deferred requirement before any release
+  that claims matrix support; docs/evidence_architecture.md §39 lists what
+  discharges it.
+
 ## [0.3.1] - 2026-09-07
 
 **First published release.** Every prior release run failed before reaching

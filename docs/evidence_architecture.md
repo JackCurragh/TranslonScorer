@@ -856,6 +856,26 @@ round 0 (§29).
 produces belief (§12), the belief-dependent resolution layer (§6.6), stability
 checks against acceptance order, and formal comparison of competing models (§21).
 
+**Deferred requirement — the matrix path on real partitions (recorded
+2026-09-14).** `build-psite-index` and `score-matrix` are built to the same
+contracts as the BAM and bigWig paths (provider contract, registration pre-flight,
+the shared junction counter, measurement tables), but they have not been run on
+real `global_partitioned` data since the offset, junction and measurement changes
+of Phases 0–2. None of the phases above waits on it. It is a requirement before
+any release that claims matrix support, and it is discharged by:
+
+1. building a P-site index and scoring a real partition subset, with the
+   registration pre-flight passing against annotated CDS;
+2. the cross-provider contract (§38) holding between the BAM and matrix paths on
+   the same reads — equal measurements where their capabilities overlap;
+3. comparing the matrix path's offsets (per sample and read length, from frame
+   rollups in `matrix/psite_index.calibrate_cohort`) with the BAM path's
+   start-codon register (`offsets.start_codon_offsets`), which the matrix path
+   does not use. Frame agreement alone fixes an offset only modulo 3.
+
+Tests on synthetic partitions (`tests/test_psite_index*.py`) exercise the code, not
+this requirement.
+
 ## 40. Not in the first implementation
 
 - a package-tree redesign;

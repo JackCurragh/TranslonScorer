@@ -52,7 +52,9 @@ class MeasurementParams:
     (docs/evidence_architecture.md §23). Never a cut-off on a result: calls and
     their cut-offs live in ``policy.AspectCallPolicy``."""
 
-    version: str = "v2"  # v2: codon breadth; stop windows codon-aligned
+    # v2: codon breadth; stop windows codon-aligned. v3: starts read at the P-site,
+    # elongation and stops at the A-site; no count tests on track units.
+    version: str = "v3"
     step_pseudocount: float = 1.0  # density floor α in the boundary log2 change
     periodicity_min_codons: int = 5  # per-side codon floor for the boundary share tests
     codon_test_min_reads: int = 10  # reads a codon needs before its frame is tested

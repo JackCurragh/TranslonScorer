@@ -80,7 +80,7 @@ def test_ucsc_named_track_scores_ensembl_named_events(synthetic_dataset, events)
     out = _score_events_over_provider(
         events,
         _track(synthetic_dataset, "correct"),
-        site="A",
+        site="P",
         group="aggregate",
         tier="aggregate",
         params=DEFAULT_PARAMS,
@@ -99,7 +99,7 @@ def test_misregistered_track_moves_signal_out_of_frame(synthetic_dataset, events
     out = _score_events_over_provider(
         events,
         _track(synthetic_dataset, "shifted"),
-        site="A",
+        site="P",
         group="aggregate",
         tier="aggregate",
         params=DEFAULT_PARAMS,

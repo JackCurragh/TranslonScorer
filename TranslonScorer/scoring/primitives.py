@@ -170,6 +170,27 @@ def orf_signal_vector(
 # Boundary-window extraction
 # ---------------------------------------------------------------------------
 
+# id(intron list) -> (the list, donor->acceptor, acceptor->donor). The list is
+# held so its id cannot be reused while cached; splice contexts are built once
+# per run (events.build_splice_context) and never mutated.
+_INTRON_LOOKUPS: Dict[int, Tuple[List[Tuple[int, int]], Dict[int, int], Dict[int, int]]] = {}
+
+
+def _intron_lookups(introns: List[Tuple[int, int]]) -> Tuple[Dict[int, int], Dict[int, int]]:
+    """Donor→acceptor and acceptor→donor maps for one (chrom, strand) intron
+    list, built once per list instead of on every flank. Where two introns
+    share a donor (alternative acceptor usage) the later one (by sorted order)
+    wins — deterministic, not a resolved ambiguity."""
+    hit = _INTRON_LOOKUPS.get(id(introns))
+    if hit is not None and hit[0] is introns:
+        return hit[1], hit[2]
+    if len(_INTRON_LOOKUPS) >= 256:
+        _INTRON_LOOKUPS.clear()
+    donor_to_acceptor = dict(introns)
+    acceptor_to_donor = {a: d for d, a in introns}
+    _INTRON_LOOKUPS[id(introns)] = (introns, donor_to_acceptor, acceptor_to_donor)
+    return donor_to_acceptor, acceptor_to_donor
+
 
 def flank_positions(pos: int, strand: int, length: int, *, body_side: bool) -> List[int]:
     """Genomic positions for a flank of `length` nt on the body or outer side of
@@ -237,11 +258,8 @@ def project_flank(
         return list(flank_positions(pos, strand, length, body_side=body_side)), False
 
     # donor = first intronic base, acceptor = first exonic base after the
-    # intron (both ascending-genomic, per events.build_splice_context). Where
-    # two introns share a donor (alternative acceptor usage) the later one
-    # (by sorted order) wins — deterministic, not a resolved ambiguity.
-    donor_to_acceptor = dict(introns)
-    acceptor_to_donor = {a: d for d, a in introns}
+    # intron (both ascending-genomic, per events.build_splice_context).
+    donor_to_acceptor, acceptor_to_donor = _intron_lookups(introns)
 
     def step_up(p: int) -> int:
         a = donor_to_acceptor.get(p + 1)
@@ -305,11 +323,8 @@ def codon_bins(
     codon's first base. That holds for initiation flanks, which are anchored at
     the start codon's first base with lengths that are multiples of 3.
 
-    **It does not hold for termination flanks**, which are anchored at the
-    stop codon's LAST base: there index 0 of every bin is codon position 3, so
-    the "frame-0" array reads the wrong base. This is the known termination
-    register defect (docs/evidence_architecture.md, Phase 2), recorded here
-    rather than silently fixed in a pure refactor.
+    Termination flanks are anchored at the base after the stop codon for the
+    same reason (scoring.aspects.score_termination_event).
 
     Trailing 1-2 positions that don't complete a bin are dropped, matching
     :func:`codon_levels`. Returns arrays of length ``len(positions) // 3``.

@@ -378,7 +378,7 @@ class _FakeProvider:
     def __init__(self, cov: pl.DataFrame):
         self._cov = cov
 
-    def coverage(self, regions, site="A"):
+    def coverage(self, regions, site="P"):
         return self._cov
 
 
@@ -395,7 +395,7 @@ def test_score_events_over_provider_scores_and_skips():
     scored = _score_events_over_provider(
         events,
         _FakeProvider(cov),
-        site="A",
+        site="P",
         group="g",
         tier="aggregate",
         params=DEFAULT_PARAMS,
@@ -424,7 +424,7 @@ def test_score_events_over_provider_empty_events():
     out = _score_events_over_provider(
         empty,
         _FakeProvider(pl.DataFrame({"pos": [1], "count": [1.0]})),
-        site="A",
+        site="P",
         group="g",
         tier="t",
         params=DEFAULT_PARAMS,
@@ -444,7 +444,7 @@ def test_score_events_over_provider_empty_coverage_keeps_every_event():
     out = _score_events_over_provider(
         events,
         _FakeProvider(empty_cov),
-        site="A",
+        site="P",
         group="g",
         tier="t",
         params=DEFAULT_PARAMS,

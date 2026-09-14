@@ -14,9 +14,9 @@ consequential_workflow   — per-translon report → consequentiality labels
 pipeline_workflow        — one-shot extract → score → report (matrix or BAMs)
 
 Scoring contract (shared by score_matrix/score_bams, mirrors the golden gate):
-a single per-position A-site coverage table per chromosome is fed to
-score_events, which scores init/term scalar and elongation via prefix
-sums. Coverage is queried per chromosome so genomic positions never collide
+a single per-position P-site coverage table per chromosome and strand is fed
+to score_events, which reads initiation at the P-site and elongation and
+termination at the A-site, one codon 3' of it. Coverage is queried per chromosome so genomic positions never collide
 across chromosomes.
 """
 
@@ -627,6 +627,7 @@ def _score_cluster_groups(
                 measurement_sink=measurement_sink,
                 junctions_measurable=support is not None,
                 signal_unit=getattr(provider, "signal_unit", "raw_count"),
+                coverage_site=site,
             )
             if support is None:
                 scored = _mark_unmeasurable(scored, "junction", "provider_cannot_measure")
@@ -668,6 +669,10 @@ def _score_events_over_provider(
     measurement_sink: Optional[List[dict]] = None,
 ) -> pl.DataFrame:
     """Score every event by querying ``provider`` per chromosome.
+
+    ``site`` is the site the provider's coverage is recorded at: providers that
+    place sites themselves (BAM, matrix) are asked for ``P``; a track declares
+    its own. Each aspect then reads its own site (``scoring.run.ASPECT_SITE``).
 
     Coverage is fetched as padded per-event windows (merged), not one
     chromosome-spanning region: identical scores, but only reads near events are
@@ -753,6 +758,7 @@ def _score_events_over_provider(
                 measurement_sink=measurement_sink,
                 junctions_measurable=junction_support is not None,
                 signal_unit=getattr(provider, "signal_unit", "raw_count"),
+                coverage_site=site,
             )
             if junction_support is None:
                 scored = _mark_unmeasurable(scored, "junction", "provider_cannot_measure")
@@ -799,7 +805,6 @@ def score_matrix_workflow(
     psite_index_dir: str,
     sample_names: Optional[List[str]] = None,
     n_workers: Optional[int] = None,
-    site: str = "A",
     group: str = "aggregate",
     tier: str = "aggregate",
     annotation_version: str = "",
@@ -839,6 +844,7 @@ def score_matrix_workflow(
     from TranslonScorer.coverage.bigwig import BigwigSetProvider
     from TranslonScorer.matrix.provider import MatrixProvider
 
+    site = "P"  # the index places P-sites; each aspect derives its own site
     events = read_events(events_dir)
     overlaps_df = _overlaps_df_for_scoring(events_dir, events)
     provider = MatrixProvider(
@@ -958,7 +964,6 @@ def score_bams_workflow(
     offsets: OffsetParams = OffsetParams(),
     sample_names: Optional[List[str]] = None,
     multimap: str = "unique",
-    site: str = "A",
     group: str = "aggregate",
     tier: str = "aggregate",
     annotation_version: str = "",
@@ -998,6 +1003,7 @@ def score_bams_workflow(
     from TranslonScorer.coverage.bam import BamSetProvider
     from TranslonScorer.coverage.bigwig import BigwigSetProvider
 
+    site = "P"  # offsets place P-sites; each aspect derives its own site
     events = read_events(events_dir)
     overlaps_df = _overlaps_df_for_scoring(events_dir, events)
     start_codons, calibration_blocks = _offset_calibration_inputs(
@@ -1092,7 +1098,7 @@ def score_bigwigs_workflow(
     data_version: str,
     sample_names: Optional[List[str]] = None,
     stranded: bool = False,
-    site: str = "A",
+    track_site: str = "P",
     group: str = "aggregate",
     tier: str = "aggregate",
     annotation_version: str = "",
@@ -1109,10 +1115,11 @@ def score_bigwigs_workflow(
     automatically when ``events_dir`` has an ``event_overlap`` table on disk
     — see ``_overlaps_df_for_scoring``. No opt-in needed.
 
-    Bigwig is a LOSSY coverage source (see coverage/bigwig.py): no P/A-site
-    distinction (``site`` is accepted but ignored), no junction spanning, no
-    multimapper resolution — init/term/elongation only, junction events fall
-    out INSUFFICIENT (BigwigSetProvider has no CIGAR to count spanning reads).
+    Bigwig is a LOSSY coverage source (see coverage/bigwig.py): the track
+    records one site, declared by ``track_site`` (``P`` by default), and the
+    other is derived one codon away; no junction spanning, no multimapper
+    resolution — init/term/elongation only, junction events are recorded as
+    ``provider_cannot_measure`` (BigwigSetProvider has no CIGAR).
 
     ``bigwigs``: each entry is a path (unstranded) or, when ``stranded=True``,
     a ``{'forward': path, 'reverse': path}`` dict — REQUIRED for correct
@@ -1125,6 +1132,9 @@ def score_bigwigs_workflow(
     """
     from TranslonScorer.coverage.bigwig import BigwigSetProvider
 
+    if track_site not in ("P", "A"):
+        raise ValueError(f"track_site must be 'P' or 'A', got {track_site!r}")
+    site = track_site
     events = read_events(events_dir)
     overlaps_df = _overlaps_df_for_scoring(events_dir, events)
     _warn_bigwig_cannot_score_junctions(events)
@@ -1265,7 +1275,7 @@ def pipeline_workflow(
     offsets: OffsetParams = OffsetParams(),
     sample_names: Optional[List[str]] = None,
     multimap: str = "unique",
-    site: str = "A",
+    track_site: str = "P",
     transcriptome: bool = False,
     exon_df: Optional[pl.DataFrame] = None,
     policy: Optional[ConsequentialityPolicy] = None,
@@ -1291,9 +1301,9 @@ def pipeline_workflow(
     bigbed_path | fasta_path).
 
     bigwigs: the simplest coverage source — per-base depth, no offsets to
-    calibrate and no index to build. It is also the most lossy: no P/A-site
-    distinction and **no junction scoring at all** (see
-    ``score_bigwigs_workflow``), so junction events come back INSUFFICIENT.
+    calibrate and no index to build. It is also the most lossy: one site per
+    track (``track_site``) and **no junction scoring at all** (see
+    ``score_bigwigs_workflow``), so junction events come back untestable.
     Pass ``stranded=True`` with ``{'forward': path, 'reverse': path}`` entries
     — Ribo-seq is stranded and an unstranded bigwig mixes +/- signal.
 
@@ -1337,7 +1347,6 @@ def pipeline_workflow(
             store_dir,
             data_version=data_version,
             sample_names=sample_names,
-            site=site,
             annotation_version=annotation_version,
             context_gtf=context_gtf,
             mappability_bigwig=mappability_bigwig,
@@ -1354,7 +1363,7 @@ def pipeline_workflow(
             data_version=data_version,
             sample_names=sample_names,
             stranded=stranded,
-            site=site,
+            track_site=track_site,
             annotation_version=annotation_version,
             context_gtf=context_gtf,
             mappability_bigwig=mappability_bigwig,
@@ -1371,7 +1380,6 @@ def pipeline_workflow(
             offsets=offsets,
             sample_names=sample_names,
             multimap=multimap,
-            site=site,
             annotation_version=annotation_version,
             transcriptome=transcriptome,
             mappability_bigwig=mappability_bigwig,

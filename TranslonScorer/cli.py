@@ -1665,13 +1665,6 @@ def build_matrix_cache_cmd(matrix_dir, n_workers):
     help="Restrict to these sample name(s) (default: all).",
 )
 @click.option(
-    "--site",
-    type=click.Choice(["A", "P"]),
-    default="A",
-    show_default=True,
-    help="Coverage site to query.",
-)
-@click.option(
     "--n-workers", type=int, default=None, help="Worker processes for partition scanning."
 )
 @click.option(
@@ -1748,7 +1741,6 @@ def score_matrix_cmd(
     data_version,
     annotation_version,
     sample_names,
-    site,
     n_workers,
     psite_index_dir,
     context_gtf,
@@ -1848,13 +1840,6 @@ def score_matrix_cmd(
     help="Multimapper policy (unique only for now).",
 )
 @click.option(
-    "--site",
-    type=click.Choice(["A", "P"]),
-    default="A",
-    show_default=True,
-    help="Coverage site to query.",
-)
-@click.option(
     "--transcriptome",
     is_flag=True,
     default=False,
@@ -1929,7 +1914,6 @@ def score_bams_cmd(
     global_offset,
     offsets_file,
     multimap,
-    site,
     transcriptome,
     annotation,
     context_gtf,
@@ -1964,7 +1948,6 @@ def score_bams_cmd(
         offsets=offsets,
         sample_names=list(sample_names) or None,
         multimap=multimap,
-        site=site,
         transcriptome=transcriptome,
         exon_df=exon_df,
         context_gtf=context_gtf,
@@ -2008,6 +1991,16 @@ def score_bams_cmd(
     "sample_names",
     multiple=True,
     help="Sample name(s) aligned with bigwig order (default: file stems).",
+)
+@click.option(
+    "--track-site",
+    type=click.Choice(["P", "A"]),
+    default="P",
+    show_default=True,
+    help=(
+        "Ribosomal site the coverage track records. Initiation is read at the "
+        "P-site and elongation and termination at the A-site, one codon 3' of it."
+    ),
 )
 @click.option(
     "--context-gtf",
@@ -2072,6 +2065,7 @@ def score_bigwig_cmd(
     data_version,
     annotation_version,
     sample_names,
+    track_site,
     context_gtf,
     mappability_bigwig,
     calibration_gtf,
@@ -2080,8 +2074,8 @@ def score_bigwig_cmd(
 ):
     """Score extracted events against 1-N genomic bigwig coverage tracks.
 
-    Bigwig is a LOSSY coverage source: no P/A-site distinction (there is no
-    read-length information to offset), no junction spanning (no CIGAR), no
+    Bigwig is a LOSSY coverage source: one site per track (--track-site, the
+    other derived one codon away), no junction spanning (no CIGAR), no
     multimapper resolution — init/term/elongation only.
 
     Pass --forward-bigwig/--reverse-bigwig pairs (strongly recommended —
@@ -2118,6 +2112,7 @@ def score_bigwig_cmd(
         annotation_version=annotation_version,
         sample_names=list(sample_names) or None,
         stranded=stranded,
+        track_site=track_site,
         context_gtf=context_gtf,
         mappability_bigwig=mappability_bigwig,
         calibration_gtf=calibration_gtf,
@@ -2345,11 +2340,14 @@ def consequential_cmd(
 )
 @click.option("--offsets-file", help="CSV read_length,offset for --offset-method file (BAM mode).")
 @click.option(
-    "--site",
-    type=click.Choice(["A", "P"]),
-    default="A",
+    "--track-site",
+    type=click.Choice(["P", "A"]),
+    default="P",
     show_default=True,
-    help="Coverage site to query.",
+    help=(
+        "Ribosomal site the coverage track records. Initiation is read at the "
+        "P-site and elongation and termination at the A-site, one codon 3' of it."
+    ),
 )
 @click.option(
     "--transcriptome",
@@ -2471,7 +2469,7 @@ def pipeline_cmd(
     offset_method,
     global_offset,
     offsets_file,
-    site,
+    track_site,
     transcriptome,
     annotation,
     min_tier_confidence,
@@ -2560,7 +2558,7 @@ def pipeline_cmd(
             method=offset_method, global_offset=global_offset, offsets_file=offsets_file
         ),
         sample_names=list(sample_names) or None,
-        site=site,
+        track_site=track_site,
         transcriptome=transcriptome,
         n_workers=n_workers,
         exon_df=exon_df,

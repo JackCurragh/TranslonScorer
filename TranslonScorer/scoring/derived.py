@@ -8,6 +8,7 @@ definitions are listed per family in ``scoring/registry.py``.
 Public API
 ----------
 frame_fractions          — frame_composition → candidate / alternative-frame fractions, decoy margin
+                           and its one-sided binomial p
 codon_breadth            — frame_composition (whole) → codon breadth and top-codon share
 boundary_density_change  — boundary_window → per-window log density and frame change
 dropoff                  — dropoff_window → Chothani drop-off
@@ -15,6 +16,7 @@ dropoff                  — dropoff_window → Chothani drop-off
 
 from __future__ import annotations
 
+import numpy as np
 import polars as pl
 
 _KEYS = ["event_id", "group", "tier", "window_nt"]
@@ -24,11 +26,41 @@ def _ratio(num: pl.Expr, den: pl.Expr) -> pl.Expr:
     return pl.when(den > 0).then(num / den).otherwise(None)
 
 
+def _beats_best_decoy_p(batch: pl.Series) -> pl.Series:
+    from scipy.stats import binom
+
+    parts = batch.struct.unnest()
+    k = np.rint(parts["candidate"].to_numpy().astype(float))
+    n = k + np.rint(parts["decoy"].to_numpy().astype(float))
+    ok = parts["counts"].to_numpy().astype(bool) & (n > 0)
+    out = np.full(len(k), np.nan)
+    out[ok] = binom.sf(k[ok] - 1, n[ok], 0.5)
+    return pl.Series(out).fill_nan(None)
+
+
+def candidate_vs_best_decoy_p(candidate: pl.Expr, decoy: pl.Expr, counts: pl.Expr) -> pl.Expr:
+    """One-sided binomial p that the candidate frame out-reads the stronger
+    alternative frame: P(X >= candidate), X ~ Binomial(candidate + decoy, 1/2).
+    Directional — frame signal split unevenly between the two alternative
+    frames is not evidence for the candidate. Null where ``counts`` is false
+    (non-count signal units, §7) or there is no signal in either frame."""
+    return pl.struct(
+        candidate.alias("candidate"), decoy.alias("decoy"), counts.alias("counts")
+    ).map_batches(_beats_best_decoy_p, return_dtype=pl.Float64)
+
+
+def _count_units(df: pl.DataFrame) -> pl.Expr:
+    if "signal_unit" not in df.columns:
+        return pl.lit(True)
+    return (pl.col("signal_unit") == "raw_count").fill_null(False)
+
+
 def frame_fractions(frame_composition: pl.DataFrame) -> pl.DataFrame:
     """Candidate and alternative-frame fractions per row, plus the frame-decoy
     comparison (§27): the two alternative frames scored on the same coverage
     are a matched null for frame assignment, not proof of translation."""
     total = pl.col("total_reads")
+    best_decoy_reads = pl.max_horizontal("alt_frame_1_reads", "alt_frame_2_reads")
     return (
         frame_composition.with_columns(
             _ratio(pl.col("candidate_frame_reads"), total).alias("candidate_frame_fraction"),
@@ -43,7 +75,10 @@ def frame_fractions(frame_composition: pl.DataFrame) -> pl.DataFrame:
         .with_columns(
             (pl.col("candidate_frame_fraction") - pl.col("best_decoy_fraction")).alias(
                 "candidate_minus_best_decoy"
-            )
+            ),
+            candidate_vs_best_decoy_p(
+                pl.col("candidate_frame_reads"), best_decoy_reads, _count_units(frame_composition)
+            ).alias("candidate_vs_best_decoy_p"),
         )
     )
 

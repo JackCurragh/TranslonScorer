@@ -155,16 +155,16 @@ def test_map_track_never_changes_call_or_eligibility(tmp_path: Path):
     cov_rows = [{"pos": p, "count": v} for p, v in cov.items()]
 
     class _CovProvider:
-        def coverage(self, regions, *, site="A"):
+        def coverage(self, regions, *, site="P"):
             return pl.DataFrame(cov_rows, schema={"pos": pl.Int64, "count": pl.Float64})
 
     without = _score_events_over_provider(
-        events, _CovProvider(), site="A", group="g", tier="t", params=_PARAMS
+        events, _CovProvider(), site="P", group="g", tier="t", params=_PARAMS
     )
     withit = _score_events_over_provider(
         events,
         _CovProvider(),
-        site="A",
+        site="P",
         group="g",
         tier="t",
         params=_PARAMS,
@@ -238,13 +238,13 @@ def test_map_track_survives_into_composed_report(tmp_path: Path):
     cov_rows = [{"pos": p, "count": v} for p, v in cov.items()]
 
     class _CovProvider:
-        def coverage(self, regions, *, site="A"):
+        def coverage(self, regions, *, site="P"):
             return pl.DataFrame(cov_rows, schema={"pos": pl.Int64, "count": pl.Float64})
 
     scored = _score_events_over_provider(
         events,
         _CovProvider(),
-        site="A",
+        site="P",
         group="g",
         tier="t",
         params=_PARAMS,

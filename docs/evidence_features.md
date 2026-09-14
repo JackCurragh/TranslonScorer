@@ -20,19 +20,20 @@ one row per event, profile group and window. Derived features are views over the
 | `family_version` | version of the family definition |
 | `window_side` | which window of the event the row describes |
 | `window_nt` | window length in nucleotides |
+| `site` | ribosomal site the coverage was read at: `P` for start windows, `A` for elongation and stop windows (null for junction reads) |
 | `signal_unit` | `raw_count` (BAM, matrix) or `track_units` (bigWig, bedGraph) |
 | `measurable` | false when the input could not provide this measurement |
 | `testability_reason` | why not, when `measurable` is false |
 | `run_id` | run identity; leads to provenance/run-<run_id>.json |
 | `data_version` | the store partition |
 
-## `boundary_window` (version 1)
+## `boundary_window` (version 2)
 
 **Question.** Does ribosome density, and its frame composition, change across the candidate's start or stop?
 
 **Aspects:** init, term. **Assays:** elongating_riboseq. **Kind:** count derivable.
 
-**Windows.** `upstream` and `downstream` of the boundary at 9, 18, 30 and 60 nt, codon-aligned so index 0 of each window is codon position 1. The start boundary is the start codon's first base; the stop boundary is the base after the stop codon, so the stop codon is the last codon upstream. Windows walk across annotated introns when a context GTF is given.
+**Windows.** `upstream` and `downstream` of the boundary at 9, 18, 30 and 60 nt, codon-aligned so index 0 of each window is codon position 1. The start boundary is the start codon's first base; the stop boundary is the base after the stop codon, so the stop codon is the last codon upstream. Start windows read P-site coverage (an initiating ribosome's P-site is on the start codon); stop windows read A-site coverage (a terminating ribosome's A-site is on the stop codon). Windows walk across annotated introns when a context GTF is given. Version 2: stop windows at the A-site (were at whichever site the input supplied).
 
 | measurement | meaning |
 |---|---|
@@ -55,13 +56,13 @@ one row per event, profile group and window. Derived features are views over the
 
 **Does not establish:** that initiation or termination happens here; which of several nearby candidates the change belongs to.
 
-## `frame_composition` (version 1)
+## `frame_composition` (version 2)
 
 **Question.** Is the footprint profile over this block consistent with sustained translation in the candidate's frame?
 
 **Aspects:** elongation. **Assays:** elongating_riboseq. **Kind:** profile derived.
 
-**Windows.** `whole` block; `clean`, the part no other candidate claims in another frame; `contended`, the part another candidate claims in another frame
+**Windows.** `whole` block; `clean`, the part no other candidate claims in another frame; `contended`, the part another candidate claims in another frame. Read at the A-site. Version 2: A-site (was whichever site the input supplied)
 
 | measurement | meaning |
 |---|---|
@@ -82,6 +83,7 @@ one row per event, profile group and window. Derived features are views over the
 |---|---|
 | `candidate_frame_fraction` | candidate / total (on `whole` this is PIF) |
 | `frame decoys` | the two alternative frames on the same coverage: best decoy fraction and the candidate's margin over it |
+| `candidate_vs_best_decoy_p` | one-sided binomial p that the candidate frame out-reads the stronger alternative frame (raw counts only; null on track units) |
 | `codon_breadth_candidate_frame` | n_codons_candidate_frame / n_codons |
 | `codon_breadth_any` | n_codons_any / n_codons |
 | `top_codon_fraction` | top_codon_reads / total |
@@ -112,13 +114,13 @@ one row per event, profile group and window. Derived features are views over the
 
 **Does not establish:** anything about the candidate's frame or its translation.
 
-## `dropoff_window` (version 1)
+## `dropoff_window` (version 2)
 
 **Question.** Does in-frame signal stop at the stop codon (Chothani et al. 2022 drop-off)?
 
 **Aspects:** term. **Assays:** elongating_riboseq. **Kind:** count derivable.
 
-**Windows.** 33 nt frame-locked on the stop: 6 codons up to and including it, 5 after
+**Windows.** 33 nt frame-locked on the stop: 6 codons up to and including it, 5 after. Read at the A-site, so the terminating ribosome is on the stop codon. Version 2: A-site (was whichever site the input supplied)
 
 | measurement | meaning |
 |---|---|

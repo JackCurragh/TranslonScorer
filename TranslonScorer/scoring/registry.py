@@ -51,6 +51,11 @@ COMMON_COLUMNS: Pairs = (
     ("family_version", "version of the family definition"),
     ("window_side", "which window of the event the row describes"),
     ("window_nt", "window length in nucleotides"),
+    (
+        "site",
+        "ribosomal site the coverage was read at: `P` for start windows, `A` for "
+        "elongation and stop windows (null for junction reads)",
+    ),
     ("signal_unit", "`raw_count` (BAM, matrix) or `track_units` (bigWig, bedGraph)"),
     ("measurable", "false when the input could not provide this measurement"),
     ("testability_reason", "why not, when `measurable` is false"),
@@ -65,7 +70,7 @@ FAMILIES: Dict[str, FeatureFamily] = {
     for f in (
         FeatureFamily(
             name="boundary_window",
-            version=1,
+            version=2,
             aspects=("init", "term"),
             kind="count_derivable",
             question=(
@@ -78,7 +83,11 @@ FAMILIES: Dict[str, FeatureFamily] = {
                 "codon-aligned so index 0 of each window is codon position 1. The start "
                 "boundary is the start codon's first base; the stop boundary is the base "
                 "after the stop codon, so the stop codon is the last codon upstream. "
-                "Windows walk across annotated introns when a context GTF is given."
+                "Start windows read P-site coverage (an initiating ribosome's P-site is "
+                "on the start codon); stop windows read A-site coverage (a terminating "
+                "ribosome's A-site is on the stop codon). Windows walk across annotated "
+                "introns when a context GTF is given. Version 2: stop windows at the "
+                "A-site (were at whichever site the input supplied)."
             ),
             measurements=(
                 ("signal", "total signal in the window"),
@@ -117,7 +126,7 @@ FAMILIES: Dict[str, FeatureFamily] = {
         ),
         FeatureFamily(
             name="frame_composition",
-            version=1,
+            version=2,
             aspects=("elongation",),
             kind="profile_derived",
             question=(
@@ -127,7 +136,9 @@ FAMILIES: Dict[str, FeatureFamily] = {
             assays=_ELONGATING,
             windows=(
                 "`whole` block; `clean`, the part no other candidate claims in another "
-                "frame; `contended`, the part another candidate claims in another frame"
+                "frame; `contended`, the part another candidate claims in another frame. "
+                "Read at the A-site. Version 2: A-site (was whichever site the input "
+                "supplied)"
             ),
             measurements=(
                 ("candidate_frame_reads", "signal on the candidate's codon position 1"),
@@ -152,6 +163,11 @@ FAMILIES: Dict[str, FeatureFamily] = {
                     "frame decoys",
                     "the two alternative frames on the same coverage: best decoy fraction and "
                     "the candidate's margin over it",
+                ),
+                (
+                    "candidate_vs_best_decoy_p",
+                    "one-sided binomial p that the candidate frame out-reads the stronger "
+                    "alternative frame (raw counts only; null on track units)",
                 ),
                 ("codon_breadth_candidate_frame", "n_codons_candidate_frame / n_codons"),
                 ("codon_breadth_any", "n_codons_any / n_codons"),
@@ -190,14 +206,18 @@ FAMILIES: Dict[str, FeatureFamily] = {
         ),
         FeatureFamily(
             name="dropoff_window",
-            version=1,
+            version=2,
             aspects=("term",),
             kind="count_derivable",
             question=(
                 "Does in-frame signal stop at the stop codon (Chothani et al. 2022 drop-off)?"
             ),
             assays=_ELONGATING,
-            windows="33 nt frame-locked on the stop: 6 codons up to and including it, 5 after",
+            windows=(
+                "33 nt frame-locked on the stop: 6 codons up to and including it, 5 after. "
+                "Read at the A-site, so the terminating ribosome is on the stop codon. "
+                "Version 2: A-site (was whichever site the input supplied)"
+            ),
             measurements=(
                 ("before_in_frame", "in-frame signal over the 6 codons up to the stop"),
                 ("after_in_frame", "in-frame signal over the 5 codons after it"),

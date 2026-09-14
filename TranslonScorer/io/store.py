@@ -129,6 +129,7 @@ _MEASUREMENT_COMMON = {
     "family_version",
     "window_side",
     "window_nt",
+    "site",
     "signal_unit",
     "measurable",
     "testability_reason",

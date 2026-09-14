@@ -139,7 +139,14 @@ def test_every_event_yields_its_families():
         ("elongation", "frame_composition"): 3,  # whole, clean, contended
         ("junction", "junction_reads"): 1,
     }
-    assert set(m["family_version"]) == {1}
+    versions = dict(zip(m["feature_family"], m["family_version"]))
+    assert versions == {f: FAMILIES[f].version for f in versions}
+    assert set(zip(m["aspect"], m["site"])) == {
+        ("init", "P"),
+        ("term", "A"),
+        ("elongation", "A"),
+        ("junction", None),
+    }
     assert m["measurable"].all() and set(m["signal_unit"]) == {"raw_count"}
     assert set(m["feature_family"]) <= set(FAMILIES)
 
@@ -192,7 +199,8 @@ def test_minus_strand_frames_are_relative_to_the_candidate():
     sink: list = []
     score_events(ev, cov, measurement_sink=sink)
     whole = next(r for r in sink if r["window_side"] == "whole")
-    assert whole["alt_frame_1_reads"] == 2000.0 and whole["candidate_frame_reads"] == 0.0
+    assert whole["candidate_frame_reads"] == 0.0
+    assert whole["alt_frame_1_reads"] == whole["total_reads"] > 0
 
 
 def test_unmeasurable_junctions_say_so():

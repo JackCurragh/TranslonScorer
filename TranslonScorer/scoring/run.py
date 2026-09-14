@@ -129,6 +129,8 @@ def score_elongation_batch(
     cov_pos: "_np.ndarray",
     cov_cnt: "_np.ndarray",
     params: MeasurementParams = DEFAULT_PARAMS,
+    *,
+    count_units: bool = True,
 ) -> Dict[int, dict]:
     """Vectorised elongation: per-event per-frame sums via coverage prefix sums,
     then shared elongation_evidence. Identical evidence to the scalar path;
@@ -193,7 +195,7 @@ def score_elongation_batch(
             competitor_frames.get(row, {}),
             int(contended_nt[row]),
             int(ends[row] - starts[row]),
-            **elongation_profile_stats(vec, frame_reads[row].tolist(), params),
+            **elongation_profile_stats(vec, params, count_units=count_units),
         )
         ev["measurements"] = elongation_measurements(
             frame_reads[row].tolist(),
@@ -207,6 +209,32 @@ def score_elongation_batch(
         )
         out[int(event_id)] = ev
     return out
+
+
+# ---------------------------------------------------------------------------
+# Sites
+# ---------------------------------------------------------------------------
+
+# Which ribosomal site each aspect reads (docs/evidence_architecture.md §39,
+# Phase 3): an initiating ribosome has the start codon in its P-site, a
+# terminating one the stop codon in its A-site, and elongation is read at the
+# A-site with termination so the block and its stop agree.
+ASPECT_SITE = {"init": "P", "elongation": "A", "term": "A"}
+
+# A-site = P-site + one codon, 3' in transcript orientation.
+_SITE_SHIFT = {("P", "A"): 3, ("A", "P"): -3}
+
+
+def site_coverage(cov_df: pl.DataFrame, coverage_site: str, site: str, strand: int) -> pl.DataFrame:
+    """``cov_df`` (recorded at ``coverage_site``) moved to ``site`` for events
+    on ``strand``: one codon along the transcript, genomic +3 on the plus
+    strand and -3 on the minus strand for P → A. The shift is genomic, as the
+    BAM provider's own A-site is: a P-site within the last three bases of an
+    exon puts its A-site in the intron."""
+    nt = _SITE_SHIFT.get((coverage_site, site), 0)
+    if not nt:
+        return cov_df
+    return cov_df.with_columns(pl.col("pos") + (nt if strand > 0 else -nt))
 
 
 # ---------------------------------------------------------------------------
@@ -228,6 +256,7 @@ def score_events(
     measurement_sink: Optional[List[dict]] = None,
     junctions_measurable: bool = True,
     signal_unit: str = "raw_count",
+    coverage_site: str = "P",
 ) -> pl.DataFrame:
     """Score every event in `events` → granular long-form table of evidence.
 
@@ -249,6 +278,11 @@ def score_events(
         is appended to it, stamped with event, group, tier and aspect.
     junctions_measurable: False when the coverage source cannot count
         junction reads; junction rows then say so instead of scoring zero.
+    signal_unit: ``raw_count`` or ``track_units``; count-based tests run on
+        raw counts only.
+    coverage_site: the site ``cov_df`` records, ``P`` or ``A``. Each aspect
+        reads its own site (``ASPECT_SITE``): initiation at the P-site,
+        elongation and termination at the A-site, derived one codon away.
     map_track: optional {event_id → {"map_track_mean": float}} (see
         workflows._map_track_for_chrom) — a region-context
         mappability annotation, merged into every event type uniformly.
@@ -256,14 +290,41 @@ def score_events(
     An independent scalar implementation lives in ``tests/reference_scorer.py``
     and is diffed against this one on every run; it is not product code.
     """
+    if coverage_site not in ("P", "A"):
+        raise ValueError(f"coverage_site must be 'P' or 'A', got {coverage_site!r}")
     junction_support = junction_support or {}
     map_track = map_track or {}
-    coverage = dict(zip(cov_df["pos"].to_list(), cov_df["count"].to_list()))
-    cov_pos = cov_df["pos"].to_numpy()
-    cov_cnt = cov_df["count"].to_numpy()
+    count_units = signal_unit == "raw_count"
+    frames: Dict[tuple, pl.DataFrame] = {}
+    dicts: Dict[tuple, Dict[int, float]] = {}
+
+    def view(site: str, strand: int) -> pl.DataFrame:
+        key = (site, 1 if strand > 0 else -1)
+        if key not in frames:
+            frames[key] = site_coverage(cov_df, coverage_site, site, key[1])
+        return frames[key]
+
+    def lookup(site: str, strand: int) -> Dict[int, float]:
+        key = (site, 1 if strand > 0 else -1)
+        if key not in dicts:
+            df = view(site, strand)
+            dicts[key] = dict(zip(df["pos"].to_list(), df["count"].to_list()))
+        return dicts[key]
 
     elong = events.filter(pl.col("type") == "elongation")
-    elong_raw = score_elongation_batch(elong, overlaps_df, cov_pos, cov_cnt, params)
+    elong_raw: Dict[int, dict] = {}
+    for strand_val in elong["strand"].unique().to_list():
+        a_cov = view(ASPECT_SITE["elongation"], strand_val)
+        elong_raw.update(
+            score_elongation_batch(
+                elong.filter(pl.col("strand") == strand_val),
+                overlaps_df,
+                a_cov["pos"].to_numpy(),
+                a_cov["count"].to_numpy(),
+                params,
+                count_units=count_units,
+            )
+        )
 
     rows: List[dict] = []
     for r in events.iter_rows(named=True):
@@ -276,7 +337,7 @@ def score_events(
             raw = score_initiation_event(
                 r["start"],
                 r["strand"],
-                coverage,
+                lookup(ASPECT_SITE["init"], r["strand"]),
                 params=params,
                 chrom=r.get("chrom"),
                 splice_context=splice_context,
@@ -285,7 +346,7 @@ def score_events(
             raw = score_termination_event(
                 r["start"],
                 r["strand"],
-                coverage,
+                lookup(ASPECT_SITE["term"], r["strand"]),
                 params=params,
                 chrom=r.get("chrom"),
                 splice_context=splice_context,
@@ -307,6 +368,7 @@ def score_events(
                     "aspect": t,
                     "family_version": FAMILIES[m["feature_family"]].version,
                     "signal_unit": signal_unit,
+                    "site": ASPECT_SITE.get(t),
                     "measurable": True,
                     "testability_reason": None,
                     **m,

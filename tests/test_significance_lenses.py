@@ -7,53 +7,57 @@ test_boundary_axes.py instead, next to the periodicity test it reuses.
 from __future__ import annotations
 
 import numpy as np
+import polars as pl
 import pytest
 
 from TranslonScorer.model import MeasurementParams
-from TranslonScorer.scoring.aspects import (
-    _elong_body_uniformity,
-    _elong_frame_chisq,
-    score_elongation_event,
-)
+from TranslonScorer.scoring import derived
+from TranslonScorer.scoring.aspects import _elong_body_uniformity, score_elongation_event
 from TranslonScorer.scoring.signature import cif_codon_contiguity, cif_codon_significance
 
 _PARAMS = MeasurementParams()
 
 
 # ---------------------------------------------------------------------------
-# Elongation level lens: chi-square goodness-of-fit (significance_testing_plan §2)
+# Directional frame test: the candidate frame against its best decoy
 # ---------------------------------------------------------------------------
 
 
-def test_elong_frame_chisq_detects_real_periodicity():
-    p = _elong_frame_chisq([300.0, 20.0, 15.0])
-    assert p is not None
-    assert p < 0.01
+def _decoy_p(candidate, alt1, alt2, unit="raw_count"):
+    rows = pl.DataFrame(
+        {
+            "candidate_frame_reads": [float(candidate)],
+            "alt_frame_1_reads": [float(alt1)],
+            "alt_frame_2_reads": [float(alt2)],
+            "total_reads": [float(candidate + alt1 + alt2)],
+            "signal_unit": [unit],
+        }
+    )
+    return derived.frame_fractions(rows)["candidate_vs_best_decoy_p"][0]
 
 
-def test_elong_frame_chisq_none_for_uniform_tally():
-    p = _elong_frame_chisq([100.0, 100.0, 100.0])
-    assert p is None or p > 0.05
+def test_decoy_test_detects_a_dominant_candidate_frame():
+    assert _decoy_p(300, 20, 15) < 1e-10
 
 
-def test_elong_frame_chisq_none_with_no_signal():
-    assert _elong_frame_chisq([0.0, 0.0, 0.0]) is None
+def test_decoy_test_is_directional():
+    # the chi-square it replaces called this "significant": signal is uneven,
+    # but it sits in an alternative frame, not the candidate's
+    assert _decoy_p(34, 33, 100) > 0.99
 
 
-def test_elong_frame_chisq_catches_split_off_frame_signal():
-    # Frame 0 is NOT dominant, but frames 1/2 are unevenly split -- still
-    # non-uniform overall, which a frame-0-vs-rest binomial test would miss.
-    p = _elong_frame_chisq([34.0, 33.0, 100.0])
-    assert p is not None
-    assert p < 0.01
+def test_decoy_test_is_null_without_signal_or_on_track_units():
+    assert _decoy_p(0, 0, 0) is None
+    assert _decoy_p(300, 20, 15, unit="track_units") is None
 
 
-def test_score_elongation_event_carries_frame_chisq_p():
+def test_score_elongation_event_has_no_count_tests_on_track_units():
     coverage = {p: (10.0 if p % 3 == 0 else 1.0) for p in range(0, 300)}
-    s = score_elongation_event(0, 300, 0, 1, coverage, params=_PARAMS)
-    assert "frame_chisq_p" in s
-    assert s["frame_chisq_p"] is not None
-    assert s["frame_chisq_p"] < 0.01
+    s = score_elongation_event(0, 300, 0, 1, coverage, params=_PARAMS, count_units=False)
+    assert "frame_chisq_p" not in s
+    assert s["cif_significance"] is None
+    assert s["count_statistics_unavailable"] == "non_count_units"
+    assert s["body_uniformity_p"] is not None  # rank-based: kept on any units
 
 
 # ---------------------------------------------------------------------------

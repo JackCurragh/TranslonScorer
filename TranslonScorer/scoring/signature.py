@@ -136,23 +136,25 @@ def cif_codon_significance(
             "sig_mask": sig_mask,
         }
     try:
-        from scipy.stats import binomtest
+        from scipy.stats import binom
     except ImportError:
         return None
-    n_sig = 0
-    for i in np.nonzero(testable)[0]:
-        n_i = int(round(codon_total[i]))
-        if n_i <= 0:
-            continue
-        k = min(int(round(frame0[i])), n_i)
-        is_sig = binomtest(k, n_i, 1 / 3, alternative="greater").pvalue < alpha
-        sig_mask[i] = bool(is_sig)
-        n_sig += int(is_sig)
+    # One vectorised call: P(X >= k) for X ~ Binomial(n, 1/3) is exactly
+    # binomtest(k, n, 1/3, alternative="greater").pvalue.
+    idx = np.nonzero(testable)[0]
+    n_i = np.rint(codon_total[idx]).astype(np.int64)
+    k_i = np.minimum(np.rint(frame0[idx]).astype(np.int64), n_i)
+    positive = n_i > 0
+    p_vals = np.ones(len(idx))
+    p_vals[positive] = binom.sf(k_i[positive] - 1, n_i[positive], 1 / 3)
+    significant = positive & (p_vals < alpha)
+    mask = np.zeros(n_codons, dtype=bool)
+    mask[idx] = significant
     return {
-        "frac_significant": n_sig / n_testable,
+        "frac_significant": int(significant.sum()) / n_testable,
         "n_testable": n_testable,
         "n_codons": n_codons,
-        "sig_mask": sig_mask,
+        "sig_mask": mask.tolist(),
     }
 
 

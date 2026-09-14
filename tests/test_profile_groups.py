@@ -96,7 +96,7 @@ class _MultiSample:
     def chromosomes(self):
         return {"chr1"}
 
-    def coverage(self, regions, *, site="A", by_sample=False):
+    def coverage(self, regions, *, site="P", by_sample=False):
         if by_sample:
             return self._ps
         return self._ps.group_by(["pos", "strand"]).agg(pl.col("count").sum())
@@ -108,7 +108,7 @@ def test_cluster_groups_are_scored_and_recorded():
     out = _score_events_over_provider(
         events,
         _MultiSample(_mixed()),
-        site="A",
+        site="P",
         group="aggregate",
         tier="aggregate",
         params=DEFAULT_PARAMS,
@@ -149,7 +149,7 @@ def test_scores_reader_ignores_profile_group_tables(tmp_path):
     out = _score_events_over_provider(
         events,
         _MultiSample(_mixed()),
-        site="A",
+        site="P",
         group="aggregate",
         tier="aggregate",
         params=DEFAULT_PARAMS,

@@ -45,13 +45,13 @@ class _Provider:
     def chromosomes(self):
         return self._chroms
 
-    def coverage(self, regions, *, site="A"):
+    def coverage(self, regions, *, site="P"):
         return self._cov
 
 
 def _score(events, provider):
     return _score_events_over_provider(
-        events, provider, site="A", group="aggregate", tier="aggregate", params=DEFAULT_PARAMS
+        events, provider, site="P", group="aggregate", tier="aggregate", params=DEFAULT_PARAMS
     )
 
 
@@ -109,7 +109,7 @@ def test_junctions_from_a_coverage_only_provider_are_unmeasurable_not_zero():
 
 def test_legacy_provider_without_declarations_still_works():
     class _Legacy:
-        def coverage(self, regions, *, site="A"):
+        def coverage(self, regions, *, site="P"):
             return pl.DataFrame(schema={"pos": pl.Int64, "count": pl.Float64})
 
     events = _events(

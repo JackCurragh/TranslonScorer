@@ -31,6 +31,17 @@ from TranslonScorer.scoring.aspects import (
 from TranslonScorer.scoring.evidence import _RECORD_SCHEMA, event_record
 from TranslonScorer.scoring.run import DEFAULT_PARAMS
 
+# A-site = P-site one codon 3' along the transcript: +3 genomic on the plus
+# strand, -3 on the minus strand. Written out here, not imported, so the
+# product's site handling is checked rather than reused.
+_SHIFT = {("P", "A"): 3, ("A", "P"): -3}
+_ASPECT_SITE = {"init": "P", "term": "A", "elongation": "A"}
+
+
+def _at_site(coverage: Dict[int, float], coverage_site: str, site: str, strand: int):
+    nt = _SHIFT.get((coverage_site, site), 0) * (1 if strand > 0 else -1)
+    return {p + nt: c for p, c in coverage.items()} if nt else coverage
+
 
 def score_events_scalar(
     events: pl.DataFrame,
@@ -43,6 +54,7 @@ def score_events_scalar(
     params: MeasurementParams = DEFAULT_PARAMS,
     splice_context: Optional[SpliceContext] = None,
     map_track: Optional[Dict[int, dict]] = None,
+    coverage_site: str = "P",
 ) -> pl.DataFrame:
     """Score every event one at a time → the same long-form table as the product.
 
@@ -56,11 +68,12 @@ def score_events_scalar(
     rows: List[dict] = []
     for r in events.iter_rows(named=True):
         t, eid = r["type"], r["event_id"]
+        cov = _at_site(coverage, coverage_site, _ASPECT_SITE.get(t, coverage_site), r["strand"])
         if t == "init":
             raw = score_initiation_event(
                 r["start"],
                 r["strand"],
-                coverage,
+                cov,
                 params=params,
                 chrom=r.get("chrom"),
                 splice_context=splice_context,
@@ -69,7 +82,7 @@ def score_events_scalar(
             raw = score_termination_event(
                 r["start"],
                 r["strand"],
-                coverage,
+                cov,
                 params=params,
                 chrom=r.get("chrom"),
                 splice_context=splice_context,
@@ -80,7 +93,7 @@ def score_events_scalar(
                 r["end"],
                 r["phase"],
                 r["strand"],
-                coverage,
+                cov,
                 overlaps.get(eid),
                 params=params,
             )

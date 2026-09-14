@@ -836,6 +836,7 @@ if __name__ == "__main__":
     GOLDEN_PATH.parent.mkdir(parents=True, exist_ok=True)
     result = _run_gapdh()
     result.write_parquet(GOLDEN_PATH)
+    result = apply_aspect_calls(result)
     print(f"Written {result.height} rows → {GOLDEN_PATH}")
     for r in result.iter_rows(named=True):
         print(

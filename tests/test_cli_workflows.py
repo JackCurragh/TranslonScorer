@@ -133,13 +133,13 @@ def test_score_events_over_provider_matches_direct():
     cov_df = pl.DataFrame({"pos": list(cov.keys()), "count": [float(v) for v in cov.values()]})
 
     class _Provider:
-        def coverage(self, regions, *, site="A"):
+        def coverage(self, regions, *, site="P"):
             return cov_df
 
     via_helper = _score_events_over_provider(
         events,
         _Provider(),
-        site="A",
+        site="P",
         group="gapdh",
         tier="aggregate",
         params=DEFAULT_PARAMS,
@@ -165,19 +165,19 @@ def test_per_event_regions_match_whole_span():
     full = pl.DataFrame({"pos": list(cov.keys()), "count": [float(v) for v in cov.values()]})
 
     class _WholeSpan:
-        def coverage(self, regions, *, site="A"):
+        def coverage(self, regions, *, site="P"):
             return full
 
     class _RegionRespecting:
         # only returns coverage at positions inside the requested regions
-        def coverage(self, regions, *, site="A"):
+        def coverage(self, regions, *, site="P"):
             keep = full
             mask = pl.lit(False)
             for r in regions:
                 mask = mask | ((pl.col("pos") >= r.start) & (pl.col("pos") < r.end))
             return keep.filter(mask)
 
-    kw = dict(site="A", group="gapdh", tier="aggregate", params=DEFAULT_PARAMS)
+    kw = dict(site="P", group="gapdh", tier="aggregate", params=DEFAULT_PARAMS)
     whole = _score_events_over_provider(events, _WholeSpan(), **kw)
     windowed = _score_events_over_provider(events, _RegionRespecting(), **kw)
     assert windowed.sort("event_id").equals(whole.sort("event_id"))
@@ -212,14 +212,14 @@ def test_score_events_strand_isolation_is_deterministic():
     )
 
     class _StrandProvider:
-        def coverage(self, regions, *, site="A"):
+        def coverage(self, regions, *, site="P"):
             return cov
 
     out1 = _score_events_over_provider(
-        events, _StrandProvider(), site="A", group="g", tier="aggregate", params=DEFAULT_PARAMS
+        events, _StrandProvider(), site="P", group="g", tier="aggregate", params=DEFAULT_PARAMS
     )
     out2 = _score_events_over_provider(
-        events, _StrandProvider(), site="A", group="g", tier="aggregate", params=DEFAULT_PARAMS
+        events, _StrandProvider(), site="P", group="g", tier="aggregate", params=DEFAULT_PARAMS
     )
     # deterministic, and the two strands get DIFFERENT n_reads (not mixed)
     assert out1.sort("event_id").equals(out2.sort("event_id"))
@@ -243,7 +243,7 @@ def test_score_events_over_provider_empty():
     from TranslonScorer.workflows import _score_events_over_provider
 
     class _Provider:
-        def coverage(self, regions, *, site="A"):
+        def coverage(self, regions, *, site="P"):
             return pl.DataFrame(schema={"pos": pl.Int64, "count": pl.Float64})
 
     out = _score_events_over_provider(
@@ -259,7 +259,7 @@ def test_score_events_over_provider_empty():
             }
         ),
         _Provider(),
-        site="A",
+        site="P",
         group="g",
         tier="aggregate",
         params=DEFAULT_PARAMS,
@@ -288,13 +288,13 @@ def test_score_events_over_provider_forwards_overlaps_df():
     overlaps_df = _contend_overlaps_df()
 
     class _Provider:
-        def coverage(self, regions, *, site="A"):
+        def coverage(self, regions, *, site="P"):
             return cov_df
 
     via_helper = _score_events_over_provider(
         events,
         _Provider(),
-        site="A",
+        site="P",
         group="g",
         tier="aggregate",
         params=DEFAULT_PARAMS,
@@ -448,7 +448,7 @@ def test_score_workflow_wires_overlaps_df_through(
         def __init__(self, *args, **kwargs):
             pass
 
-        def coverage(self, regions, *, site="A"):
+        def coverage(self, regions, *, site="P"):
             return cov_df
 
     monkeypatch.setattr(provider_mod, provider_name, _FakeProvider)
@@ -567,7 +567,7 @@ def test_junction_events_scored_via_provider_junction_support():
     )
 
     class _JunctionCapableProvider:
-        def coverage(self, regions, *, site="A"):
+        def coverage(self, regions, *, site="P"):
             # non-empty (but irrelevant to this junction event) so the chrom
             # isn't short-circuited by the empty-coverage skip.
             return pl.DataFrame({"pos": [1], "count": [1.0]})
@@ -585,7 +585,7 @@ def test_junction_events_scored_via_provider_junction_support():
     scored = _score_events_over_provider(
         events,
         _JunctionCapableProvider(),
-        site="A",
+        site="P",
         group="g",
         tier="t",
         params=DEFAULT_PARAMS,
@@ -618,13 +618,13 @@ def test_junction_events_degrade_gracefully_without_junction_support():
         # non-empty (but irrelevant to this junction event) so the chrom
         # isn't short-circuited by the empty-coverage skip, and the
         # junction_support code path is actually exercised.
-        def coverage(self, regions, *, site="A"):
+        def coverage(self, regions, *, site="P"):
             return pl.DataFrame({"pos": [1], "count": [1.0]})
 
     scored = _score_events_over_provider(
         events,
         _CoverageOnlyProvider(),
-        site="A",
+        site="P",
         group="g",
         tier="t",
         params=DEFAULT_PARAMS,
@@ -655,7 +655,7 @@ def test_junction_events_dont_crash_provider_that_raises_not_implemented():
     )
 
     class _RaisingJunctionProvider:
-        def coverage(self, regions, *, site="A"):
+        def coverage(self, regions, *, site="P"):
             return pl.DataFrame({"pos": [1], "count": [1.0]})
 
         def junction_support(self, junctions, *, by_sample=False):
@@ -664,7 +664,7 @@ def test_junction_events_dont_crash_provider_that_raises_not_implemented():
     scored = _score_events_over_provider(
         events,
         _RaisingJunctionProvider(),
-        site="A",
+        site="P",
         group="g",
         tier="t",
         params=DEFAULT_PARAMS,
@@ -704,7 +704,7 @@ def test_score_bams_workflow_never_calibrates_on_candidate_starts(tmp_path: Path
         def __init__(self, bams, **kwargs):
             captured.update(kwargs)
 
-        def coverage(self, regions, *, site="A"):
+        def coverage(self, regions, *, site="P"):
             return pl.DataFrame(schema={"pos": pl.Int64, "count": pl.Float64})
 
     monkeypatch.setattr(bam_mod, "BamSetProvider", _FakeProvider)
@@ -748,7 +748,7 @@ def test_score_bams_workflow_omits_start_codons_for_global_method(tmp_path: Path
         def __init__(self, bams, **kwargs):
             captured.update(kwargs)
 
-        def coverage(self, regions, *, site="A"):
+        def coverage(self, regions, *, site="P"):
             return pl.DataFrame(schema={"pos": pl.Int64, "count": pl.Float64})
 
     monkeypatch.setattr(bam_mod, "BamSetProvider", _FakeProvider)

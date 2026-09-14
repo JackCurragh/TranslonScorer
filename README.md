@@ -201,8 +201,9 @@ translonscorer consequential --report run/report.parquet \
 Key options: `--offset-method {metagene,file,global}` (default metagene, with
 `--calibration-gtf` as the annotated reference), `--global-offset` and
 `--offsets-file` control P-site offsets (BAM mode); `--registration
-{enforce,warn,skip}` controls the frame-registration pre-flight; `--site {A,P}` picks the
-queried site; `--multimap unique` keeps only unique mappers; `--min-tier-confidence`
+{enforce,warn,skip}` controls the frame-registration pre-flight; `--track-site {P,A}`
+declares the site a bigWig track records (initiation is read at the P-site, elongation
+and termination at the A-site); `--multimap unique` keeps only unique mappers; `--min-tier-confidence`
 and `--min-expression-percentile` set the consequentiality floors.
 
 ### Output

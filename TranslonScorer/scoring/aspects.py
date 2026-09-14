@@ -677,37 +677,6 @@ def _dropoff_row(
 # ---------------------------------------------------------------------------
 
 
-def _elong_frame_chisq(full_by_frame: Sequence[float]) -> Optional[float]:
-    """Chi-square goodness-of-fit of the 3-way frame tally against uniform
-    1/3 (docs/significance_testing_plan.md §2, "Level" lens).
-
-    `full_by_frame` is every covered position's read count binned by
-    genomic ``p % 3`` across the whole span (contended and clean together --
-    unlike `cont_by_frame`, which is contended-only). Preferred over a plain
-    frame-0-vs-rest binomial test because it also catches signal split
-    unevenly between the two non-frame-0 positions, which a binomial test
-    against frame-0 alone cannot distinguish from a real uniform null.
-
-    None when there is no signal, when any expected cell would be zero
-    (chisquare's degenerate case), or when scipy is unavailable -- same
-    honesty convention as `_periodicity_significance`.
-    """
-    total = float(sum(full_by_frame))
-    if total <= 0:
-        return None
-    try:
-        from scipy.stats import chisquare
-    except ImportError:
-        return None
-    try:
-        _, p = chisquare(list(full_by_frame))
-    except ValueError:
-        return None
-    if not math.isfinite(p):
-        return None
-    return float(p)
-
-
 def _elong_body_uniformity(vec: _np.ndarray, *, min_codons: int = 5) -> Optional[float]:
     """Split the ORF body into two halves and test whether frame-0
     dominance is consistent along its length (docs/significance_testing_plan.md
@@ -820,30 +789,40 @@ def elongation_measurements(
 
 
 def elongation_profile_stats(
-    vec: _np.ndarray, frame_totals: Sequence[float], params: MeasurementParams
+    vec: _np.ndarray, params: MeasurementParams, *, count_units: bool = True
 ) -> dict:
     """Profile-derived elongation evidence, shared by the scalar and batch scorers.
 
     ``vec`` is the event's transcript-ordered, codon-aligned signal vector
-    (``primitives.orf_signal_vector``); ``frame_totals`` its whole-span
-    per-genomic-frame read tally. Returns the keyword arguments
+    (``primitives.orf_signal_vector``). Returns the keyword arguments
     ``evidence.elongation_evidence`` takes for CIF, its per-codon significance
-    and contiguity, the frame chi-square and the body-uniformity test, so both
-    scorers compute them in one place.
+    and contiguity and the body-uniformity test, so both scorers compute them
+    in one place.
+
+    The per-codon binomial test needs read counts. On other units (bigWig and
+    bedGraph track values, ``count_units=False``) it is not computed and
+    ``count_statistics_unavailable`` says why (docs/evidence_architecture.md
+    §7); rank-based and descriptive statistics are unit-free and always kept.
+    Whole-block frame significance is a view over stored frame counts
+    (``derived.frame_fractions``' ``candidate_vs_best_decoy_p``).
     """
-    sig = cif_codon_significance(
-        vec, min_reads=params.codon_test_min_reads, alpha=params.codon_test_alpha
+    sig = (
+        cif_codon_significance(
+            vec, min_reads=params.codon_test_min_reads, alpha=params.codon_test_alpha
+        )
+        if count_units
+        else None
     )
     return {
         "cif_value": cif(vec),
         "n_codons": (len(vec) // 3) if len(vec) else None,
-        "frame_chisq_p": _elong_frame_chisq(frame_totals),
         "cif_significance": sig,
         "cif_contiguity": cif_codon_contiguity(sig["sig_mask"]) if sig else None,
         "body_uniformity_p": _elong_body_uniformity(
             vec, min_codons=params.elong_uniformity_min_codons
         ),
         "codon_profile": codon_profile(vec),
+        "count_statistics_unavailable": None if count_units else "non_count_units",
     }
 
 
@@ -856,6 +835,7 @@ def score_elongation_event(
     overlaps: Optional[List[Tuple[int, int, int, int]]] = None,
     *,
     params: MeasurementParams = _DEFAULT_PARAMS,
+    count_units: bool = True,
 ) -> dict:
     """Score one elongation event.
 
@@ -911,7 +891,7 @@ def score_elongation_event(
         comp_frame,
         len(contended),
         end - start,
-        **elongation_profile_stats(_vec, full_by_frame, params),
+        **elongation_profile_stats(_vec, params, count_units=count_units),
     )
     ev["measurements"] = elongation_measurements(
         full_by_frame,

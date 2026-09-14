@@ -89,11 +89,11 @@ def elongation_evidence(
     span_nt: int,
     cif_value: Optional[float] = None,
     n_codons: Optional[int] = None,
-    frame_chisq_p: Optional[float] = None,
     cif_significance: Optional[dict] = None,
     cif_contiguity: Optional[dict] = None,
     body_uniformity_p: Optional[float] = None,
     codon_profile: Optional[dict] = None,
+    count_statistics_unavailable: Optional[str] = None,
 ) -> dict:
     """Turn per-event frame sums into an elongation evidence dict.
 
@@ -151,12 +151,11 @@ def elongation_evidence(
         "overall_in_frame": overall_in_frame,  # == Chothani PIF
         "cif": cif_value,
         "n_codons": n_codons,
-        # Chi-square goodness-of-fit of the whole-span 3-way frame tally
-        # against uniform 1/3 (non-directional).
-        "frame_chisq_p": frame_chisq_p,
         # Per-codon significance (low-depth-aware companion to `cif`) and its
-        # contiguity/run-length summary. JSON-only (not schema columns).
+        # contiguity/run-length summary. JSON-only (not schema columns). Null
+        # on non-count signal units, with the reason below.
         "cif_significance": cif_significance,
+        "count_statistics_unavailable": count_statistics_unavailable,
         "cif_contiguity": cif_contiguity,
         # Large p means frame-0 dominance is consistent across the body's two
         # halves, small p flags a local patch.

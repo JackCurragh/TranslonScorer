@@ -168,6 +168,43 @@ eligibilities exactly, as it does the committed GAPDH golden.
   and `tier_confidence` is the supported fraction of the testable chain
   aspects, unweighted.
 
+### Each aspect at its own site, and a directional frame test
+
+Measurement method `v3`. Initiation is read at the P-site and elongation and
+termination at the A-site, count-based tests run on counts only, and the
+elongation frame test is directional.
+
+**Breaking behaviour changes**
+
+- Providers are asked for P-site coverage and the scorer derives the A-site
+  one codon 3' along the transcript (`scoring.run.ASPECT_SITE`,
+  `site_coverage`). Initiation reads the P-site, so an initiating ribosome
+  sits on the start codon; elongation and termination read the A-site, so a
+  terminating ribosome sits on the stop codon. Previously every aspect read
+  whichever site the input supplied — A-site for BAM and matrix by default,
+  which put the start-codon peak one codon into the leader. `score-bams`,
+  `score-matrix` and `pipeline` drop `--site`; `score-bigwig` and `pipeline`
+  take `--track-site {P,A}` (default `P`) for the site a track records.
+  Measurement rows carry `site`, and `boundary_window`, `frame_composition` and
+  `dropoff_window` are version 2.
+- Elongation evidence drops `frame_chisq_p`, a goodness-of-fit test against
+  uniform frames that called signal concentrated in an alternative frame
+  significant. `derived.frame_fractions` adds `candidate_vs_best_decoy_p`, a
+  one-sided binomial test that the candidate frame out-reads the stronger
+  alternative frame, computed from stored frame counts.
+- Count-based tests run on raw counts only (docs/evidence_architecture.md §7).
+  On bigWig and bedGraph track units `cif_significance` is null and
+  `count_statistics_unavailable` is `non_count_units`; rank-based and
+  descriptive statistics are kept.
+
+**Changed**
+
+- Intron lookups for splice-aware flanks are built once per chromosome and
+  strand instead of on every flank (about 5x faster per start event with a
+  context GTF).
+- The per-codon frame test is one vectorised binomial call per block (same
+  p-values as `scipy.stats.binomtest`).
+
 ### Fixed
 
 - Start-codon offset calibration took each read length's P-site offset from a

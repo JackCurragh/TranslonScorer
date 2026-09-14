@@ -36,6 +36,9 @@ class OffsetParams:
     min_length_frame_fraction: float = 0.5
     min_length_reads: int = 100  # reads per length needed to calibrate or judge it
     max_calibration_blocks: int = 500  # longest reference blocks used
+    # A start-codon peak fixes a read length's codon register only when it beats
+    # the next in-frame candidate at this one-sided binomial level.
+    register_alpha: float = 0.05
 
 
 # ---------------------------------------------------------------------------

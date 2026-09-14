@@ -40,8 +40,8 @@ from TranslonScorer.offsets import (
     frame_consistent_offsets,
     length_frame_qc,
     make_offset_table,
-    metagene_offsets,
     plausible_offset_range,
+    start_codon_offsets,
     usable_read_length,
 )
 from TranslonScorer.scoring.primitives import abs_frame
@@ -160,6 +160,7 @@ class BamSetProvider:
         per_bam: Dict[str, dict] = {}
         for bam_path in self._bams:
             hist = None
+            register: Optional[List[Dict[str, object]]] = None
             if p.method == "metagene":
                 if self._transcriptome:
                     raise ValueError(
@@ -169,7 +170,11 @@ class BamSetProvider:
                         "explicitly"
                     )
                 if self._start_codons:
-                    table = metagene_offsets(self._build_metagene_histogram(bam_path), p)
+                    if self._calibration_blocks is not None:
+                        hist = self._frame_histogram(bam_path, self._calibration_blocks)
+                    table, register = start_codon_offsets(
+                        self._build_metagene_histogram(bam_path), p, frame_hist=hist
+                    )
                     source = "metagene_start_codons"
                 elif self._calibration_blocks is not None:
                     hist = self._frame_histogram(bam_path, self._calibration_blocks)
@@ -203,11 +208,19 @@ class BamSetProvider:
                     f"method, the calibration reference and the library."
                 )
             tables[bam_path] = table
+            absolute_register = _REGISTER[source]
+            if register is not None:
+                kinds = {str(r["register"]) for r in register if as_int(r["read_length"]) in table}
+                if "unresolved" in kinds:
+                    absolute_register = "unresolved"
+                elif "neighbouring_lengths" in kinds:
+                    absolute_register = "calibrated_with_neighbouring_lengths"
             per_bam[str(bam_path)] = {
                 "source": source,
-                "absolute_register": _REGISTER[source],
+                "absolute_register": absolute_register,
                 "offsets": {str(k): v for k, v in sorted(table.items())},
                 "length_qc": qc,
+                "register": register,
             }
 
         self._offset_tables = tables

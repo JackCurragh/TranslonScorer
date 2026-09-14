@@ -176,3 +176,70 @@ def test_matrix_index_drops_reads_without_a_calibrated_offset():
     )
     assert keep.tolist() == [True, False, True]
     assert offsets.tolist() == [12, 13]
+
+
+# ---------------------------------------------------------------------------
+# The codon register: tested per length, borrowed from neighbours when thin
+# ---------------------------------------------------------------------------
+
+
+def _start_hist(counts):
+    return pl.DataFrame(
+        [{"read_length": L, "rel_pos": o, "count": c} for (L, o), c in counts.items()],
+        schema={"read_length": pl.Int64, "rel_pos": pl.Int64, "count": pl.Float64},
+    )
+
+
+def test_a_close_start_codon_peak_takes_the_register_of_its_neighbours():
+    """The GAPDH cohort BAM: 29-nt reads put 33 P-sites on the second codon and
+    28 on the start codon, while 28 and 30 nt peak clearly on the start codon."""
+    from TranslonScorer.offsets import start_codon_offsets
+
+    hist = _start_hist(
+        {
+            (28, 9): 6, (28, 12): 49, (28, 15): 3,
+            (29, 9): 33, (29, 12): 28, (29, 15): 3,
+            (30, 9): 5, (30, 12): 15, (30, 15): 3,
+        }
+    )  # fmt: skip
+    table, detail = start_codon_offsets(hist, OffsetParams())
+    assert table == {28: 12, 29: 12, 30: 12}
+    by_len = {r["read_length"]: r for r in detail}
+    assert by_len[28]["register"] == by_len[30]["register"] == "start_codon_peak"
+    assert by_len[29]["register"] == "neighbouring_lengths"
+    assert by_len[29]["start_codon_reads"] == {"9": 33.0, "12": 28.0, "15": 3.0, "18": 0.0}
+
+
+def test_the_frame_comes_from_the_reference_blocks_when_given():
+    """A stray start-codon maximum in the wrong frame cannot set the frame."""
+    from TranslonScorer.offsets import start_codon_offsets
+
+    hist = _start_hist({(31, 9): 5, (31, 13): 30, (30, 13): 40})
+    frame = {(31, 13): (90.0, 100.0), (31, 9): (10.0, 100.0), (30, 13): (90.0, 100.0)}
+    table, _ = start_codon_offsets(hist, OffsetParams(), frame_hist=frame)
+    assert table[31] == 13
+
+
+def test_with_no_clear_peak_anywhere_the_register_is_reported_unresolved():
+    from TranslonScorer.offsets import start_codon_offsets
+
+    table, detail = start_codon_offsets(_start_hist({(29, 9): 4, (29, 12): 3}), OffsetParams())
+    assert table == {29: 9}
+    assert detail[0]["register"] == "unresolved"
+
+
+def test_the_offset_report_records_the_register(synthetic_dataset, cds_blocks):
+    ds = synthetic_dataset
+    provider = BamSetProvider(
+        [ds.bams[0]],
+        offsets=OffsetParams(method="metagene"),
+        start_codons=_starts(ds),
+        calibration_blocks=cds_blocks,
+    )
+    report = _report(provider, ds.bams[0])
+    assert report["absolute_register"] == "calibrated"
+    kept = {int(k) for k in report["offsets"]}
+    assert {r["read_length"] for r in report["register"]} >= kept
+    assert all(
+        r["register"] == "start_codon_peak" for r in report["register"] if r["read_length"] in kept
+    )

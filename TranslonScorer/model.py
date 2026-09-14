@@ -47,37 +47,17 @@ class OffsetParams:
 
 
 @dataclass(frozen=True)
-class ScoreThresholds:
-    version: str = "v2"  # v2: codon breadth; stop windows codon-aligned
-    min_reads: float = 20.0  # eligibility floor (all aspects)
-    init_rise: float = 1.00  # log2 fold-change (body vs leader) for SUPPORTED start
-    term_drop: float = 1.00  # log2 fold-change (body vs UTR) for SUPPORTED stop
-    step_pseudocount: float = 1.0  # density floor α in log2FC — de-saturates
-    flank_peakiness: float = 6.0  # evidence-only review flag
-    instability: float = 0.40  # evidence-only review flag
-    elong_in_frame: float = 0.50  # in-frame fraction for SUPPORTED elongation
-    elong_breadth: float = 0.20  # fraction of codons with candidate-frame signal
-    elong_identifiability: float = 0.50  # contended attribution below this → AMBIGUOUS
-    junc_min_spanning: float = 20.0  # spanning reads for SUPPORTED junction
-    mappability_low: float = 0.50  # map_track_mean below this -> map_track_low=True (evidence-only)
-    periodicity_min_codons: int = 5  # per-side codon floor for the boundary significance test
-    periodicity_significance_alpha: float = 0.05  # periodicity_p below this counts as "significant"
-    periodicity_min_agree_frac: float = 0.5  # fraction of flank lengths that must agree to
-    # resolve an AMBIGUOUS init/term call to SUPPORTED via periodicity (see _decide_step)
+class MeasurementParams:
+    """How measurements are made — method parameters versioned with the scorer
+    (docs/evidence_architecture.md §23). Never a cut-off on a result: calls and
+    their cut-offs live in ``policy.AspectCallPolicy``."""
 
-    # --- significance_testing_plan.md: per-aspect lens batteries (first-pass,
-    # unvalidated against a real cohort -- see docs/significance_testing_results.md) ---
-    cif_codon_min_reads: int = 10  # per-codon reads floor for cif_codon_significance
-    lens_agree_frac: float = 0.5  # fraction of an aspect's lenses that must agree for
-    # "battery passed" in attribution (2 of 3 default; junction uses all-of-2, see
-    # ATTRIBUTION_MIN_AGREE_FRAC overrides in scoring/attribution.py)
+    version: str = "v2"  # v2: codon breadth; stop windows codon-aligned
+    step_pseudocount: float = 1.0  # density floor α in the boundary log2 change
+    periodicity_min_codons: int = 5  # per-side codon floor for the boundary share tests
+    codon_test_min_reads: int = 10  # reads a codon needs before its frame is tested
+    codon_test_alpha: float = 0.05  # per-codon level behind cif_significance
     elong_uniformity_min_codons: int = 5  # per-half codon floor, elongation body-split test
-    init_uniformity_gini_max: float = 0.6  # gini_body_inframe below this counts as "uniform"
-    cif_level_min_frac: float = 0.5  # cif_significance.frac_significant floor for CIF "Level" lens
-    cif_contiguity_max_run_frac: float = 0.7  # cif_contiguity.max_run_frac below this
-    # counts as "scattered" (not clustered) for CIF's Uniformity lens
-    mappability_confidence_penalty: float = 0.7  # elongation confidence multiplier when
-    # map_track_low is set -- downweight, never gate (significance_testing_plan.md §2/item 8)
 
 
 # ---------------------------------------------------------------------------

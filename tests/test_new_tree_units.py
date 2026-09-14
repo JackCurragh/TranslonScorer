@@ -12,6 +12,8 @@ from pathlib import Path
 import polars as pl
 import pytest
 
+from TranslonScorer.policy import apply_aspect_calls
+
 REPO_ROOT = Path(__file__).parent.parent
 GENOME_BAM = REPO_ROOT / "data" / "gapdh_cohort_genome.bam"
 MATRIX_PART = REPO_ROOT / "data" / "global_partitioned" / "AAAA"
@@ -382,7 +384,7 @@ class _FakeProvider:
 
 def test_score_events_over_provider_scores_and_skips():
     from TranslonScorer.events import extract_events
-    from TranslonScorer.scoring.run import DEFAULT_THRESHOLDS
+    from TranslonScorer.scoring.run import DEFAULT_PARAMS
     from TranslonScorer.workflows import _score_events_over_provider
 
     events, _, _ = extract_events(_blocks(), _translons())
@@ -396,14 +398,16 @@ def test_score_events_over_provider_scores_and_skips():
         site="A",
         group="g",
         tier="aggregate",
-        thr=DEFAULT_THRESHOLDS,
+        params=DEFAULT_PARAMS,
     )
     assert scored.height > 0
-    assert set(scored.columns) >= {"event_id", "aspect", "eligibility", "call"}
+    assert set(scored.columns) >= {"event_id", "aspect", "metric", "evidence"}
+    assert "call" not in scored.columns  # the scorer measures; policy decides
+    assert apply_aspect_calls(scored)["call"].is_not_null().any()
 
 
 def test_score_events_over_provider_empty_events():
-    from TranslonScorer.scoring.run import DEFAULT_THRESHOLDS
+    from TranslonScorer.scoring.run import DEFAULT_PARAMS
     from TranslonScorer.workflows import _score_events_over_provider
 
     empty = pl.DataFrame(
@@ -423,7 +427,7 @@ def test_score_events_over_provider_empty_events():
         site="A",
         group="g",
         tier="t",
-        thr=DEFAULT_THRESHOLDS,
+        params=DEFAULT_PARAMS,
     )
     assert out.is_empty()
 
@@ -432,7 +436,7 @@ def test_score_events_over_provider_empty_coverage_keeps_every_event():
     """No reads near the events is a measurement (zero), not a reason to drop
     them: every event still gets a row (docs/evidence_architecture.md §4.6)."""
     from TranslonScorer.events import extract_events
-    from TranslonScorer.scoring.run import DEFAULT_THRESHOLDS
+    from TranslonScorer.scoring.run import DEFAULT_PARAMS
     from TranslonScorer.workflows import _score_events_over_provider
 
     events, _, _ = extract_events(_blocks(), _translons())
@@ -443,11 +447,11 @@ def test_score_events_over_provider_empty_coverage_keeps_every_event():
         site="A",
         group="g",
         tier="t",
-        thr=DEFAULT_THRESHOLDS,
+        params=DEFAULT_PARAMS,
     )
     assert out.height == events.height
     assert out["n_reads"].sum() == 0
-    assert out["eligibility"].unique().to_list() == ["INSUFFICIENT"]
+    assert apply_aspect_calls(out)["eligibility"].unique().to_list() == ["INSUFFICIENT"]
     measured = out.filter(pl.col("aspect") != "junction")
     assert measured["unavailable_reason"].is_null().all()
 

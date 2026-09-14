@@ -8,7 +8,7 @@ scoring path shipping.
 
 Public API
 ----------
-DEFAULT_THRESHOLDS      — default ScoreThresholds instance
+DEFAULT_PARAMS          — default MeasurementParams instance
 score_elongation_batch  — batched elongation: prefix sums → {event_id: dict}
 score_events            — score an event table against coverage → pl.DataFrame
 """
@@ -21,7 +21,7 @@ import numpy as _np
 import polars as pl
 
 from TranslonScorer.events import SpliceContext
-from TranslonScorer.model import ScoreThresholds
+from TranslonScorer.model import MeasurementParams
 from TranslonScorer.scoring.aspects import (
     elongation_measurements,
     elongation_profile_stats,
@@ -29,7 +29,6 @@ from TranslonScorer.scoring.aspects import (
     score_junction_event,
     score_termination_event,
 )
-from TranslonScorer.scoring.attribution import compose_confidence
 from TranslonScorer.scoring.evidence import (
     _RECORD_SCHEMA,
     elongation_evidence,
@@ -38,7 +37,7 @@ from TranslonScorer.scoring.evidence import (
 from TranslonScorer.scoring.primitives import orf_signal_vector, prefix_sums, range_sums
 from TranslonScorer.scoring.registry import FAMILIES
 
-DEFAULT_THRESHOLDS = ScoreThresholds()
+DEFAULT_PARAMS = MeasurementParams()
 
 
 # ---------------------------------------------------------------------------
@@ -129,10 +128,10 @@ def score_elongation_batch(
     overlaps_df: Optional[pl.DataFrame],
     cov_pos: "_np.ndarray",
     cov_cnt: "_np.ndarray",
-    thr: ScoreThresholds = DEFAULT_THRESHOLDS,
+    params: MeasurementParams = DEFAULT_PARAMS,
 ) -> Dict[int, dict]:
     """Vectorised elongation: per-event per-frame sums via coverage prefix sums,
-    then shared elongation_evidence. Identical decision logic to the scalar path;
+    then shared elongation_evidence. Identical evidence to the scalar path;
     only the summation is vectorised."""
     if elong.is_empty():
         return {}
@@ -194,8 +193,7 @@ def score_elongation_batch(
             competitor_frames.get(row, {}),
             int(contended_nt[row]),
             int(ends[row] - starts[row]),
-            thr,
-            **elongation_profile_stats(vec, frame_reads[row].tolist(), thr),
+            **elongation_profile_stats(vec, frame_reads[row].tolist(), params),
         )
         ev["measurements"] = elongation_measurements(
             frame_reads[row].tolist(),
@@ -224,14 +222,16 @@ def score_events(
     junction_support: Optional[Dict[int, dict]] = None,
     group: str = "aggregate",
     tier: str = "aggregate",
-    thr: ScoreThresholds = DEFAULT_THRESHOLDS,
+    params: MeasurementParams = DEFAULT_PARAMS,
     splice_context: Optional[SpliceContext] = None,
     map_track: Optional[Dict[int, dict]] = None,
     measurement_sink: Optional[List[dict]] = None,
     junctions_measurable: bool = True,
     signal_unit: str = "raw_count",
 ) -> pl.DataFrame:
-    """Score every event in `events` → granular long-form table.
+    """Score every event in `events` → granular long-form table of evidence.
+
+    No calls: apply ``policy.apply_aspect_calls`` to the result for those.
 
     The one scorer. Elongation is batched through prefix sums (where the volume
     is); init/term/junction are a plain per-event loop (far fewer point events,
@@ -249,10 +249,9 @@ def score_events(
         is appended to it, stamped with event, group, tier and aspect.
     junctions_measurable: False when the coverage source cannot count
         junction reads; junction rows then say so instead of scoring zero.
-    map_track: optional {event_id → {"map_track_mean": float, "map_track_low":
-        bool}} (see workflows._map_track_for_chrom) — a region-context
-        mappability annotation, merged into every event type uniformly. Never
-        affects eligibility/call.
+    map_track: optional {event_id → {"map_track_mean": float}} (see
+        workflows._map_track_for_chrom) — a region-context
+        mappability annotation, merged into every event type uniformly.
 
     An independent scalar implementation lives in ``tests/reference_scorer.py``
     and is diffed against this one on every run; it is not product code.
@@ -264,7 +263,7 @@ def score_events(
     cov_cnt = cov_df["count"].to_numpy()
 
     elong = events.filter(pl.col("type") == "elongation")
-    elong_raw = score_elongation_batch(elong, overlaps_df, cov_pos, cov_cnt, thr)
+    elong_raw = score_elongation_batch(elong, overlaps_df, cov_pos, cov_cnt, params)
 
     rows: List[dict] = []
     for r in events.iter_rows(named=True):
@@ -278,7 +277,7 @@ def score_events(
                 r["start"],
                 r["strand"],
                 coverage,
-                thr=thr,
+                params=params,
                 chrom=r.get("chrom"),
                 splice_context=splice_context,
             )
@@ -287,12 +286,12 @@ def score_events(
                 r["start"],
                 r["strand"],
                 coverage,
-                thr=thr,
+                params=params,
                 chrom=r.get("chrom"),
                 splice_context=splice_context,
             )
         elif t == "junction":
-            raw = score_junction_event(junction_support.get(eid, {}), thr=thr)
+            raw = score_junction_event(junction_support.get(eid, {}))
         else:
             continue
         unmeasured = t == "junction" and not junctions_measurable
@@ -318,8 +317,7 @@ def score_events(
                 measurement_sink.append(row)
         if eid in map_track:
             raw = {**raw, **map_track[eid]}
-        raw = {**raw, "confidence": compose_confidence(t, raw, thr)}
-        rows.append(event_record(eid, t, group, tier, raw, thr.version))
+        rows.append(event_record(eid, t, group, tier, raw, params.version))
     return (
         pl.from_dicts(rows, schema=_RECORD_SCHEMA) if rows else pl.DataFrame(schema=_RECORD_SCHEMA)
     )

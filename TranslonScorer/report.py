@@ -48,9 +48,9 @@ def compose_report(
 
     Parameters
     ----------
-    scores : output of score_events — must have
-             columns event_id, aspect, eligibility, call, group, tier and
-             (for composition) n_reads, metric.
+    scores : score rows with calls — the output of ``score_events`` passed
+             through ``policy.apply_aspect_calls`` — with columns event_id,
+             aspect, call, group, tier and (for composition) n_reads, metric.
     feature_event : translon→event membership (feature_id, event_id, role[,
              rank, phase]) from ``events.extract_events``.  When ``None`` the
              function preserves the legacy filter-only behaviour and returns the
@@ -68,11 +68,8 @@ def compose_report(
     UNSUPPORTED | UNTESTABLE), its event counts and
     ``{aspect}_untestable_reason``, ``{aspect}_metric``,
     ``{aspect}_n_reads`` and ``{aspect}_supported_frac`` (plus
-    ``{aspect}_map_track_*`` when a mappability track was used, and
-    ``{aspect}_confidence`` -- read-weighted mean of the per-event
-    ``confidence`` column, docs/significance_testing_plan.md §6 -- when the
-    scores carry one); plus ``total_reads`` (sum across the translon's
-    events) and ``n_events``.
+    ``{aspect}_map_track_*`` when a mappability track was used); plus
+    ``total_reads`` (sum across the translon's events) and ``n_events``.
     """
     df = scores
     if group:
@@ -82,7 +79,11 @@ def compose_report(
 
     if feature_event is None:
         return df
-
+    if "call" not in df.columns:
+        raise ValueError(
+            "scores carry no calls: apply an aspect-call policy first "
+            "(policy.apply_aspect_calls) — the scorer itself never makes calls"
+        )
     return _compose_per_translon(df, feature_event, supported_frac_min)
 
 
@@ -134,7 +135,6 @@ def _compose_per_translon(
         "map_track_low",
         "cif",
         "n_codons",
-        "confidence",
         "unavailable_reason",
     ]
     have = [c for c in score_cols if c in scores.columns]
@@ -183,22 +183,6 @@ def _compose_per_translon(
         else []
     )
 
-    has_confidence = "confidence" in scored.columns
-    with_conf = pl.col("confidence").is_not_null()
-    conf_reads = pl.col("n_reads").filter(with_conf).sum()
-    confidence_aggs = (
-        [
-            # Read-weighted over the events that HAVE a confidence; events whose
-            # lenses could not be evaluated are left out rather than counted as 0.
-            pl.when(conf_reads > 0)
-            .then((pl.col("confidence") * pl.col("n_reads")).filter(with_conf).sum() / conf_reads)
-            .otherwise(None)
-            .alias("confidence"),
-        ]
-        if has_confidence
-        else []
-    )
-
     untestable_reason = (
         pl.when(pl.col("call").is_null())
         .then(pl.col("unavailable_reason").fill_null("insufficient_reads"))
@@ -224,7 +208,6 @@ def _compose_per_translon(
             untestable_reason,
             *map_track_aggs,
             *cif_aggs,
-            *confidence_aggs,
         )
         .with_columns(
             pl.when(pl.col("n_testable") > 0)
@@ -255,8 +238,6 @@ def _compose_per_translon(
                 pl.col("map_track_mean").alias(f"{aspect}_map_track_mean"),
                 pl.col("map_track_low").alias(f"{aspect}_map_track_low"),
             ]
-        if has_confidence:
-            select_cols.append(pl.col("confidence").alias(f"{aspect}_confidence"))
         if has_cif and aspect == "elongation":
             select_cols.append(pl.col("cif_approx").alias(f"{aspect}_cif_approx"))
         a = per_aspect.filter(pl.col("aspect") == aspect).select(*select_cols)

@@ -65,7 +65,7 @@ class VersionKey:
 @dataclass(frozen=True)
 class ScoreRunKey:
     """Immutable identity of one scoring run: what was scored, against which
-    coverage, by which code and thresholds.
+    coverage, by which code and measurement parameters.
 
     The ``run_id`` stamped on every score row is this key's fingerprint, so a
     row always leads back to the full run manifest stored as provenance. A
@@ -73,8 +73,8 @@ class ScoreRunKey:
     """
 
     software_version: str
-    method_version: str  # ScoreThresholds.version
-    thresholds: str  # fingerprint of every threshold value
+    method_version: str  # MeasurementParams.version
+    measurement_params: str  # fingerprint of every measurement parameter
     event_set: str  # fingerprint of the scored event ids
     coverage_source: str  # fingerprint of the provider's inputs and settings
     site: str

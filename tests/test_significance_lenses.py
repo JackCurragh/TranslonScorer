@@ -9,7 +9,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from TranslonScorer.model import ScoreThresholds
+from TranslonScorer.model import MeasurementParams
 from TranslonScorer.scoring.aspects import (
     _elong_body_uniformity,
     _elong_frame_chisq,
@@ -17,7 +17,7 @@ from TranslonScorer.scoring.aspects import (
 )
 from TranslonScorer.scoring.signature import cif_codon_contiguity, cif_codon_significance
 
-_THR = ScoreThresholds()
+_PARAMS = MeasurementParams()
 
 
 # ---------------------------------------------------------------------------
@@ -50,7 +50,7 @@ def test_elong_frame_chisq_catches_split_off_frame_signal():
 
 def test_score_elongation_event_carries_frame_chisq_p():
     coverage = {p: (10.0 if p % 3 == 0 else 1.0) for p in range(0, 300)}
-    s = score_elongation_event(0, 300, 0, 1, coverage, thr=_THR)
+    s = score_elongation_event(0, 300, 0, 1, coverage, params=_PARAMS)
     assert "frame_chisq_p" in s
     assert s["frame_chisq_p"] is not None
     assert s["frame_chisq_p"] < 0.01
@@ -134,5 +134,5 @@ def test_elong_body_uniformity_small_p_for_a_local_patch():
 
 def test_score_elongation_event_carries_body_uniformity_p():
     coverage = {p: (10.0 if p % 3 == 0 else 1.0) for p in range(0, 300)}
-    s = score_elongation_event(0, 300, 0, 1, coverage, thr=_THR)
+    s = score_elongation_event(0, 300, 0, 1, coverage, params=_PARAMS)
     assert "body_uniformity_p" in s

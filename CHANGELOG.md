@@ -135,8 +135,48 @@ docs/evidence_features.md.
 - Providers declare a `signal_unit`: `raw_count` (BAM, matrix) or
   `track_units` (bigWig, bedGraph).
 
+### Calls made by a versioned policy, not by the scorer
+
+The scorer now measures and never decides (docs/evidence_architecture.md §5,
+§9, §28). Eligibility and calls are made from stored rows by a named,
+versioned policy, so a cut-off changes without rescoring and every report
+says which policy made its calls. The cut-offs are unchanged: on the pancreas
+a15 bigWig store the policy reproduces all 488,888 stored calls and
+eligibilities exactly, as it does the committed GAPDH golden.
+
+**Breaking behaviour changes**
+
+- Score rows no longer carry `eligibility`, `call`, `confidence`,
+  `map_track_low` or `thresholds_version`; they carry `method_version`.
+  `policy.apply_aspect_calls(scores, AspectCallPolicy())` adds `eligibility`,
+  `call`, `call_reason` (which branch decided, e.g. `low_breadth`,
+  `borderline_step_periodic`, `unavailable`), `map_track_low`, `policy` and
+  `policy_version`; `policy.decide` does the same for one scorer output.
+  Calls found on rows from older stores are replaced, never trusted.
+- `ScoreThresholds` is gone. Measurement parameters are `MeasurementParams`
+  (`version`, `step_pseudocount`, `periodicity_min_codons`,
+  `codon_test_min_reads`, `codon_test_alpha`, `elong_uniformity_min_codons`);
+  cut-offs are `AspectCallPolicy`. Scoring functions and workflows take
+  `params=` instead of `thr=`; `report_workflow` and `pipeline_workflow` take
+  `aspect_policy=`. The run manifest records `measurement_params` instead of
+  `thresholds`.
+- The report adds `aspect_policy` and `aspect_policy_version` to every row;
+  `compose_report` refuses score rows without calls.
+- The lens batteries and the `confidence` column are removed
+  (`scoring/attribution.py`, with its neighbour-attribution helpers, which
+  were used only by tests). The report no longer has `{aspect}_confidence`,
+  and `tier_confidence` is the supported fraction of the testable chain
+  aspects, unweighted.
+
 ### Fixed
 
+- Start-codon offset calibration took each read length's P-site offset from a
+  bare maximum, which on thin data can land a codon off (GAPDH cohort BAM:
+  29 nt at 9 while 28 and 30 nt peaked clearly at 12). The frame now comes
+  from the reference blocks and the codon register is kept only when the
+  start-codon peak beats the next in-frame candidate (one-sided binomial,
+  `OffsetParams.register_alpha`); otherwise it follows the nearest clearly
+  resolved lengths. `offsets.json` records the register per length.
 - Three real runtime bugs surfaced by making `mypy` fatal:
   - `assemble.py` called `DataFrame.take`, removed in polars 1.x (and with no
     `DataFrame.gather` replacement — only `Series` has one), so every ILP

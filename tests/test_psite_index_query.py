@@ -22,10 +22,11 @@ import pytest
 
 from TranslonScorer.matrix.provider import MatrixProvider
 from TranslonScorer.matrix.psite_index import query_genomic_coverage
-from TranslonScorer.model import Region, ScoreThresholds
+from TranslonScorer.model import MeasurementParams, Region
+from TranslonScorer.policy import apply_aspect_calls
 from TranslonScorer.workflows import _score_events_over_provider
 
-_THR = ScoreThresholds()
+_PARAMS = MeasurementParams()
 
 
 def _write_index(
@@ -246,6 +247,6 @@ def test_end_to_end_psite_index_scores_gapdh_shape(tmp_path: Path):
     # pre-positioned with no shift applied at the scoring layer.
     provider = MatrixProvider([str(tmp_path / "fake_partition")], psite_index_dir=str(idx))
     scored = _score_events_over_provider(
-        events, provider, site="P", group="g", tier="t", thr=_THR
+        events, provider, site="P", group="g", tier="t", params=_PARAMS
     ).sort("event_id")
-    assert scored["call"].to_list() == ["SUPPORTED", "SUPPORTED", "SUPPORTED"]
+    assert apply_aspect_calls(scored)["call"].to_list() == ["SUPPORTED", "SUPPORTED", "SUPPORTED"]

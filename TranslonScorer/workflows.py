@@ -45,17 +45,18 @@ from TranslonScorer.io.store import (
 )
 from TranslonScorer.model import (
     ConsequentialityPolicy,
+    MeasurementParams,
     OffsetParams,
     Region,
-    ScoreThresholds,
 )
+from TranslonScorer.policy import AspectCallPolicy, apply_aspect_calls
 from TranslonScorer.report import compose_group_consistency, compose_report
 from TranslonScorer.scoring.evidence import (
     _RECORD_SCHEMA,
     METRIC_NAMES,
     unavailable_record,
 )
-from TranslonScorer.scoring.run import DEFAULT_THRESHOLDS, score_events
+from TranslonScorer.scoring.run import DEFAULT_PARAMS, score_events
 from TranslonScorer.utils.chrom import resolve_chrom
 from TranslonScorer.utils.logging import log_info, log_warning
 
@@ -213,9 +214,7 @@ def _junction_support_for_chrom(provider, ev_chrom: pl.DataFrame) -> Optional[Di
     return out
 
 
-def _map_track_for_chrom(
-    map_provider, ev_chrom: pl.DataFrame, thr: ScoreThresholds
-) -> Dict[int, dict]:
+def _map_track_for_chrom(map_provider, ev_chrom: pl.DataFrame) -> Dict[int, dict]:
     """Region-context mappability annotation for every event on one chromosome.
 
     Not the BAM-NH-tag SupportsMappability/mappability_ledger concept
@@ -236,11 +235,11 @@ def _map_track_for_chrom(
     what lets an explicit 0.0 (genuinely unmappable) survive alongside a true
     gap (absent from the result either way) so this function can tell them
     apart: a position's mean only pools over known values, and an event with
-    NO known value in its window gets `map_track_mean=None` /
-    `map_track_low=None` rather than being scored as low mappability.
+    NO known value in its window gets `map_track_mean=None` rather than being
+    scored as low mappability. Whether a mean is "low" is policy
+    (``policy.AspectCallPolicy.mappability_low``).
 
-    Returns {event_id: {"map_track_mean": Optional[float], "map_track_low":
-    Optional[bool]}}.
+    Returns {event_id: {"map_track_mean": Optional[float]}}.
     """
     if map_provider is None or ev_chrom.is_empty():
         return {}
@@ -266,16 +265,7 @@ def _map_track_for_chrom(
         # step scorers, not just the start/stop codon's own position.
         span = range(max(0, start - _EVENT_FLANK_PAD), end + _EVENT_FLANK_PAD)
         known = [vals[p] for p in span if p in vals]
-        if known:
-            mean_val = sum(known) / len(known)
-            low: Optional[bool] = mean_val < thr.mappability_low
-        else:
-            mean_val = None
-            low = None
-        out[int(eid)] = {
-            "map_track_mean": mean_val,
-            "map_track_low": low,
-        }
+        out[int(eid)] = {"map_track_mean": (sum(known) / len(known)) if known else None}
     return out
 
 
@@ -295,11 +285,11 @@ def _provider_measures_junctions(provider) -> bool:
 
 
 def _unavailable_rows(
-    events: pl.DataFrame, reason: str, *, group: str, tier: str, thr: ScoreThresholds
+    events: pl.DataFrame, reason: str, *, group: str, tier: str, params: MeasurementParams
 ) -> pl.DataFrame:
     """One record per scoreable event, carrying ``reason`` and no measurement."""
     rows = [
-        unavailable_record(int(eid), typ, group, tier, reason, thr.version)
+        unavailable_record(int(eid), typ, group, tier, reason, params.version)
         for eid, typ in zip(events["event_id"].to_list(), events["type"].to_list())
         if typ in METRIC_NAMES
     ]
@@ -443,7 +433,7 @@ def _run_manifest(
     events: pl.DataFrame,
     *,
     site: str,
-    thr: ScoreThresholds,
+    params: MeasurementParams,
     annotation_version: str,
     data_version: str,
 ) -> Tuple[str, dict]:
@@ -453,7 +443,7 @@ def _run_manifest(
 
     describe = getattr(provider, "describe", None)
     coverage = describe() if callable(describe) else {"provider": type(provider).__name__}
-    thresholds = asdict(thr)
+    measurement_params = asdict(params)
     ids = (
         np.sort(events["event_id"].cast(pl.UInt64).to_numpy())
         if events.height
@@ -461,8 +451,8 @@ def _run_manifest(
     )
     key = ScoreRunKey(
         software_version=__version__,
-        method_version=thr.version,
-        thresholds=fingerprint_payload(thresholds),
+        method_version=params.version,
+        measurement_params=fingerprint_payload(measurement_params),
         event_set=hashlib.sha256(ids.tobytes()).hexdigest()[:12],
         coverage_source=fingerprint_payload(coverage),
         site=site,
@@ -473,7 +463,7 @@ def _run_manifest(
     manifest = {
         "run_id": run_id,
         "key": key.as_dict(),
-        "thresholds": thresholds,
+        "measurement_params": measurement_params,
         "coverage_source": coverage,
         "n_events": events.height,
     }
@@ -487,7 +477,7 @@ def _persist_with_provenance(
     *,
     store_dir: str,
     site: str,
-    thr: ScoreThresholds,
+    params: MeasurementParams,
     annotation_version: str,
     data_version: str,
     measurements: Optional[List[dict]] = None,
@@ -497,7 +487,7 @@ def _persist_with_provenance(
         provider,
         events,
         site=site,
-        thr=thr,
+        params=params,
         annotation_version=annotation_version,
         data_version=data_version,
     )
@@ -571,12 +561,12 @@ def _score_cluster_groups(
     regions: List[Region],
     *,
     site: str,
-    thr: ScoreThresholds,
+    params: MeasurementParams,
     splice_context: Optional[SpliceContext],
     map_track: Dict[int, dict],
     overlaps_df: Optional[pl.DataFrame],
     feature_event: Optional[pl.DataFrame],
-    params,
+    cluster_params,
     group_sink: Optional[List[dict]],
     measurement_sink: Optional[List[dict]] = None,
 ) -> List[pl.DataFrame]:
@@ -607,12 +597,12 @@ def _score_cluster_groups(
         cov = per_sample.filter((pl.col("pos") >= lo) & (pl.col("pos") < hi))
         if has_strand:
             cov = cov.filter(pl.col("strand") == first["strand"])
-        groups = cluster_locus(cov.select(["sample", "pos", "count"]), params)
+        groups = cluster_locus(cov.select(["sample", "pos", "count"]), cluster_params)
         if not groups:
             continue
         ev_locus = ev_chrom.filter(pl.col("event_id").is_in(locus_events["event_id"].implode()))
         clustering_id = fingerprint_payload(
-            {"params": asdict(params), "samples": sorted(set(cov["sample"].cast(pl.Utf8)))}
+            {"params": asdict(cluster_params), "samples": sorted(set(cov["sample"].cast(pl.Utf8)))}
         )
         for g in groups:
             gid = group_id(str(locus_id), g["cluster_id"])
@@ -630,7 +620,7 @@ def _score_cluster_groups(
                 overlaps_df=overlaps_df,
                 group=gid,
                 tier="cluster",
-                thr=thr,
+                params=params,
                 splice_context=splice_context,
                 junction_support=support or {},
                 map_track=map_track,
@@ -667,7 +657,7 @@ def _score_events_over_provider(
     site: str,
     group: str,
     tier: str,
-    thr: ScoreThresholds,
+    params: MeasurementParams,
     splice_context: Optional[SpliceContext] = None,
     map_provider=None,
     overlaps_df: Optional[pl.DataFrame] = None,
@@ -690,8 +680,7 @@ def _score_events_over_provider(
     ``map_provider``, if given, is a coverage-shaped provider (typically
     BigwigSetProvider reading a mappability track) queried once per
     chromosome via _map_track_for_chrom for a diagnostic map_track_mean/
-    map_track_low annotation — see that function's docstring. Never affects
-    eligibility/call.
+    map_track_mean annotation — see that function's docstring.
 
     ``overlaps_df``, if given (see ``_overlaps_df_for_scoring``), is
     forwarded to ``score_events`` so elongation contention/competitor_share
@@ -718,7 +707,9 @@ def _score_events_over_provider(
                 f"chromosome_not_found: the coverage source has no equivalent contig"
             )
             parts.append(
-                _unavailable_rows(ev_chrom, "chromosome_not_found", group=group, tier=tier, thr=thr)
+                _unavailable_rows(
+                    ev_chrom, "chromosome_not_found", group=group, tier=tier, params=params
+                )
             )
             if measurement_sink is not None:
                 measurement_sink.extend(
@@ -734,7 +725,7 @@ def _score_events_over_provider(
         )
         cov_df = provider.coverage(regions, site=site)
         junction_support = _junction_support_for_chrom(provider, ev_chrom)
-        map_track = _map_track_for_chrom(map_provider, ev_chrom, thr)
+        map_track = _map_track_for_chrom(map_provider, ev_chrom)
         # Score each strand against its OWN coverage. Ribo-seq is stranded: a
         # + event must see only + reads. Collapsing strands (and building a
         # pos->count dict) would let +/- coverage at the same genomic position
@@ -755,7 +746,7 @@ def _score_events_over_provider(
                 overlaps_df=overlaps_df,
                 group=group,
                 tier=tier,
-                thr=thr,
+                params=params,
                 splice_context=splice_context,
                 junction_support=junction_support or {},
                 map_track=map_track,
@@ -776,12 +767,12 @@ def _score_events_over_provider(
                     ev_chrom,
                     regions,
                     site=site,
-                    thr=thr,
+                    params=params,
                     splice_context=splice_context,
                     map_track=map_track,
                     overlaps_df=overlaps_df,
                     feature_event=feature_event,
-                    params=cluster_params or ClusterParams(),
+                    cluster_params=cluster_params or ClusterParams(),
                     group_sink=group_sink,
                     measurement_sink=measurement_sink,
                 )
@@ -812,7 +803,7 @@ def score_matrix_workflow(
     group: str = "aggregate",
     tier: str = "aggregate",
     annotation_version: str = "",
-    thr: ScoreThresholds = DEFAULT_THRESHOLDS,
+    params: MeasurementParams = DEFAULT_PARAMS,
     context_gtf: Optional[str] = None,
     mappability_bigwig: Optional[str] = None,
     calibration_gtf: Optional[str] = None,
@@ -841,8 +832,7 @@ def score_matrix_workflow(
 
     ``mappability_bigwig``, if given, is a precomputed mappability track
     (Umap/GEM-mappability style) used to annotate every scored event with a
-    diagnostic map_track_mean/map_track_low — see _map_track_for_chrom. Never
-    affects eligibility/call.
+    diagnostic map_track_mean — see _map_track_for_chrom.
 
     Returns the written store path(s) (semicolon-joined), as ``persist_scores``.
     """
@@ -876,7 +866,7 @@ def score_matrix_workflow(
         site=site,
         group=group,
         tier=tier,
-        thr=thr,
+        params=params,
         splice_context=splice_context,
         map_provider=map_provider,
         overlaps_df=overlaps_df,
@@ -893,7 +883,7 @@ def score_matrix_workflow(
         measurements=measurement_sink,
         store_dir=store_dir,
         site=site,
-        thr=thr,
+        params=params,
         annotation_version=annotation_version,
         data_version=data_version,
     )
@@ -974,7 +964,7 @@ def score_bams_workflow(
     annotation_version: str = "",
     transcriptome: bool = False,
     exon_df: Optional[pl.DataFrame] = None,
-    thr: ScoreThresholds = DEFAULT_THRESHOLDS,
+    params: MeasurementParams = DEFAULT_PARAMS,
     context_gtf: Optional[str] = None,
     mappability_bigwig: Optional[str] = None,
     calibration_gtf: Optional[str] = None,
@@ -1043,7 +1033,7 @@ def score_bams_workflow(
         site=site,
         group=group,
         tier=tier,
-        thr=thr,
+        params=params,
         splice_context=splice_context,
         map_provider=map_provider,
         overlaps_df=overlaps_df,
@@ -1060,7 +1050,7 @@ def score_bams_workflow(
         measurements=measurement_sink,
         store_dir=store_dir,
         site=site,
-        thr=thr,
+        params=params,
         annotation_version=annotation_version,
         data_version=data_version,
     )
@@ -1106,7 +1096,7 @@ def score_bigwigs_workflow(
     group: str = "aggregate",
     tier: str = "aggregate",
     annotation_version: str = "",
-    thr: ScoreThresholds = DEFAULT_THRESHOLDS,
+    params: MeasurementParams = DEFAULT_PARAMS,
     context_gtf: Optional[str] = None,
     mappability_bigwig: Optional[str] = None,
     calibration_gtf: Optional[str] = None,
@@ -1162,7 +1152,7 @@ def score_bigwigs_workflow(
         site=site,
         group=group,
         tier=tier,
-        thr=thr,
+        params=params,
         splice_context=splice_context,
         map_provider=map_provider,
         overlaps_df=overlaps_df,
@@ -1179,7 +1169,7 @@ def score_bigwigs_workflow(
         measurements=measurement_sink,
         store_dir=store_dir,
         site=site,
-        thr=thr,
+        params=params,
         annotation_version=annotation_version,
         data_version=data_version,
     )
@@ -1213,12 +1203,16 @@ def report_workflow(
     data_version: Optional[str] = None,
     tier: Optional[str] = None,
     policy: Optional[ConsequentialityPolicy] = None,
+    aspect_policy: AspectCallPolicy = AspectCallPolicy(),
 ) -> pl.DataFrame:
     """Compose a per-translon report from the score store and event membership.
 
     Reads scores (optionally filtered by data_version/tier) and the
-    ``feature_event`` mapping, composes one row per translon, applies the
-    consequentiality policy, writes Parquet, and returns the report.
+    ``feature_event`` mapping, makes per-event calls with ``aspect_policy``
+    (the store holds evidence, never calls), composes one row per translon,
+    applies the consequentiality policy, writes Parquet, and returns the
+    report. Every row names the aspect-call policy and version behind its
+    calls (``aspect_policy``, ``aspect_policy_version``).
     """
     data_version = _resolve_report_version(store_dir, data_version)
     scores = read_scores(store_dir, data_version=data_version, tier=tier)
@@ -1235,11 +1229,19 @@ def report_workflow(
     else:
         cluster_scores = scores.clear()
     feature_event = read_feature_event(events_dir)
-    report = compose_report(scores, feature_event)
+    report = compose_report(apply_aspect_calls(scores, aspect_policy), feature_event)
     if not cluster_scores.is_empty():
         report = report.join(
-            compose_group_consistency(cluster_scores, feature_event), on="feature_id", how="left"
+            compose_group_consistency(
+                apply_aspect_calls(cluster_scores, aspect_policy), feature_event
+            ),
+            on="feature_id",
+            how="left",
         )
+    report = report.with_columns(
+        pl.lit(aspect_policy.name).alias("aspect_policy"),
+        pl.lit(aspect_policy.version).alias("aspect_policy_version"),
+    )
     report = apply_policy(report, policy or ConsequentialityPolicy())
     report.write_parquet(out_path)
     return report
@@ -1267,6 +1269,7 @@ def pipeline_workflow(
     transcriptome: bool = False,
     exon_df: Optional[pl.DataFrame] = None,
     policy: Optional[ConsequentialityPolicy] = None,
+    aspect_policy: AspectCallPolicy = AspectCallPolicy(),
     n_workers: Optional[int] = None,
     context_gtf: Optional[str] = None,
     context_flank: int = 200,
@@ -1384,5 +1387,6 @@ def pipeline_workflow(
         report_path,
         data_version=data_version,
         policy=policy,
+        aspect_policy=aspect_policy,
     )
     return {"events": events_dir, "scores": store_dir, "report": report_path}

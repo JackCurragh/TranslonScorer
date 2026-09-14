@@ -15,8 +15,9 @@ from TranslonScorer.coverage.profile_groups import (  # noqa: E402
     loci_for_events,
 )
 from TranslonScorer.events import extract_events  # noqa: E402
+from TranslonScorer.policy import apply_aspect_calls
 from TranslonScorer.report import compose_group_consistency  # noqa: E402
-from TranslonScorer.scoring.run import DEFAULT_THRESHOLDS  # noqa: E402
+from TranslonScorer.scoring.run import DEFAULT_PARAMS  # noqa: E402
 from TranslonScorer.workflows import _score_events_over_provider  # noqa: E402
 
 START, END = 3000, 3600  # one + strand ORF; its frame-0 residue is START % 3
@@ -110,12 +111,12 @@ def test_cluster_groups_are_scored_and_recorded():
         site="A",
         group="aggregate",
         tier="aggregate",
-        thr=DEFAULT_THRESHOLDS,
+        params=DEFAULT_PARAMS,
         cluster_profiles=True,
         feature_event=fe,
         group_sink=sink,
     )
-    clusters = out.filter(pl.col("tier") == "cluster")
+    clusters = apply_aspect_calls(out).filter(pl.col("tier") == "cluster")
     assert clusters["group"].n_unique() == 2
     assert clusters.height == 2 * events.height  # every event in each group
     assert out.filter(pl.col("tier") == "aggregate").height == events.height
@@ -151,7 +152,7 @@ def test_scores_reader_ignores_profile_group_tables(tmp_path):
         site="A",
         group="aggregate",
         tier="aggregate",
-        thr=DEFAULT_THRESHOLDS,
+        params=DEFAULT_PARAMS,
         cluster_profiles=True,
         feature_event=fe,
         group_sink=sink,

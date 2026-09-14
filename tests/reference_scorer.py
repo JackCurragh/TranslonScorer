@@ -10,7 +10,8 @@ shipped ``scoring.run.score_events``.
 Keeping it (rather than deleting it) is deliberate. Elongation in the product
 scorer is a prefix-sum kernel whose arithmetic is not obvious by inspection;
 an independent, obviously-correct implementation to diff against is worth more
-than the lines it costs. It must never be imported by product code.
+than the lines it costs. Like the product scorer it makes no calls; compare
+calls by passing both outputs through ``policy.apply_aspect_calls``. It must never be imported by product code.
 """
 
 from __future__ import annotations
@@ -20,7 +21,7 @@ from typing import Dict, List, Optional
 import polars as pl
 
 from TranslonScorer.events import SpliceContext
-from TranslonScorer.model import ScoreThresholds
+from TranslonScorer.model import MeasurementParams
 from TranslonScorer.scoring.aspects import (
     score_elongation_event,
     score_initiation_event,
@@ -28,7 +29,7 @@ from TranslonScorer.scoring.aspects import (
     score_termination_event,
 )
 from TranslonScorer.scoring.evidence import _RECORD_SCHEMA, event_record
-from TranslonScorer.scoring.run import DEFAULT_THRESHOLDS
+from TranslonScorer.scoring.run import DEFAULT_PARAMS
 
 
 def score_events_scalar(
@@ -39,7 +40,7 @@ def score_events_scalar(
     junction_support: Optional[Dict[int, dict]] = None,
     group: str = "aggregate",
     tier: str = "aggregate",
-    thr: ScoreThresholds = DEFAULT_THRESHOLDS,
+    params: MeasurementParams = DEFAULT_PARAMS,
     splice_context: Optional[SpliceContext] = None,
     map_track: Optional[Dict[int, dict]] = None,
 ) -> pl.DataFrame:
@@ -60,7 +61,7 @@ def score_events_scalar(
                 r["start"],
                 r["strand"],
                 coverage,
-                thr=thr,
+                params=params,
                 chrom=r.get("chrom"),
                 splice_context=splice_context,
             )
@@ -69,7 +70,7 @@ def score_events_scalar(
                 r["start"],
                 r["strand"],
                 coverage,
-                thr=thr,
+                params=params,
                 chrom=r.get("chrom"),
                 splice_context=splice_context,
             )
@@ -81,15 +82,15 @@ def score_events_scalar(
                 r["strand"],
                 coverage,
                 overlaps.get(eid),
-                thr=thr,
+                params=params,
             )
         elif t == "junction":
-            raw = score_junction_event(junction_support.get(eid, {}), thr=thr)
+            raw = score_junction_event(junction_support.get(eid, {}))
         else:
             continue
         if eid in map_track:
             raw = {**raw, **map_track[eid]}
-        rows.append(event_record(eid, t, group, tier, raw, thr.version))
+        rows.append(event_record(eid, t, group, tier, raw, params.version))
     return (
         pl.from_dicts(rows, schema=_RECORD_SCHEMA) if rows else pl.DataFrame(schema=_RECORD_SCHEMA)
     )

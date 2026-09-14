@@ -236,7 +236,7 @@ Everything else hangs off it or sits beside it.
 TranslonScorer/
 ├── cli.py              Click CLI (top level = the workflow; research/ legacy groups)
 ├── workflows.py        orchestration shell: pipeline / extract / score / report
-├── model.py            dataclasses: Region, OffsetParams, ScoreThresholds,
+├── model.py            dataclasses: Region, OffsetParams, MeasurementParams,
 │                       FrameSupportParams, ConsequentialityPolicy
 │
 │   ── the spine (pure, no I/O) ──
@@ -245,8 +245,9 @@ TranslonScorer/
 ├── offsets.py          P/A-site offset calibration (global | file | metagene)
 ├── scoring/            the ONE event scorer
 │   ├── aspects.py        init / elongation / termination / junction scorers
-│   ├── evidence.py       evidence → eligibility/call decisions (thresholds)
+│   ├── evidence.py       evidence records and score rows (no decisions)
 │   └── run.py            score_events() — batched elongation + per-event loop
+├── policy.py           versioned aspect-call policy: stored evidence → calls
 ├── report.py           compose per-translon report from event scores
 ├── consequential.py    dynamic consequentiality policy (no hard gates)
 │

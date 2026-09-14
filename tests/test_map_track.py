@@ -19,11 +19,21 @@ import pytest
 pyBigWig = pytest.importorskip("pyBigWig")
 
 from TranslonScorer.coverage.bigwig import BigwigSetProvider
-from TranslonScorer.model import ScoreThresholds
+from TranslonScorer.model import MeasurementParams
+from TranslonScorer.policy import apply_aspect_calls
 from TranslonScorer.report import compose_report
 from TranslonScorer.workflows import _map_track_for_chrom, _score_events_over_provider
 
-_THR = ScoreThresholds()
+_PARAMS = MeasurementParams()
+
+
+def _low(entry: dict):
+    """map_track_low as the aspect-call policy derives it from a mean."""
+    row = pl.DataFrame(
+        {"aspect": ["init"], "n_reads": [0.0], "metric": [None]},
+        schema={"aspect": pl.Utf8, "n_reads": pl.Float64, "metric": pl.Float64},
+    ).with_columns(pl.lit(entry["map_track_mean"], dtype=pl.Float64).alias("map_track_mean"))
+    return apply_aspect_calls(row)["map_track_low"][0]
 
 
 def _write_bw(path: Path, chrom: str, length: int, intervals: list) -> None:
@@ -55,13 +65,13 @@ def test_map_track_for_chrom_real_bigwig(tmp_path: Path):
     _write_bw(bw, "chr1", 20000, [(0, 5000, 0.1), (5000, 15000, 0.95), (15000, 20000, 0.1)])
     provider = BigwigSetProvider([str(bw)])
 
-    out = _map_track_for_chrom(provider, _events(), _THR)
-    assert out[1]["map_track_low"] is True  # window around 950 stays in the 0.1 band
-    assert out[2]["map_track_low"] is False  # window around 10000-10100 in the 0.95 band
+    out = _map_track_for_chrom(provider, _events())
+    assert _low(out[1]) is True  # window around 950 stays in the 0.1 band
+    assert _low(out[2]) is False  # window around 10000-10100 in the 0.95 band
 
 
 def test_map_track_disabled_when_no_provider():
-    assert _map_track_for_chrom(None, _events(), _THR) == {}
+    assert _map_track_for_chrom(None, _events()) == {}
 
 
 def test_map_track_gap_reads_as_unknown_not_zero(tmp_path: Path):
@@ -75,9 +85,9 @@ def test_map_track_gap_reads_as_unknown_not_zero(tmp_path: Path):
     _write_bw(bw, "chr1", 20000, [(0, 500, 0.9)])
     provider = BigwigSetProvider([str(bw)])
 
-    out = _map_track_for_chrom(provider, _events(), _THR)
+    out = _map_track_for_chrom(provider, _events())
     assert out[1]["map_track_mean"] is None
-    assert out[1]["map_track_low"] is None
+    assert _low(out[1]) is None
 
 
 def test_map_track_confirmed_zero_still_reads_as_low(tmp_path: Path):
@@ -87,9 +97,9 @@ def test_map_track_confirmed_zero_still_reads_as_low(tmp_path: Path):
     _write_bw(bw, "chr1", 20000, [(0, 20000, 0.0)])
     provider = BigwigSetProvider([str(bw)])
 
-    out = _map_track_for_chrom(provider, _events(), _THR)
+    out = _map_track_for_chrom(provider, _events())
     assert out[1]["map_track_mean"] == 0.0
-    assert out[1]["map_track_low"] is True
+    assert _low(out[1]) is True
 
 
 def test_map_track_never_changes_call_or_eligibility(tmp_path: Path):
@@ -149,14 +159,20 @@ def test_map_track_never_changes_call_or_eligibility(tmp_path: Path):
             return pl.DataFrame(cov_rows, schema={"pos": pl.Int64, "count": pl.Float64})
 
     without = _score_events_over_provider(
-        events, _CovProvider(), site="A", group="g", tier="t", thr=_THR
+        events, _CovProvider(), site="A", group="g", tier="t", params=_PARAMS
     )
     withit = _score_events_over_provider(
-        events, _CovProvider(), site="A", group="g", tier="t", thr=_THR, map_provider=map_provider
+        events,
+        _CovProvider(),
+        site="A",
+        group="g",
+        tier="t",
+        params=_PARAMS,
+        map_provider=map_provider,
     )
 
-    without = without.sort("event_id")
-    withit = withit.sort("event_id")
+    without = apply_aspect_calls(without).sort("event_id")
+    withit = apply_aspect_calls(withit).sort("event_id")
     assert without["call"].to_list() == withit["call"].to_list()
     assert without["eligibility"].to_list() == withit["eligibility"].to_list()
     assert without["metric"].to_list() == withit["metric"].to_list()
@@ -226,7 +242,13 @@ def test_map_track_survives_into_composed_report(tmp_path: Path):
             return pl.DataFrame(cov_rows, schema={"pos": pl.Int64, "count": pl.Float64})
 
     scored = _score_events_over_provider(
-        events, _CovProvider(), site="A", group="g", tier="t", thr=_THR, map_provider=map_provider
+        events,
+        _CovProvider(),
+        site="A",
+        group="g",
+        tier="t",
+        params=_PARAMS,
+        map_provider=map_provider,
     )
     feature_event = pl.DataFrame(
         {
@@ -235,7 +257,7 @@ def test_map_track_survives_into_composed_report(tmp_path: Path):
             "role": ["init", "elongation", "term"],
         }
     )
-    report = compose_report(scored, feature_event)
+    report = compose_report(apply_aspect_calls(scored), feature_event)
 
     assert "init_map_track_mean" in report.columns
     assert "init_map_track_low" in report.columns

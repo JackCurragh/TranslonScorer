@@ -14,7 +14,8 @@ import pytest
 from TranslonScorer.coverage.base import CAPABILITIES, ProviderReadError
 from TranslonScorer.io.store import persist_scores, read_scores
 from TranslonScorer.model import OffsetParams, Region
-from TranslonScorer.scoring.run import DEFAULT_THRESHOLDS
+from TranslonScorer.policy import apply_aspect_calls
+from TranslonScorer.scoring.run import DEFAULT_PARAMS
 from TranslonScorer.workflows import _score_events_over_provider
 
 _EVENT_SCHEMA = {
@@ -50,7 +51,7 @@ class _Provider:
 
 def _score(events, provider):
     return _score_events_over_provider(
-        events, provider, site="A", group="aggregate", tier="aggregate", thr=DEFAULT_THRESHOLDS
+        events, provider, site="A", group="aggregate", tier="aggregate", params=DEFAULT_PARAMS
     )
 
 
@@ -81,7 +82,7 @@ def test_events_on_a_missing_chromosome_get_reason_coded_rows():
     reasons = dict(zip(out["event_id"].to_list(), out["unavailable_reason"].to_list()))
     assert reasons[1] is None and reasons[2] is None  # "1" resolved to "chr1"
     assert reasons[3] == reasons[4] == "chromosome_not_found"
-    missing = out.filter(pl.col("event_id").is_in([3, 4]))
+    missing = apply_aspect_calls(out).filter(pl.col("event_id").is_in([3, 4]))
     assert missing["eligibility"].to_list() == ["INSUFFICIENT", "INSUFFICIENT"]
     assert missing["call"].is_null().all()
     assert missing["metric_name"].to_list() == ["elong_in_frame", "junc_confident_spanning"]
@@ -94,7 +95,7 @@ def test_empty_coverage_on_a_present_chromosome_is_scored_not_dropped():
     out = _score(events, _Provider({"chr1"}))
     assert out.height == 2
     assert out["n_reads"].to_list() == [0.0, 0.0]
-    assert out["eligibility"].unique().to_list() == ["INSUFFICIENT"]
+    assert apply_aspect_calls(out)["eligibility"].unique().to_list() == ["INSUFFICIENT"]
     assert out["unavailable_reason"].is_null().all()  # measured: zero reads
 
 
@@ -208,7 +209,7 @@ def test_store_reads_rows_written_before_new_columns_existed(tmp_path):
         _events([(1, "elongation", "chr1", 1, 3000, 3300, 0)]),
         _Provider({"chr1"}, cov=_in_frame_cov(2800, 3400)),
     )
-    old = new.drop(["unavailable_reason", "confidence"]).with_columns(
+    old = new.drop(["unavailable_reason"]).with_columns(
         pl.lit(2, dtype=pl.UInt64).alias("event_id")
     )
     persist_scores(new, str(tmp_path), data_version="v_new")

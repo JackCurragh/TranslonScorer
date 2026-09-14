@@ -11,13 +11,14 @@ from pathlib import Path
 import polars as pl
 import pytest
 
-from TranslonScorer.model import ScoreThresholds
+from TranslonScorer.model import MeasurementParams
+from TranslonScorer.policy import decide
 from TranslonScorer.scoring import derived
 from TranslonScorer.scoring.aspects import score_elongation_event, score_termination_event
 from TranslonScorer.scoring.registry import FAMILIES, render_markdown
 from TranslonScorer.scoring.run import score_events
 
-THR = ScoreThresholds()
+THR = MeasurementParams()
 REPO = Path(__file__).resolve().parents[1]
 
 
@@ -34,7 +35,7 @@ def test_stop_windows_read_codon_position_1_on_the_plus_strand():
     t = 1199  # last base of the stop codon (t-2..t); codon position 1 ≡ t+1 (mod 3)
     cov = {p: (30.0 if (p - (t + 1)) % 3 == 0 else 5.0) for p in range(t - 200, t + 1)}
     cov.update({p: 1.0 for p in range(t + 1, t + 200)})
-    s = score_termination_event(t, 1, cov, thr=THR)
+    s = score_termination_event(t, 1, cov, params=THR)
     for axes in s["boundary_axes_by_flank"].values():
         assert _frame0_share(axes) == pytest.approx(0.75)  # was 0.125 (codon position 3)
     up = [m for m in s["measurements"] if m.get("window_side") == "upstream"]
@@ -45,7 +46,7 @@ def test_stop_windows_read_codon_position_1_on_the_minus_strand():
     t = 5000  # lowest coordinate of the stop codon (t..t+2); codon position 1 is t+2
     cov = {p: (30.0 if (p - (t + 2)) % 3 == 0 else 5.0) for p in range(t, t + 201)}
     cov.update({p: 1.0 for p in range(t - 200, t)})
-    s = score_termination_event(t, -1, cov, thr=THR)
+    s = score_termination_event(t, -1, cov, params=THR)
     for axes in s["boundary_axes_by_flank"].values():
         assert _frame0_share(axes) == pytest.approx(0.75)
 
@@ -59,17 +60,18 @@ def test_precise_periodic_signal_is_supported_by_codon_breadth():
     start, end, phase = 3000, 3900, 0  # 300 codons, frame-0 residue 0
     random.seed(4)
     cov = {c: 6.0 for c in range(start, end, 3) if random.random() < 0.55}
-    r = score_elongation_event(start, end, phase, 1, cov, thr=THR)
+    r = score_elongation_event(start, end, phase, 1, cov, params=THR)
     assert r["metric"] == 1.0
     assert r["covered_nt_fraction"] < 0.2  # the old nucleotide breadth: rejected
     assert r["breadth"] == pytest.approx(len(cov) / 300)
-    assert r["call"] == "SUPPORTED"
+    assert decide("elongation", r)["call"] == "SUPPORTED"
 
 
 def test_single_codon_spike_still_fails_breadth():
     cov = {3000: 500.0}
-    r = score_elongation_event(3000, 3900, 0, 1, cov, thr=THR)
-    assert r["breadth"] == pytest.approx(1 / 300) and r["call"] == "UNSUPPORTED"
+    r = score_elongation_event(3000, 3900, 0, 1, cov, params=THR)
+    assert r["breadth"] == pytest.approx(1 / 300)
+    assert decide("elongation", r)["call_reason"] == "low_breadth"
 
 
 # ---------------------------------------------------------------------------

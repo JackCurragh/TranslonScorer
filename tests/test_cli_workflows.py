@@ -15,6 +15,7 @@ import pytest
 from click.testing import CliRunner
 
 from TranslonScorer.cli import cli
+from TranslonScorer.policy import apply_aspect_calls
 
 # ---------------------------------------------------------------------------
 # Command registration + help
@@ -124,7 +125,7 @@ def test_top_level_is_the_workflow():
 def test_score_events_over_provider_matches_direct():
     """_score_events_over_provider reproduces a direct vectorised score."""
     from tests.test_golden import _gapdh_coverage, _gapdh_events
-    from TranslonScorer.scoring.run import DEFAULT_THRESHOLDS, score_events
+    from TranslonScorer.scoring.run import DEFAULT_PARAMS, score_events
     from TranslonScorer.workflows import _score_events_over_provider
 
     events = _gapdh_events().with_columns(pl.lit("chr12").alias("chrom"))
@@ -141,9 +142,9 @@ def test_score_events_over_provider_matches_direct():
         site="A",
         group="gapdh",
         tier="aggregate",
-        thr=DEFAULT_THRESHOLDS,
+        params=DEFAULT_PARAMS,
     )
-    direct = score_events(events, cov_df, group="gapdh", tier="aggregate", thr=DEFAULT_THRESHOLDS)
+    direct = score_events(events, cov_df, group="gapdh", tier="aggregate", params=DEFAULT_PARAMS)
     assert via_helper.sort("event_id").equals(direct.sort("event_id"))
     assert via_helper.height == events.height
 
@@ -156,7 +157,7 @@ def test_per_event_regions_match_whole_span():
     proving the flank pad covers every position the scorers read.
     """
     from tests.test_golden import _gapdh_coverage, _gapdh_events
-    from TranslonScorer.scoring.run import DEFAULT_THRESHOLDS
+    from TranslonScorer.scoring.run import DEFAULT_PARAMS
     from TranslonScorer.workflows import _score_events_over_provider
 
     events = _gapdh_events().with_columns(pl.lit("chr12").alias("chrom"))
@@ -176,7 +177,7 @@ def test_per_event_regions_match_whole_span():
                 mask = mask | ((pl.col("pos") >= r.start) & (pl.col("pos") < r.end))
             return keep.filter(mask)
 
-    kw = dict(site="A", group="gapdh", tier="aggregate", thr=DEFAULT_THRESHOLDS)
+    kw = dict(site="A", group="gapdh", tier="aggregate", params=DEFAULT_PARAMS)
     whole = _score_events_over_provider(events, _WholeSpan(), **kw)
     windowed = _score_events_over_provider(events, _RegionRespecting(), **kw)
     assert windowed.sort("event_id").equals(whole.sort("event_id"))
@@ -185,7 +186,7 @@ def test_per_event_regions_match_whole_span():
 def test_score_events_strand_isolation_is_deterministic():
     """+ and - events must be scored against their OWN strand coverage — never
     cross-contaminated (the cause of the matrix nondeterminism bug)."""
-    from TranslonScorer.scoring.run import DEFAULT_THRESHOLDS
+    from TranslonScorer.scoring.run import DEFAULT_PARAMS
     from TranslonScorer.workflows import _score_events_over_provider
 
     # two init events at the SAME genomic position, opposite strands
@@ -215,10 +216,10 @@ def test_score_events_strand_isolation_is_deterministic():
             return cov
 
     out1 = _score_events_over_provider(
-        events, _StrandProvider(), site="A", group="g", tier="aggregate", thr=DEFAULT_THRESHOLDS
+        events, _StrandProvider(), site="A", group="g", tier="aggregate", params=DEFAULT_PARAMS
     )
     out2 = _score_events_over_provider(
-        events, _StrandProvider(), site="A", group="g", tier="aggregate", thr=DEFAULT_THRESHOLDS
+        events, _StrandProvider(), site="A", group="g", tier="aggregate", params=DEFAULT_PARAMS
     )
     # deterministic, and the two strands get DIFFERENT n_reads (not mixed)
     assert out1.sort("event_id").equals(out2.sort("event_id"))
@@ -238,7 +239,7 @@ def test_merge_event_regions_merges_and_pads():
 
 
 def test_score_events_over_provider_empty():
-    from TranslonScorer.scoring.run import DEFAULT_THRESHOLDS
+    from TranslonScorer.scoring.run import DEFAULT_PARAMS
     from TranslonScorer.workflows import _score_events_over_provider
 
     class _Provider:
@@ -261,7 +262,7 @@ def test_score_events_over_provider_empty():
         site="A",
         group="g",
         tier="aggregate",
-        thr=DEFAULT_THRESHOLDS,
+        params=DEFAULT_PARAMS,
     )
     assert out.is_empty()
 
@@ -278,7 +279,7 @@ def test_score_events_over_provider_forwards_overlaps_df():
     """Passing overlaps_df through _score_events_over_provider reproduces the
     same contention-aware scores as calling score_events directly."""
     from tests.test_golden import _contend_coverage, _contend_events, _contend_overlaps_df
-    from TranslonScorer.scoring.run import DEFAULT_THRESHOLDS, score_events
+    from TranslonScorer.scoring.run import DEFAULT_PARAMS, score_events
     from TranslonScorer.workflows import _score_events_over_provider
 
     events = _contend_events().with_columns(pl.lit("chr1").alias("chrom"))
@@ -296,11 +297,11 @@ def test_score_events_over_provider_forwards_overlaps_df():
         site="A",
         group="g",
         tier="aggregate",
-        thr=DEFAULT_THRESHOLDS,
+        params=DEFAULT_PARAMS,
         overlaps_df=overlaps_df,
     )
     direct = score_events(
-        events, cov_df, overlaps_df=overlaps_df, group="g", tier="aggregate", thr=DEFAULT_THRESHOLDS
+        events, cov_df, overlaps_df=overlaps_df, group="g", tier="aggregate", params=DEFAULT_PARAMS
     )
     assert via_helper.sort("event_id").equals(direct.sort("event_id"))
 
@@ -550,7 +551,7 @@ def test_junction_events_scored_via_provider_junction_support():
     """_score_events_over_provider must call provider.junction_support() and
     feed it into scoring — junction events should not be silently INSUFFICIENT
     just because the provider is capable of answering."""
-    from TranslonScorer.scoring.run import DEFAULT_THRESHOLDS
+    from TranslonScorer.scoring.run import DEFAULT_PARAMS
     from TranslonScorer.workflows import _score_events_over_provider
 
     events = pl.DataFrame(
@@ -587,9 +588,9 @@ def test_junction_events_scored_via_provider_junction_support():
         site="A",
         group="g",
         tier="t",
-        thr=DEFAULT_THRESHOLDS,
+        params=DEFAULT_PARAMS,
     )
-    row = scored.filter(pl.col("event_id") == 42).row(0, named=True)
+    row = apply_aspect_calls(scored).filter(pl.col("event_id") == 42).row(0, named=True)
     assert row["call"] == "SUPPORTED"
     assert row["n_reads"] == 25.0
 
@@ -598,7 +599,7 @@ def test_junction_events_degrade_gracefully_without_junction_support():
     """A provider that doesn't expose junction_support() (a coverage-only
     source) must not crash — the hasattr gate skips it and junction events
     just fall out INSUFFICIENT, as before."""
-    from TranslonScorer.scoring.run import DEFAULT_THRESHOLDS
+    from TranslonScorer.scoring.run import DEFAULT_PARAMS
     from TranslonScorer.workflows import _score_events_over_provider
 
     events = pl.DataFrame(
@@ -626,9 +627,9 @@ def test_junction_events_degrade_gracefully_without_junction_support():
         site="A",
         group="g",
         tier="t",
-        thr=DEFAULT_THRESHOLDS,
+        params=DEFAULT_PARAMS,
     )
-    row = scored.filter(pl.col("event_id") == 42).row(0, named=True)
+    row = apply_aspect_calls(scored).filter(pl.col("event_id") == 42).row(0, named=True)
     assert row["eligibility"] == "INSUFFICIENT"
     assert row["n_reads"] == 0.0
 
@@ -638,7 +639,7 @@ def test_junction_events_dont_crash_provider_that_raises_not_implemented():
     always raises NotImplementedError must not crash scoring — the hasattr
     gate only checks the method exists, not that it works, so
     NotImplementedError is caught explicitly too."""
-    from TranslonScorer.scoring.run import DEFAULT_THRESHOLDS
+    from TranslonScorer.scoring.run import DEFAULT_PARAMS
     from TranslonScorer.workflows import _score_events_over_provider
 
     events = pl.DataFrame(
@@ -666,9 +667,9 @@ def test_junction_events_dont_crash_provider_that_raises_not_implemented():
         site="A",
         group="g",
         tier="t",
-        thr=DEFAULT_THRESHOLDS,
+        params=DEFAULT_PARAMS,
     )
-    row = scored.filter(pl.col("event_id") == 42).row(0, named=True)
+    row = apply_aspect_calls(scored).filter(pl.col("event_id") == 42).row(0, named=True)
     assert row["eligibility"] == "INSUFFICIENT"
 
 

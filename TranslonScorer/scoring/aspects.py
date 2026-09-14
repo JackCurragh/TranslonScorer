@@ -1,9 +1,9 @@
 """Per-aspect event scorers: initiation, elongation, termination, junction.
 
-Each scorer receives pre-extracted coverage and returns a raw evidence dict.
-Decision logic (eligibility/call) is applied inside each scorer via helpers
-in evidence.py so that the measurement and decision layers are clearly
-separated: changing thresholds re-derives calls without re-measuring coverage.
+Each scorer receives pre-extracted coverage and returns a raw evidence dict,
+with its measurement rows under ``measurements``. No scorer makes a call:
+eligibility and calls come from ``policy.AspectCallPolicy`` applied to stored
+rows (docs/evidence_architecture.md §5, §28).
 
 Public API
 ----------
@@ -23,8 +23,8 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import numpy as _np
 
 from TranslonScorer.events import SpliceContext
-from TranslonScorer.model import ScoreThresholds
-from TranslonScorer.scoring.evidence import decide_step, elongation_evidence
+from TranslonScorer.model import MeasurementParams
+from TranslonScorer.scoring.evidence import elongation_evidence
 from TranslonScorer.scoring.primitives import (
     abs_frame,
     codon_bins,
@@ -273,7 +273,6 @@ def _step_score(
     strand: int,
     coverage: Dict[int, float],
     flanks: Sequence[int],
-    min_reads: float,
     alpha: float,
     *,
     forward_is_body: bool = True,
@@ -298,8 +297,7 @@ def _step_score(
     periodicity, uniformity (peakiness + Gini), breadth, and a periodicity
     significance test, each computed both sides of `pos`. These are
     evidence, exactly like `stability`/`flank_peakiness` already are — they
-    do not feed `consensus_rise` and do not gate eligibility/call here (see
-    `decide_step`).
+    do not feed `consensus_rise`.
     """
     rises: Dict[int, float] = {}
     flank_spliced = False
@@ -359,7 +357,7 @@ def _step_score(
     }
 
 
-_DEFAULT_THR = ScoreThresholds()
+_DEFAULT_PARAMS = MeasurementParams()
 
 
 def score_initiation_event(
@@ -368,7 +366,7 @@ def score_initiation_event(
     coverage: Dict[int, float],
     *,
     flanks: Sequence[int] = (9, 18, 30, 60),
-    thr: ScoreThresholds = _DEFAULT_THR,
+    params: MeasurementParams = _DEFAULT_PARAMS,
     chrom: Optional[str] = None,
     splice_context: Optional[SpliceContext] = None,
 ) -> dict:
@@ -385,16 +383,14 @@ def score_initiation_event(
         strand,
         coverage,
         flanks,
-        thr.min_reads,
-        thr.step_pseudocount,
+        params.step_pseudocount,
         forward_is_body=True,
         chrom=chrom,
         splice_context=splice_context,
-        min_codons=thr.periodicity_min_codons,
+        min_codons=params.periodicity_min_codons,
     )
     s["metric"] = s["consensus_rise"]
     s["metric_name"] = "init_rise"
-    s["eligibility"], s["call"] = decide_step(s, rise_thr=thr.init_rise, thr=thr)
     return s
 
 
@@ -404,7 +400,7 @@ def score_termination_event(
     coverage: Dict[int, float],
     *,
     flanks: Sequence[int] = (9, 18, 30, 60),
-    thr: ScoreThresholds = _DEFAULT_THR,
+    params: MeasurementParams = _DEFAULT_PARAMS,
     chrom: Optional[str] = None,
     splice_context: Optional[SpliceContext] = None,
 ) -> dict:
@@ -429,16 +425,14 @@ def score_termination_event(
         strand,
         coverage,
         flanks,
-        thr.min_reads,
-        thr.step_pseudocount,
+        params.step_pseudocount,
         forward_is_body=False,
         chrom=chrom,
         splice_context=splice_context,
-        min_codons=thr.periodicity_min_codons,
+        min_codons=params.periodicity_min_codons,
     )
     s["metric"] = s["consensus_rise"]
     s["metric_name"] = "term_drop"
-    s["eligibility"], s["call"] = decide_step(s, rise_thr=thr.term_drop, thr=thr)
     s["dropoff"] = _dropoff_at(
         term_pos, strand, coverage, chrom=chrom, splice_context=splice_context
     )
@@ -448,7 +442,7 @@ def score_termination_event(
         coverage,
         chrom=chrom,
         splice_context=splice_context,
-        min_codons=thr.periodicity_min_codons,
+        min_codons=params.periodicity_min_codons,
     )
     s["dropoff_continuity_p"] = _dropoff_continuity(
         term_pos,
@@ -456,7 +450,7 @@ def score_termination_event(
         coverage,
         chrom=chrom,
         splice_context=splice_context,
-        min_codons=thr.periodicity_min_codons,
+        min_codons=params.periodicity_min_codons,
     )
     s["dropoff_after_share"] = _dropoff_after_share(
         term_pos, strand, coverage, chrom=chrom, splice_context=splice_context
@@ -826,7 +820,7 @@ def elongation_measurements(
 
 
 def elongation_profile_stats(
-    vec: _np.ndarray, frame_totals: Sequence[float], thr: ScoreThresholds
+    vec: _np.ndarray, frame_totals: Sequence[float], params: MeasurementParams
 ) -> dict:
     """Profile-derived elongation evidence, shared by the scalar and batch scorers.
 
@@ -838,7 +832,7 @@ def elongation_profile_stats(
     scorers compute them in one place.
     """
     sig = cif_codon_significance(
-        vec, min_reads=thr.cif_codon_min_reads, alpha=thr.periodicity_significance_alpha
+        vec, min_reads=params.codon_test_min_reads, alpha=params.codon_test_alpha
     )
     return {
         "cif_value": cif(vec),
@@ -847,7 +841,7 @@ def elongation_profile_stats(
         "cif_significance": sig,
         "cif_contiguity": cif_codon_contiguity(sig["sig_mask"]) if sig else None,
         "body_uniformity_p": _elong_body_uniformity(
-            vec, min_codons=thr.elong_uniformity_min_codons
+            vec, min_codons=params.elong_uniformity_min_codons
         ),
         "codon_profile": codon_profile(vec),
     }
@@ -861,7 +855,7 @@ def score_elongation_event(
     coverage: Dict[int, float],
     overlaps: Optional[List[Tuple[int, int, int, int]]] = None,
     *,
-    thr: ScoreThresholds = _DEFAULT_THR,
+    params: MeasurementParams = _DEFAULT_PARAMS,
 ) -> dict:
     """Score one elongation event.
 
@@ -917,8 +911,7 @@ def score_elongation_event(
         comp_frame,
         len(contended),
         end - start,
-        thr,
-        **elongation_profile_stats(_vec, full_by_frame, thr),
+        **elongation_profile_stats(_vec, full_by_frame, params),
     )
     ev["measurements"] = elongation_measurements(
         full_by_frame,
@@ -1055,7 +1048,6 @@ def junction_internal_consistency(
 def score_junction_event(
     support: dict,
     *,
-    thr: ScoreThresholds = _DEFAULT_THR,
     donor_pos: Optional[int] = None,
     acceptor_pos: Optional[int] = None,
     strand: Optional[int] = None,
@@ -1088,12 +1080,6 @@ def score_junction_event(
     unspl = float(support.get("unspliced", 0.0))
     spanning = conf + short
     psi = (spanning / (spanning + unspl)) if (spanning + unspl) > 0 else None
-    if conf >= thr.junc_min_spanning:
-        elig, call = "ELIGIBLE", "SUPPORTED"
-    elif spanning >= thr.junc_min_spanning:
-        elig, call = "ELIGIBLE", "AMBIGUOUS"
-    else:
-        elig, call = "INSUFFICIENT", None
     out = {
         "n_reads": spanning,
         "metric": conf,
@@ -1111,8 +1097,6 @@ def score_junction_event(
         "short_spanning": short,
         "unspliced": unspl,
         "psi": psi,
-        "eligibility": elig,
-        "call": call,
     }
     # Explicit per-name checks rather than `None not in (...)`: the tuple form
     # reads well but tells a type checker nothing, so every argument below stays

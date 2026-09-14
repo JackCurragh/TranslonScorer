@@ -18,6 +18,8 @@ from typing import Dict
 import polars as pl
 import pytest
 
+from TranslonScorer.policy import apply_aspect_calls
+
 REPO_ROOT = Path(__file__).parent.parent
 # Real-data fixture: genome-aligned GAPDH-region reads merged from the matrix
 # unique_reads partitions (chr12, + strand). Built locally (data/ is gitignored),
@@ -257,7 +259,7 @@ def test_srr_gapdh_score_sane():
     from tests.reference_scorer import score_events_scalar
     from tests.test_golden import _gapdh_events
     from TranslonScorer.coverage.bam import BamSetProvider
-    from TranslonScorer.model import OffsetParams, Region, ScoreThresholds
+    from TranslonScorer.model import MeasurementParams, OffsetParams, Region
 
     provider = BamSetProvider(
         [str(GENOME_BAM)],
@@ -272,9 +274,11 @@ def test_srr_gapdh_score_sane():
         )
     )
 
-    thr = ScoreThresholds()
+    params = MeasurementParams()
     events = _gapdh_events()
-    result = score_events_scalar(events, cov_dict, group="gapdh", tier="aggregate", thr=thr)
+    result = apply_aspect_calls(
+        score_events_scalar(events, cov_dict, group="gapdh", tier="aggregate", params=params)
+    )
 
     assert result.height > 0, "expected non-empty score results"
     calls = dict(zip(result["aspect"].to_list(), result["call"].to_list()))

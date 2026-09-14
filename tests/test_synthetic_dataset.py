@@ -17,7 +17,8 @@ from TranslonScorer.coverage.bigwig import BigwigSetProvider
 from TranslonScorer.events import extract_events
 from TranslonScorer.io import feature_sources as fs
 from TranslonScorer.model import OffsetParams
-from TranslonScorer.scoring.run import DEFAULT_THRESHOLDS
+from TranslonScorer.policy import apply_aspect_calls
+from TranslonScorer.scoring.run import DEFAULT_PARAMS
 from TranslonScorer.workflows import _score_events_over_provider, pipeline_workflow
 
 
@@ -82,10 +83,10 @@ def test_ucsc_named_track_scores_ensembl_named_events(synthetic_dataset, events)
         site="A",
         group="aggregate",
         tier="aggregate",
-        thr=DEFAULT_THRESHOLDS,
+        params=DEFAULT_PARAMS,
     )
     assert out.height == events.height  # every event has a row
-    elong = out.filter(pl.col("aspect") == "elongation")
+    elong = apply_aspect_calls(out).filter(pl.col("aspect") == "elongation")
     assert elong["metric"].median() > 0.7
     assert (elong["call"] == "SUPPORTED").all()
     junction = out.filter(pl.col("aspect") == "junction")
@@ -101,9 +102,9 @@ def test_misregistered_track_moves_signal_out_of_frame(synthetic_dataset, events
         site="A",
         group="aggregate",
         tier="aggregate",
-        thr=DEFAULT_THRESHOLDS,
+        params=DEFAULT_PARAMS,
     )
-    elong = out.filter(pl.col("aspect") == "elongation")
+    elong = apply_aspect_calls(out).filter(pl.col("aspect") == "elongation")
     assert elong["metric"].median() < 0.2
     assert not (elong["call"] == "SUPPORTED").any()
 

@@ -182,17 +182,6 @@ def test_events_without_a_score_row_are_counted():
     assert rep["n_events"] == 2 and rep["n_events_unscored"] == 1
 
 
-def test_confidence_ignores_events_without_one():
-    scores = _scores(
-        [
-            (1, "elongation", "SUPPORTED", "ELIGIBLE", 100.0, 0.9, None),
-            (2, "elongation", "SUPPORTED", "ELIGIBLE", 900.0, 0.9, None),
-        ]
-    ).with_columns(pl.Series("confidence", [0.8, None], dtype=pl.Float64))
-    rep = compose_report(scores, _fe([("t", 1), ("t", 2)])).row(0, named=True)
-    assert rep["elongation_confidence"] == pytest.approx(0.8)  # not diluted to 0.08
-
-
 # ---------------------------------------------------------------------------
 # Policy
 # ---------------------------------------------------------------------------
@@ -250,6 +239,6 @@ def test_scored_rows_lead_back_to_their_run_manifest(synthetic_dataset, tmp_path
     )
     assert ScoreRunKey(**manifest["key"]).fingerprint() == run_ids[0]
     assert manifest["coverage_source"]["provider"] == "bigwig"
-    assert manifest["thresholds"]["version"] == manifest["key"]["method_version"]
+    assert manifest["measurement_params"]["version"] == manifest["key"]["method_version"]
     with pytest.raises(ScoreStoreConflict):  # rescoring needs a new version
         score_bigwigs_workflow(str(events), track, str(store), data_version="v", stranded=True)

@@ -141,12 +141,11 @@ jobs:
           path: dist/
 
   image:
-    name: Publish :main container
-    # Moving tags for the tip of main only. Release tags come from release.yml.
-    # Gated on lint+test so a broken tree can never reach the registry — the
-    # old publish-translonscorer.yml had no test gate at all and raced
-    # docker-latest.yml for the same `:latest` tag.
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    name: Publish :dev container
+    # Moving tag for the tip of dev only. Release tags (:latest, :vX.Y.Z, :X.Y)
+    # come from release.yml. Gated on lint+test so a broken tree can never reach
+    # the registry.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/dev'
     needs: [lint, test]
     runs-on: ubuntu-latest
     permissions:
@@ -179,8 +178,7 @@ jobs:
         with:
           images: ${{ steps.img.outputs.name }}
           tags: |
-            type=raw,value=main
-            type=sha,prefix=sha-
+            type=raw,value=dev
 
       - name: Build and push
         id: build

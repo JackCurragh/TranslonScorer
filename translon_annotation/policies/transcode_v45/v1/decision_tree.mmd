@@ -1,0 +1,10 @@
+flowchart TD
+  A[Input feature] --> B{Observable?}
+  B -- no --> L[residual_low_observability]
+  B -- yes --> C{Signal chain observed?}
+  C -- no --> L
+  C -- yes --> D{Candidate start attributable?}
+  D -- no --> U[observed_signal_chain_unresolved]
+  D -- yes --> E{Complete chain supported?}
+  E -- no --> U
+  E -- yes --> R[translated_locus_model_resolved]

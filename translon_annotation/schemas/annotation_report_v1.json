@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Translon annotation report v1",
+  "type": "object",
+  "required": ["feature_id", "annotation_category", "architecture_version", "run_id"],
+  "properties": {
+    "feature_id": {"type": "string", "minLength": 1},
+    "annotation_category": {"type": "string", "minLength": 1},
+    "architecture_version": {"type": "string", "pattern": "^v[0-9]+$"},
+    "run_id": {"type": "string", "minLength": 1},
+    "coordinate_build": {"type": ["string", "null"]},
+    "ucsc_url": {"type": ["string", "null"], "format": "uri"}
+  },
+  "additionalProperties": true
+}

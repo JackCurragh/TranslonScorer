@@ -1,0 +1,17 @@
+body:
+  min_reads_per_block: 20
+  min_codons_per_block: 10
+  min_mappability: 0.80
+  min_metric: 0.50
+  min_breadth: 0.50
+  chain_supported_fraction: 0.50
+  chain_strong_fraction: 0.75
+boundary:
+  min_boundary_reads: 20
+  min_init_rise: 0.50
+  max_term_drop: -1.0
+competition:
+  clean_share_max: 0.25
+  unresolved_share_min: 0.50
+  start_margin_min: 0.50
+  frame_margin_min: 0.10

@@ -1,0 +1,11 @@
+categories:
+  - name: translated_locus_model_resolved
+    meaning: Signal and attribution support a resolved candidate model.
+  - name: observed_signal_chain_unresolved
+    meaning: Signal is observed, but candidate start attribution or the complete chain remains unresolved. Shared body signal belongs here; it is not treated as absent evidence.
+  - name: residual_low_observability
+    meaning: The available data cannot adequately test the candidate.
+precedence:
+  - translated_locus_model_resolved
+  - observed_signal_chain_unresolved
+  - residual_low_observability

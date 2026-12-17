@@ -25,6 +25,9 @@ flank_positions    — flat genomic flank window, transcript order
 project_flank      — flank window walked across annotated introns
 codon_levels       — (median, max, total) codon-bin summary of a window
 codon_bins         — per-codon total and first-position signal of a window
+codon_signal_fragment — compact block summary sufficient for cross-block CIF
+compose_cif_fragments  — exact CIF over ordered block fragments
+orf_signal_fragment    — raw transcript-order block fragment plus frame offset
 """
 
 from __future__ import annotations
@@ -338,3 +341,138 @@ def codon_bins(
         total_bins[i] = sum(coverage.get(p, 0.0) for p in triple)
         frame0_bins[i] = coverage.get(triple[0], 0.0)
     return total_bins, frame0_bins
+
+
+def codon_signal_fragment(signal: Sequence[float] | np.ndarray) -> dict:
+    """Summarise one transcript-ordered block for exact cross-block CIF.
+
+    The fragment keeps only the first four and last two nucleotide values and, for
+    each possible codon start offset, the number of complete codons and the
+    number whose first base exceeds the literal 33.33% CIF threshold.  This
+    is sufficient to concatenate fragments in transcript order while keeping
+    memory bounded; the full nucleotide vector need not be persisted.
+
+    The returned mapping is deliberately JSON/Parquet-friendly so it can be
+    carried as a future measurement-family payload.  It is not used by the
+    existing block-local CIF path yet.
+    """
+    values = np.asarray(signal, dtype=float)
+    length = int(values.size)
+    summaries: list[dict[str, int]] = []
+    for offset in range(3):
+        n_codons = max((length - offset) // 3, 0)
+        if n_codons == 0:
+            summaries.append({"n_codons": 0, "dominant_codons": 0})
+            continue
+        codons = values[offset : offset + 3 * n_codons].reshape(n_codons, 3)
+        totals = codons.sum(axis=1)
+        dominant = (totals > 0) & (codons[:, 0] / np.where(totals == 0, 1.0, totals) * 100 > 33.33)
+        summaries.append(
+            {"n_codons": n_codons, "dominant_codons": int(np.count_nonzero(dominant))}
+        )
+    return {
+        "length_nt": length,
+        # Four values are needed when the first block begins one or two bases
+        # before its annotated codon phase and the first codon crosses a block
+        # boundary.  The suffix remains two values because only a single
+        # trailing partial codon can be carried forward.
+        "prefix": values[:4].tolist(),
+        "suffix": values[-2:].tolist(),
+        "phase_summaries": summaries,
+    }
+
+
+def orf_signal_fragment(
+    pos_sorted: np.ndarray,
+    cnt_sorted: np.ndarray,
+    start: int,
+    end: int,
+    expected_frame: int,
+    strand: int,
+) -> dict:
+    """Build a compact raw block fragment in transcript orientation.
+
+    Unlike :func:`orf_signal_vector`, this retains the one- or two-nucleotide
+    edge pieces that can complete a codon across the next block.  The
+    ``frame_offset`` records the initial codon boundary for the block's
+    annotation; report composition uses it only for the first block of a
+    feature and then carries boundaries between ranked blocks.
+    """
+    n = end - start
+    if n <= 0:
+        return {**codon_signal_fragment([]), "frame_offset": 0}
+    lo = int(np.searchsorted(pos_sorted, start, side="left"))
+    hi = int(np.searchsorted(pos_sorted, end, side="left"))
+    values = np.zeros(n, dtype=float)
+    if hi > lo:
+        values[pos_sorted[lo:hi] - start] = cnt_sorted[lo:hi]
+    if strand < 0:
+        values = values[::-1]
+        frame_offset = (end - 1 - expected_frame) % 3
+    else:
+        frame_offset = (expected_frame - start) % 3
+    return {**codon_signal_fragment(values), "frame_offset": int(frame_offset)}
+
+
+def compose_cif_fragments(
+    fragments: Sequence[dict], *, initial_offset: Optional[int] = None
+) -> Optional[float]:
+    """Return exact CIF for ordered :func:`codon_signal_fragment` mappings.
+
+    At most two nucleotide values are carried between adjacent blocks.  A
+    block's phase summary is selected after the carry is closed, so codons
+    crossing an exon/block boundary are counted once rather than discarded.
+    ``initial_offset`` discards leading bases in the first fragment before
+    composition. When omitted, the first fragment's ``frame_offset`` is used
+    when present. ``None`` is returned when the concatenated sequence contains
+    no complete codon.
+    """
+    carry: list[float] = []
+    dominant_total = 0
+    codon_total = 0
+    for fragment_index, fragment in enumerate(fragments):
+        length = int(fragment["length_nt"])
+        prefix = [float(value) for value in fragment.get("prefix", [])]
+        suffix = [float(value) for value in fragment.get("suffix", [])]
+        summaries = fragment["phase_summaries"]
+        if fragment_index == 0:
+            offset = int(
+                fragment.get("frame_offset", 0)
+                if initial_offset is None
+                else initial_offset
+            )
+            if offset not in (0, 1, 2):
+                raise ValueError("initial_offset must be 0, 1, or 2")
+            if offset > length:
+                return None
+            length -= offset
+            prefix = prefix[offset:]
+            summaries = summaries[offset:]
+        if not carry:
+            summary = summaries[0]
+            codon_total += int(summary["n_codons"])
+            dominant_total += int(summary["dominant_codons"])
+            tail_length = length % 3
+            carry = suffix[-tail_length:] if tail_length else []
+            continue
+
+        needed = 3 - len(carry)
+        if length < needed:
+            carry.extend(prefix[:length])
+            continue
+
+        joined = carry + prefix[:needed]
+        joined_total = sum(joined)
+        if joined_total > 0 and joined[0] / joined_total * 100 > 33.33:
+            dominant_total += 1
+        codon_total += 1
+
+        summary = summaries[needed]
+        codon_total += int(summary["n_codons"])
+        dominant_total += int(summary["dominant_codons"])
+        tail_length = (length - needed) % 3
+        carry = suffix[-tail_length:] if tail_length else []
+
+    if codon_total == 0:
+        return None
+    return dominant_total / codon_total

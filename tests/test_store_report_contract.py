@@ -13,13 +13,16 @@ from TranslonScorer.consequential import apply_policy
 from TranslonScorer.io.store import (
     ScoreStoreConflict,
     list_data_versions,
+    persist_measurements,
+    persist_provenance,
     persist_scores,
     read_scores,
+    validate_store,
 )
-from TranslonScorer.model import ConsequentialityPolicy
+from TranslonScorer.model import ConsequentialityPolicy, MeasurementParams
 from TranslonScorer.report import compose_report
 from TranslonScorer.scoring.evidence import _RECORD_SCHEMA, unavailable_record
-from TranslonScorer.workflows import report_workflow
+from TranslonScorer.workflows import _competition_status, _run_manifest, report_workflow
 
 
 def _rows(ids, *, tier="aggregate", group="aggregate"):
@@ -40,6 +43,151 @@ def test_each_write_is_its_own_shard(tmp_path):
     shards = list((tmp_path / "data_version=v" / "tier=aggregate").glob("*.parquet"))
     assert len(shards) == 2
     assert sorted(read_scores(str(tmp_path))["event_id"].to_list()) == [1, 2, 3]
+
+
+def test_store_writes_publish_final_paths_without_temporary_files(tmp_path):
+    persist_scores(_rows([1]), str(tmp_path), data_version="v")
+    persist_provenance(str(tmp_path), data_version="v", name="run-test", payload={"ok": True})
+
+    assert list((tmp_path / "data_version=v" / "tier=aggregate").glob(".tmp-*")) == []
+    assert list((tmp_path / "data_version=v" / "provenance").glob(".tmp-*")) == []
+    assert (tmp_path / "data_version=v" / "provenance" / "run-test.json").exists()
+
+
+def _complete_events_dir(tmp_path: Path, ids=(1, 2)) -> str:
+    root = tmp_path / "event-store"
+    for subdir in ("events", "feature_event", "event_overlap"):
+        (root / subdir).mkdir(parents=True, exist_ok=True)
+    pl.DataFrame(
+        {
+            "event_id": pl.Series(ids, dtype=pl.UInt64),
+            "type": ["elongation"] * len(ids),
+            "chrom": ["chr1"] * len(ids),
+            "strand": [1] * len(ids),
+            "start": [100] * len(ids),
+            "end": [130] * len(ids),
+            "phase": [0] * len(ids),
+        }
+    ).write_parquet(root / "events" / "chr1.parquet")
+    pl.DataFrame(
+        {
+            "feature_id": [f"t{i}" for i in ids],
+            "event_id": pl.Series(ids, dtype=pl.UInt64),
+            "role": ["elongation"] * len(ids),
+        }
+    ).write_parquet(root / "feature_event" / "chr1.parquet")
+    pl.DataFrame(
+        {
+            "event_id": pl.Series([], dtype=pl.UInt64),
+            "other_event_id": pl.Series([], dtype=pl.UInt64),
+            "overlap_start": pl.Series([], dtype=pl.Int64),
+            "overlap_end": pl.Series([], dtype=pl.Int64),
+        }
+    ).write_parquet(root / "event_overlap" / "chr1.parquet")
+    return str(root)
+
+
+def test_validate_store_accepts_complete_store_and_event_joins(tmp_path):
+    store = str(tmp_path / "store")
+    persist_scores(_rows([1, 2]), store, data_version="v", run_id="run1")
+    persist_measurements(
+        store,
+        data_version="v",
+        run_id="run1",
+        rows=[
+            {
+                "event_id": 1,
+                "group": "aggregate",
+                "tier": "aggregate",
+                "aspect": "elongation",
+                "feature_family": "frame_counts",
+                "family_version": "1",
+                "assay": "riboseq",
+                "window_side": "body",
+                "window_nt": 0,
+                "site": "P",
+                "signal_unit": "read",
+                "measurable": True,
+                "testability_reason": None,
+                "raw_count": 4.0,
+            }
+        ],
+    )
+    persist_provenance(store, data_version="v", name="run-run1", payload={"run_id": "run1"})
+    result = validate_store(store, events_dir=_complete_events_dir(tmp_path))
+    assert result["ok"] is True
+    assert result["score_rows"] == 2 and result["measurement_rows"] == 1
+
+
+def test_validate_store_reports_duplicate_and_dangling_rows(tmp_path):
+    store = str(tmp_path / "store")
+    persist_scores(_rows([1, 99]), store, data_version="v", check_conflicts=False)
+    persist_scores(_rows([1]), store, data_version="v", check_conflicts=False)
+    persist_provenance(store, data_version="v", name="run-x", payload={})
+    result = validate_store(store, events_dir=_complete_events_dir(tmp_path, ids=(1, 2)))
+    assert result["ok"] is False
+    assert any("duplicate score key" in error for error in result["errors"])
+    assert any("score event_id reference" in error for error in result["errors"])
+    assert any("no score row" in error for error in result["errors"])
+
+
+def test_validate_store_requires_shard_run_id_manifest_link(tmp_path):
+    store = str(tmp_path / "store")
+    persist_scores(_rows([1]), store, data_version="v", run_id="run1")
+    persist_provenance(store, data_version="v", name="run-other", payload={"run_id": "other"})
+    result = validate_store(store)
+    assert result["ok"] is False
+    assert any("without manifest: run1" in error for error in result["errors"])
+
+
+def test_validate_store_checks_unavailable_score_rows(tmp_path):
+    store = str(tmp_path / "store")
+    persist_scores(_rows([1, 2]), store, data_version="v", run_id="run1")
+    persist_provenance(store, data_version="v", name="run-run1", payload={})
+    path = next((tmp_path / "store" / "data_version=v").glob("tier=*/*.parquet"))
+    frame = pl.read_parquet(path).with_columns(
+        pl.when(pl.col("event_id") == 1)
+        .then(pl.lit(0.5))
+        .otherwise(pl.col("metric"))
+        .alias("metric"),
+        pl.when(pl.col("event_id") == 2)
+        .then(pl.lit("   "))
+        .otherwise(pl.col("unavailable_reason"))
+        .alias("unavailable_reason"),
+    )
+    frame.write_parquet(path)
+
+    result = validate_store(store)
+    assert result["ok"] is False
+    assert any("with a metric" in error for error in result["errors"])
+    assert any("without a reason" in error for error in result["errors"])
+
+
+def test_validate_store_audits_relationship_references(tmp_path):
+    store = str(tmp_path / "store")
+    persist_scores(_rows([1, 2]), store, data_version="v", run_id="run1")
+    persist_provenance(store, data_version="v", name="run-run1", payload={})
+    events_dir = Path(_complete_events_dir(tmp_path))
+    pl.DataFrame(
+        {
+            "event_id": pl.Series([1], dtype=pl.UInt64),
+            "other_event_id": pl.Series([99], dtype=pl.UInt64),
+            "overlap_start": [10],
+            "overlap_end": [20],
+        }
+    ).write_parquet(events_dir / "event_overlap" / "chr1.parquet")
+    (events_dir / "candidate_relationships").mkdir()
+    pl.DataFrame(
+        {
+            "feature_id": ["t1"],
+            "other_feature_id": ["missing"],
+            "relation": ["nested_in"],
+        }
+    ).write_parquet(events_dir / "candidate_relationships" / "chr1.parquet")
+    result = validate_store(store, events_dir=str(events_dir))
+    assert result["ok"] is False
+    assert any("event_overlap event_id reference" in error for error in result["errors"])
+    assert any("candidate_relationships feature_id reference" in error for error in result["errors"])
 
 
 def test_rescoring_an_event_under_the_same_version_is_refused(tmp_path):
@@ -234,11 +382,61 @@ def test_scored_rows_lead_back_to_their_run_manifest(synthetic_dataset, tmp_path
 
     run_ids = read_scores(str(store))["run_id"].unique().to_list()
     assert len(run_ids) == 1
+    score_shards = list((store / "data_version=v").glob("tier=*/*.parquet"))
+    assert score_shards and all(p.stem.startswith("chrom-") for p in score_shards)
     manifest = json.loads(
         (store / "data_version=v" / "provenance" / f"run-{run_ids[0]}.json").read_text()
     )
     assert ScoreRunKey(**manifest["key"]).fingerprint() == run_ids[0]
     assert manifest["coverage_source"]["provider"] == "bigwig"
     assert manifest["measurement_params"]["version"] == manifest["key"]["method_version"]
+    assert manifest["competition"]["status"] in {"present", "empty_valid"}
+    assert manifest["scientific_status"] == "complete"
+    assert manifest["warnings"] == []
     with pytest.raises(ScoreStoreConflict):  # rescoring needs a new version
         score_bigwigs_workflow(str(events), track, str(store), data_version="v", stranded=True)
+
+
+def test_competition_status_distinguishes_missing_empty_and_invalid(tmp_path):
+    assert _competition_status(str(tmp_path))["status"] == "unavailable"
+    overlap = tmp_path / "event_overlap"
+    overlap.mkdir()
+    pl.DataFrame(
+        schema={
+            "event_id": pl.UInt64,
+            "other_event_id": pl.UInt64,
+            "overlap_start": pl.Int64,
+            "overlap_end": pl.Int64,
+        }
+    ).write_parquet(overlap / "chr1.parquet")
+    assert _competition_status(str(tmp_path))["status"] == "empty_valid"
+    pl.DataFrame({"event_id": [1]}).write_parquet(overlap / "bad.parquet")
+    assert _competition_status(str(tmp_path))["status"] == "invalid"
+
+
+def test_atomic_parquet_output_leaves_no_temporary_file(tmp_path):
+    from TranslonScorer.utils.io import write_parquet_atomic
+
+    path = tmp_path / "nested" / "result.parquet"
+    write_parquet_atomic(pl.DataFrame({"value": [1, 2]}), str(path))
+    assert path.exists()
+    assert not list(path.parent.glob("result.parquet.tmp-*"))
+    assert pl.read_parquet(path)["value"].to_list() == [1, 2]
+
+
+def test_missing_competition_marks_scientific_status_with_warnings():
+    class Provider:
+        def describe(self):
+            return {"provider": "test"}
+
+    _, manifest = _run_manifest(
+        Provider(),
+        pl.DataFrame({"event_id": [1]}),
+        site="P",
+        params=MeasurementParams(),
+        annotation_version="test",
+        data_version="test",
+        competition_status={"status": "unavailable", "reason": "event_overlap_missing"},
+    )
+    assert manifest["scientific_status"] == "complete_with_warnings"
+    assert manifest["warnings"] == ["competition_unavailable"]

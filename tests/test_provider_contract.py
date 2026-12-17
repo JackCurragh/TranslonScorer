@@ -105,6 +105,35 @@ def test_junctions_from_a_coverage_only_provider_are_unmeasurable_not_zero():
     )
     out = _score(events, _Provider({"chr1"}, cov=_in_frame_cov(2800, 3400))).sort("event_id")
     assert out["unavailable_reason"].to_list() == [None, "provider_cannot_measure"]
+    assert out["metric"].to_list()[0] is not None
+    assert out["metric"].to_list()[1] is None
+    assert apply_aspect_calls(out).filter(pl.col("event_id") == 2)["call"].is_null().all()
+
+
+def test_stranded_provider_can_mark_one_missing_contig_unavailable():
+    class _AsymmetricStrandedProvider(_Provider):
+        def chromosomes_for_strand(self, strand):
+            return {"chr1"} if strand == 1 else {"chr2"}
+
+        def coverage(self, regions, *, site="P"):
+            return pl.DataFrame(
+                {
+                    "pos": [3000, 3001],
+                    "count": [4.0, 4.0],
+                    "strand": [1, 1],
+                },
+                schema=_COV_SCHEMA,
+            )
+
+    events = _events(
+        [
+            (1, "elongation", "chr2", 1, 3000, 3300, 0),
+            (2, "elongation", "chr2", -1, 3000, 3300, 0),
+        ]
+    )
+    out = _score(events, _AsymmetricStrandedProvider({"chr1", "chr2"})).sort("event_id")
+    assert out["unavailable_reason"].to_list() == ["chromosome_not_found", None]
+    assert out["metric"].to_list()[0] is None
 
 
 def test_legacy_provider_without_declarations_still_works():

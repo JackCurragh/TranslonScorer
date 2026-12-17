@@ -175,15 +175,16 @@ git branch -f dev main && git push origin dev
 
 ## 7. Remaining before 1.0
 
-- Make `mypy` fatal (drop `|| true` in `ci.yml`). 229 errors outstanding,
-  overwhelmingly `X | None` passed into non-optional parameters.
-- Un-skip the contract tests in `tests/test_alignments.py` and
-  `tests/test_counts.py`. Both carry a module-level `skipif` on the local
-  `data/global_partitioned` cohort, so all 29 skip in CI — including the ones
-  their own comments call "contract tests (fast, no I/O beyond schema
-  inspection)", which need no cohort data. The provenance backbone (VersionKey,
-  schemas) currently has zero CI coverage.
-- Decide whether `requires-python` needs an upper bound.
+- Type checking is now fatal in `.github/workflows/ci.yml`, and
+  `uv run mypy TranslonScorer` passes with no errors. Keep the gate enabled for
+  future changes.
+- Seven cohort-independent alignment/count contract tests are active without
+  local cohort data. The remaining 22 tests in those files genuinely require
+  the `data/global_partitioned` cohort; run them before a release claiming
+  matrix support.
+- `requires-python` remains `>=3.11` with no artificial upper bound. CI covers
+  Python 3.11 and 3.12; add an upper bound only if a concrete dependency or
+  runtime incompatibility requires it.
 
 ## 8. Post-mortem: why v0.2.0 and v0.3.0 never published
 

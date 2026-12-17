@@ -9,13 +9,14 @@ scoring path shipping.
 Public API
 ----------
 DEFAULT_PARAMS          — default MeasurementParams instance
+measure_initiation_sites — start-codon peak rows on an initiation-enriched assay (LTM, HARR)
 score_elongation_batch  — batched elongation: prefix sums → {event_id: dict}
 score_events            — score an event table against coverage → pl.DataFrame
 """
 
 from __future__ import annotations
 
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Sequence
 
 import numpy as _np
 import polars as pl
@@ -28,13 +29,19 @@ from TranslonScorer.scoring.aspects import (
     score_initiation_event,
     score_junction_event,
     score_termination_event,
+    site_peak_rows,
 )
 from TranslonScorer.scoring.evidence import (
     _RECORD_SCHEMA,
     elongation_evidence,
     event_record,
 )
-from TranslonScorer.scoring.primitives import orf_signal_vector, prefix_sums, range_sums
+from TranslonScorer.scoring.primitives import (
+    orf_signal_fragment,
+    orf_signal_vector,
+    prefix_sums,
+    range_sums,
+)
 from TranslonScorer.scoring.registry import FAMILIES
 
 DEFAULT_PARAMS = MeasurementParams()
@@ -184,6 +191,14 @@ def score_elongation_batch(
             int(expected_frame[row]),
             int(strand[row]),
         )
+        fragment = orf_signal_fragment(
+            pos_sorted,
+            cnt_sorted,
+            int(starts[row]),
+            int(ends[row]),
+            int(expected_frame[row]),
+            int(strand[row]),
+        )
         ev = elongation_evidence(
             float(total_reads[row]),
             int(covered_positions[row]),
@@ -208,6 +223,7 @@ def score_elongation_batch(
             profile=ev["codon_profile"],
             competitor_frames=competitor_frames.get(row, {}),
             vec=vec,
+            fragment=fragment,
             window_codons=params.frame_window_codons,
         )
         out[int(event_id)] = ev
@@ -260,6 +276,7 @@ def score_events(
     junctions_measurable: bool = True,
     signal_unit: str = "raw_count",
     coverage_site: str = "P",
+    assay: str = "elongating_riboseq",
 ) -> pl.DataFrame:
     """Score every event in `events` → granular long-form table of evidence.
 
@@ -370,6 +387,7 @@ def score_events(
                     "tier": tier,
                     "aspect": t,
                     "family_version": FAMILIES[m["feature_family"]].version,
+                    "assay": assay,
                     "signal_unit": signal_unit,
                     "site": ASPECT_SITE.get(t),
                     "measurable": True,
@@ -386,3 +404,62 @@ def score_events(
     return (
         pl.from_dicts(rows, schema=_RECORD_SCHEMA) if rows else pl.DataFrame(schema=_RECORD_SCHEMA)
     )
+
+
+def measure_initiation_sites(
+    events: pl.DataFrame,
+    cov_df: pl.DataFrame,
+    *,
+    assay: str,
+    group: str = "aggregate",
+    tier: str = "aggregate",
+    coverage_site: str = "P",
+    flanks: Sequence[int] = (6, 9, 18, 30, 60),
+    splice_context: Optional[SpliceContext] = None,
+    signal_unit: str = "raw_count",
+) -> List[dict]:
+    """``site_peak`` rows for every start (``init`` event) on an
+    initiation-enriched assay — lactimidomycin (LTM) or harringtonine (HARR),
+    docs/evidence_architecture.md §16.5 — read at the P-site, where
+    drug-arrested initiating ribosomes sit: candidate-codon signal, local
+    background, rank, displacement to the local peak and its width, and the
+    candidate codon's frame composition, at each window size.
+
+    Every row carries ``assay``. LTM and HARR rows are never pooled with each
+    other or with elongating evidence, and nothing here feeds a shared
+    initiation score. Elongation, stop and junction events are not measured:
+    these assays do not inform them.
+    """
+    if coverage_site not in ("P", "A"):
+        raise ValueError(f"coverage_site must be 'P' or 'A', got {coverage_site!r}")
+    version = FAMILIES["site_peak"].version
+    rows: List[dict] = []
+    starts = events.filter(pl.col("type") == "init")
+    for strand_val in starts["strand"].unique().to_list():
+        p_cov = site_coverage(cov_df, coverage_site, "P", strand_val)
+        lookup = dict(zip(p_cov["pos"].to_list(), p_cov["count"].to_list()))
+        for r in starts.filter(pl.col("strand") == strand_val).iter_rows(named=True):
+            for m in site_peak_rows(
+                r["start"],
+                r["strand"],
+                lookup,
+                flanks,
+                chrom=r.get("chrom"),
+                splice_context=splice_context,
+            ):
+                rows.append(
+                    {
+                        "event_id": int(r["event_id"]),
+                        "group": group,
+                        "tier": tier,
+                        "aspect": "init",
+                        "assay": assay,
+                        "family_version": version,
+                        "signal_unit": signal_unit,
+                        "site": "P",
+                        "measurable": True,
+                        "testability_reason": None,
+                        **m,
+                    }
+                )
+    return rows

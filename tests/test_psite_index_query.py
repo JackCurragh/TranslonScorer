@@ -166,6 +166,41 @@ def test_matrix_provider_psite_index_mode(tmp_path: Path):
     assert cov["count"].sum() == 8.0
 
 
+def test_matrix_provider_size_factors_use_qc_library_totals(tmp_path: Path):
+    idx = tmp_path / "idx"
+    _write_index(idx, rows=[(1, 100, True, 29, 5.0)])
+    pl.DataFrame(
+        {"sample_id": pl.Series([0, 1], dtype=pl.UInt16), "sample_name": ["s0", "s1"]}
+    ).write_parquet(idx / "samples.parquet")
+    pl.DataFrame(
+        {"sample_id": pl.Series([0, 1], dtype=pl.UInt16), "total_reads": [100.0, 200.0]}
+    ).write_parquet(idx / "qc_per_sample.parquet")
+
+    provider = MatrixProvider([], psite_index_dir=str(idx))
+    factors = provider.size_factors()
+    assert factors["s0"] == pytest.approx(2 / 3)
+    assert factors["s1"] == pytest.approx(4 / 3)
+
+
+def test_matrix_provider_mappability_requires_partition_bams(tmp_path: Path):
+    """Do not silently claim mappability from abundance-only matrix shards."""
+    idx = tmp_path / "idx"
+    _write_index(idx, rows=[(1, 100, True, 29, 5.0)])
+    provider = MatrixProvider([tmp_path / "partition"], psite_index_dir=idx)
+    events = pl.DataFrame(
+        {
+            "event_id": [1],
+            "chrom": ["chr1"],
+            "start": [100],
+            "end": [101],
+            "strand": [1],
+        }
+    )
+
+    with pytest.raises(NotImplementedError, match="unique_reads.*bam"):
+        provider.mappability_ledger(events)
+
+
 def test_matrix_provider_requires_psite_index(tmp_path: Path):
     """The P-site index is the ONLY matrix coverage strategy.
 

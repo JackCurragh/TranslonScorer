@@ -1,16 +1,16 @@
 """P/A-site offset calibration: plausible-range guard, method dispatch, offset tables.
 
 All functions are pure (no I/O side effects) except `file_offsets`, which reads a
-single CSV file and is idempotent.  `metagene_offsets` is a stub — the per-BAM
-5′-end histogram required for the real implementation is built by BamSetProvider
-(T12) and passed in explicitly; it is never inferred inside a locus or profile.
+single CSV file and is idempotent.  `metagene_offsets` consumes the per-BAM
+5′-end histogram built by the caller and passed in explicitly; it is never
+inferred inside a locus or profile.
 
 Public API
 ----------
 plausible_offset_range  — (read_length, OffsetParams) → (lo, hi)
 usable_read_length      — (read_length, OffsetParams) → bool
 psite_to_asite          — P-site offset → A-site offset (P + 3 nt)
-metagene_offsets        — 5′-end histogram DataFrame + OffsetParams → {length: offset}  [stub]
+metagene_offsets        — 5′-end histogram DataFrame + OffsetParams → {length: offset}
 start_codon_offsets     — as metagene_offsets, with the codon register tested per length
 file_offsets            — CSV path + OffsetParams → {length: offset}
 global_offsets          — OffsetParams [+ Series of lengths] → {length: offset}

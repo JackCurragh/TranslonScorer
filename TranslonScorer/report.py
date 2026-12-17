@@ -17,7 +17,11 @@ compose_block_detail  — per-block CIF, preserved exactly (no aggregation)
 
 from __future__ import annotations
 
+import json
+
 import polars as pl
+
+from TranslonScorer.scoring.primitives import compose_cif_fragments
 
 _SUPPORTED = "SUPPORTED"
 _AMBIGUOUS = "AMBIGUOUS"
@@ -40,6 +44,7 @@ def compose_report(
     scores: pl.DataFrame,
     feature_event: pl.DataFrame | None = None,
     *,
+    cif_fragments: pl.DataFrame | None = None,
     group: str = "",
     tier: str = "",
     supported_frac_min: float = 0.5,
@@ -84,7 +89,88 @@ def compose_report(
             "scores carry no calls: apply an aspect-call policy first "
             "(policy.apply_aspect_calls) — the scorer itself never makes calls"
         )
-    return _compose_per_translon(df, feature_event, supported_frac_min)
+    report = _compose_per_translon(df, feature_event, supported_frac_min)
+    if cif_fragments is not None and not report.is_empty():
+        report = report.join(
+            compose_exact_cif(df, feature_event, cif_fragments),
+            on="feature_id",
+            how="left",
+        )
+    return report
+
+
+def compose_exact_cif(
+    scores: pl.DataFrame,
+    feature_event: pl.DataFrame,
+    cif_fragments: pl.DataFrame,
+) -> pl.DataFrame:
+    """Compose exact transcript CIF from ranked block fragments when complete.
+
+    This is deliberately a report-stage operation. The scorer stores one compact
+    fragment per elongation event; this function joins those rows to each
+    feature's ranked block membership, composes codons in transcript order, and
+    refuses to label a partial join as exact. Shared genomic events may occur at
+    different ranks for different isoforms, so composition is repeated per
+    ``feature_id`` without copying nucleotide vectors.
+    """
+    result_schema = {
+        "feature_id": pl.Utf8,
+        "elongation_cif_exact": pl.Float64,
+        "elongation_cif_exact_status": pl.Utf8,
+        "elongation_cif_exact_n_blocks": pl.Int64,
+    }
+    if cif_fragments.is_empty() or "fragment_json" not in cif_fragments.columns:
+        return pl.DataFrame(schema=result_schema)
+
+    elongation_ids = {
+        int(value)
+        for value in scores.filter(pl.col("aspect") == "elongation")["event_id"].to_list()
+    }
+    if not elongation_ids:
+        return pl.DataFrame(schema=result_schema)
+
+    fragments: dict[int, dict] = {}
+    for row in cif_fragments.filter(
+        pl.col("feature_family") == "cif_block_fragment"
+    ).iter_rows(named=True):
+        event_id = int(row["event_id"])
+        if event_id not in elongation_ids or event_id in fragments:
+            continue
+        payload = row.get("fragment_json")
+        if payload:
+            fragments[event_id] = json.loads(str(payload))
+
+    rows: list[dict] = []
+    for feature_key, members in feature_event.filter(
+        pl.col("event_id").is_in(list(elongation_ids))
+    ).group_by("feature_id", maintain_order=True):
+        feature_id = feature_key[0] if isinstance(feature_key, tuple) else feature_key
+        sort_cols = [c for c in ("rank", "event_id") if c in members.columns]
+        ordered = members.sort(sort_cols) if sort_cols else members
+        event_ids = [int(value) for value in ordered["event_id"].to_list()]
+        available = [fragments[event_id] for event_id in event_ids if event_id in fragments]
+        if len(available) != len(event_ids):
+            rows.append(
+                {
+                    "feature_id": feature_id,
+                    "elongation_cif_exact": None,
+                    "elongation_cif_exact_status": "INCOMPLETE",
+                    "elongation_cif_exact_n_blocks": len(available),
+                }
+            )
+            continue
+        exact = compose_cif_fragments(available)
+        rows.append(
+            {
+                "feature_id": feature_id,
+                "elongation_cif_exact": exact,
+                "elongation_cif_exact_status": (
+                    "COMPOSED" if exact is not None else "NO_COMPLETE_CODON"
+                ),
+                "elongation_cif_exact_n_blocks": len(available),
+            }
+        )
+    return pl.DataFrame(rows, schema=result_schema) if rows else pl.DataFrame(schema=result_schema)
 
 
 def _aspect_state(supported_frac_min: float) -> pl.Expr:

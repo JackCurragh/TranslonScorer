@@ -48,6 +48,10 @@ COMMON_COLUMNS: Pairs = (
     ("tier", "`aggregate` or `cluster`"),
     ("aspect", "init, elongation, term or junction"),
     ("feature_family", "the family below"),
+    (
+        "assay",
+        "`elongating_riboseq`, `initiation_ltm` or `initiation_harr`; assays are never pooled",
+    ),
     ("family_version", "version of the family definition"),
     ("window_side", "which window of the event the row describes"),
     ("window_nt", "window length in nucleotides"),
@@ -64,13 +68,44 @@ COMMON_COLUMNS: Pairs = (
 )
 
 _ELONGATING = ("elongating_riboseq",)
+INITIATION_ASSAYS = ("initiation_ltm", "initiation_harr")
 
 FAMILIES: Dict[str, FeatureFamily] = {
     f.name: f
     for f in (
         FeatureFamily(
+            name="cif_block_fragment",
+            version=1,
+            aspects=("elongation",),
+            kind="profile_derived",
+            question=(
+                "What compact block evidence is needed to compose exact CIF across "
+                "transcript blocks without retaining full nucleotide vectors?"
+            ),
+            assays=_ELONGATING,
+            windows="The complete elongation block, retaining only edge signal and phase summaries.",
+            measurements=(
+                ("fragment_json", "edge nucleotide signal and per-phase codon summaries"),
+            ),
+            derived=(
+                (
+                    "exact_transcript_cif",
+                    "report-stage CIF after joining complete ranked block fragments in transcript order; not a headline call",
+                ),
+            ),
+            known_confounds=(
+                "incorrect first-block phase",
+                "incomplete feature_event block membership",
+                "coverage-provider offset or strand errors",
+            ),
+            does_not_establish=(
+                "that the feature is translated",
+                "that exact transcript-level CIF has been composed by this row alone",
+            ),
+        ),
+        FeatureFamily(
             name="boundary_window",
-            version=3,
+            version=4,
             aspects=("init", "term"),
             kind="count_derivable",
             question=(
@@ -79,7 +114,7 @@ FAMILIES: Dict[str, FeatureFamily] = {
             ),
             assays=_ELONGATING,
             windows=(
-                "`upstream` and `downstream` of the boundary at 9, 18, 30 and 60 nt, "
+                "`upstream` and `downstream` of the boundary at 6, 9, 18, 30 and 60 nt, "
                 "codon-aligned so index 0 of each window is codon position 1. The start "
                 "boundary is the start codon's first base; the stop boundary is the base "
                 "after the stop codon, so the stop codon is the last codon upstream. "
@@ -88,13 +123,22 @@ FAMILIES: Dict[str, FeatureFamily] = {
                 "ribosome's A-site is on the stop codon). Windows walk across annotated "
                 "introns when a context GTF is given. Version 2: stop windows at the "
                 "A-site (were at whichever site the input supplied). Version 3: "
-                "profile-shape columns."
+                "profile-shape columns. The 6-nt window is descriptive only: it is "
+                "too short for the normal periodicity/uniformity tests."
             ),
             measurements=(
                 ("signal", "total signal in the window"),
                 ("median_codon_signal", "median of per-codon sums (a level robust to spikes)"),
                 ("n_codons", "codons in the window"),
+                (
+                    "n_codons_observable",
+                    "codons with non-zero signal available to assess in a sparse profile",
+                ),
                 ("n_codons_covered", "codons with any signal"),
+                (
+                    "n_codons_frame_testable",
+                    "codons with at least the configured signal floor for frame assessment",
+                ),
                 ("frame_0", "signal on codon position 1 (the candidate's frame)"),
                 ("frame_1", "signal on codon position 2"),
                 ("frame_2", "signal on codon position 3"),
@@ -122,15 +166,22 @@ FAMILIES: Dict[str, FeatureFamily] = {
                     "(upstream + α)) of frame_0 per codon",
                 ),
                 (
+                    "log_candidate_frame_density_change_observable",
+                    "the same candidate-frame density change using observable codons as the "
+                    "denominator; retained separately from the all-codon version",
+                ),
+                (
                     "frame_entropy_bits, best_decoy_fraction, candidate_vs_best_decoy_p",
                     "per window: spread of signal over the three codon positions, the stronger "
                     "alternative position, and the one-sided test that the candidate beats it "
                     "(raw counts only) — `derived.boundary_profile`",
                 ),
                 (
-                    "codon_breadth_candidate_frame, top_codon_fraction, codon_dispersion",
-                    "profile shape per window: codons with candidate-frame signal, share of the "
-                    "top codon(s), variance / mean of codon signal",
+                    "codon_breadth_candidate_frame, codon_breadth_candidate_frame_observable, "
+                    "top_codon_fraction, codon_dispersion",
+                    "profile shape per window: candidate-frame codon breadth over all codons "
+                    "and over observable codons, share of the top codon(s), variance / mean "
+                    "of codon signal",
                 ),
                 (
                     "candidate_frame_persistence",
@@ -334,11 +385,14 @@ FAMILIES: Dict[str, FeatureFamily] = {
                 "Does signal peak on the candidate start or stop codon itself, compared with "
                 "the codons around it?"
             ),
-            assays=_ELONGATING,
+            assays=_ELONGATING + INITIATION_ASSAYS,
             windows=(
                 "the candidate codon and the codons within 9, 18, 30 and 60 nt either side; "
                 "the start codon at the P-site (an initiating ribosome), the stop codon at "
-                "the A-site (a terminating ribosome)"
+                "the A-site (a terminating ribosome). On initiation-enriched assays (LTM, "
+                "HARR) only starts are measured, each assay separately: their rows never "
+                "pool with each other or with elongating rows, and feed no shared "
+                "initiation score (§16.5)"
             ),
             measurements=(
                 ("candidate_codon_signal", "signal on the candidate codon"),
@@ -366,11 +420,18 @@ FAMILIES: Dict[str, FeatureFamily] = {
                 ),
                 ("candidate_is_window_max", "candidate_rank == 1"),
                 ("candidate_codon_frame_0_fraction", "candidate_frame_0 over the codon's signal"),
+                (
+                    "n_groups_with_candidate_peak",
+                    "per start and assay: profile groups where the start codon is the window's "
+                    "highest codon, with informative groups and median enrichment "
+                    "(`derived.initiation_group_consistency`)",
+                ),
             ),
             known_confounds=(
                 "a pause at a nearby codon",
                 "a nearby candidate start or stop",
                 "drug-induced accumulation on start codons",
+                "LTM and HARR also arrest ribosomes at upstream and internal starts",
                 "ligation and sequence bias",
             ),
             does_not_establish=("that initiation or termination happens at this codon",),

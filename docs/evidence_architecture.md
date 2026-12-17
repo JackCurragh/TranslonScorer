@@ -611,7 +611,7 @@ aspect: initiation
 kind: count_derivable          # or profile_derived (§6.3)
 question: Does ribosome density increase across the proposed start boundary?
 assays: [elongating_riboseq]
-windows: {unit: nt, sizes: [9, 18, 30, 60]}
+windows: {unit: nt, sizes: [6, 9, 18, 30, 60]}
 requires: [coverage, raw_count]
 measurements: [upstream_signal, downstream_signal]
 derived: [density_ratio, log_density_change]

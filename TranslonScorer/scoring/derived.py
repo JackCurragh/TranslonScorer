@@ -18,6 +18,7 @@ boundary_density_change  — boundary_window → per-window log density and fram
 readthrough              — boundary_window (stops) → candidate-frame signal persisting past the stop
 dropoff                  — dropoff_window → Chothani drop-off
 site_peak_enrichment     — site_peak → candidate-codon enrichment over the local background
+initiation_group_consistency — site_peak → per start and assay, agreement across profile groups
 """
 
 from __future__ import annotations
@@ -252,10 +253,60 @@ def boundary_profile(boundary_window: pl.DataFrame) -> pl.DataFrame:
         _ratio(pl.col("n_codons_candidate_frame"), pl.col("n_codons")).alias(
             "codon_breadth_candidate_frame"
         ),
+        _ratio(pl.col("n_codons_candidate_frame"), pl.col("n_codons_observable")).alias(
+            "codon_breadth_candidate_frame_observable"
+        ),
         _ratio(pl.col("top_codon_signal"), pl.col("signal")).alias("top_codon_fraction"),
         _ratio(pl.col("top3_codon_signal"), pl.col("signal")).alias("top3_codon_fraction"),
         _ratio(_ratio(pl.col("codon_signal_sumsq"), pl.col("n_codons")) - mean.pow(2), mean).alias(
             "codon_dispersion"
+        ),
+    )
+
+
+def prior_adjusted_frame_composition(
+    boundary_window: pl.DataFrame,
+    prior: tuple[float, float, float],
+    *,
+    pseudocount: float = 1e-6,
+) -> pl.DataFrame:
+    """Add transparent frame-composition comparisons against a declared prior.
+
+    ``prior`` is expected to be in candidate-relative frame order. This does
+    not make a call: it reports the observed composition, prior-relative
+    enrichment, and Jensen-Shannon distance so aggregate/CDS and locus priors
+    can be compared without hiding either one in a composite score.
+    """
+    if len(prior) != 3 or any(x < 0 for x in prior) or sum(prior) <= 0:
+        raise ValueError("prior must contain three non-negative values with positive sum")
+    p = np.asarray(prior, dtype=float)
+    p = p / p.sum()
+    total = pl.col("frame_0") + pl.col("frame_1") + pl.col("frame_2")
+    # Keep the scalar prior visible in the output for provenance/debugging.
+    out = boundary_profile(boundary_window).with_columns(
+        _ratio(pl.col("frame_0"), total).alias("observed_frame0_fraction"),
+        _ratio(pl.col("frame_1"), total).alias("observed_frame1_fraction"),
+        _ratio(pl.col("frame_2"), total).alias("observed_frame2_fraction"),
+        pl.lit(float(p[0])).alias("prior_frame0_fraction"),
+        pl.lit(float(p[1])).alias("prior_frame1_fraction"),
+        pl.lit(float(p[2])).alias("prior_frame2_fraction"),
+    )
+    # JS distance is easiest and clearest in a small row-wise function; this is
+    # a derived review view, not the high-volume scoring loop.
+    def js(row: dict) -> float | None:
+        vals = np.asarray([row.get("frame_0"), row.get("frame_1"), row.get("frame_2")], dtype=float)
+        if not np.isfinite(vals).all() or vals.sum() <= 0:
+            return None
+        q = vals / vals.sum()
+        m = 0.5 * (q + p)
+        return float(0.5 * np.sum(np.where(q > 0, q * np.log2(q / m), 0.0)) + 0.5 * np.sum(p * np.log2(p / m)))
+
+    return out.with_columns(
+        pl.struct(["frame_0", "frame_1", "frame_2"]).map_elements(
+            js, return_dtype=pl.Float64
+        ).alias("frame_composition_js_distance"),
+        (pl.col("observed_frame0_fraction") / (p[0] + pseudocount)).log(2).alias(
+            "frame0_log2_enrichment_vs_prior"
         ),
     )
 
@@ -268,7 +319,14 @@ def boundary_density_change(boundary_window: pl.DataFrame, *, alpha: float = 1.0
     For a start a rise is positive; for a stop a drop is negative (the stored
     ``term_drop`` score is minus this).
     """
-    cols = ["median_codon_signal", "frame_0", "frame_1", "frame_2", "n_codons"]
+    cols = [
+        "median_codon_signal",
+        "frame_0",
+        "frame_1",
+        "frame_2",
+        "n_codons",
+        "n_codons_observable",
+    ]
 
     def side(name: str, tag: str) -> pl.DataFrame:
         return boundary_window.filter(pl.col("window_side") == name).select(
@@ -284,6 +342,11 @@ def boundary_density_change(boundary_window: pl.DataFrame, *, alpha: float = 1.0
     def cand_density(tag: str) -> pl.Expr:
         return _ratio(pl.col(f"{tag}_frame_0"), pl.col(f"{tag}_n_codons")).fill_null(0.0)
 
+    def cand_density_observable(tag: str) -> pl.Expr:
+        return _ratio(
+            pl.col(f"{tag}_frame_0"), pl.col(f"{tag}_n_codons_observable")
+        ).fill_null(0.0)
+
     return (
         both.with_columns(
             (
@@ -297,6 +360,9 @@ def boundary_density_change(boundary_window: pl.DataFrame, *, alpha: float = 1.0
             ((cand_density("down") + alpha) / (cand_density("up") + alpha))
             .log(2)
             .alias("log_candidate_frame_density_change"),
+            ((cand_density_observable("down") + alpha) / (cand_density_observable("up") + alpha))
+            .log(2)
+            .alias("log_candidate_frame_density_change_observable"),
             frac("up").alias("candidate_frame_fraction_upstream"),
             frac("down").alias("candidate_frame_fraction_downstream"),
         )
@@ -375,4 +441,41 @@ def dropoff(dropoff_window: pl.DataFrame) -> pl.DataFrame:
         _ratio(
             pl.col("before_in_frame"), pl.col("before_in_frame") + pl.col("after_in_frame")
         ).alias("dropoff")
+    )
+
+
+def initiation_group_consistency(
+    site_peak: pl.DataFrame, *, window_nt: int = 30, min_window_signal: float = 5.0
+) -> pl.DataFrame:
+    """Per start and assay, across profile groups (§16.6): how many groups
+    measured it at ``window_nt``, how many had at least ``min_window_signal``
+    in the window, in how many the start codon is the window's highest codon,
+    and the median log2 enrichment over the local median. Assays stay apart:
+    one row per (event, assay), never a pooled initiation score."""
+    rows = site_peak_enrichment(
+        site_peak.filter((pl.col("aspect") == "init") & (pl.col("window_nt") == window_nt))
+    )
+    window_signal = pl.col("candidate_codon_signal") + pl.col(
+        "background_mean_codon_signal"
+    ) * pl.col("n_background_codons")
+    informative = window_signal >= min_window_signal
+    return (
+        rows.with_columns(informative.alias("_informative"))
+        .group_by(["event_id", "assay"])
+        .agg(
+            pl.col("group").n_unique().alias("n_groups"),
+            pl.col("_informative").sum().alias("n_informative_groups"),
+            (
+                pl.col("_informative")
+                & pl.col("candidate_is_window_max")
+                & (pl.col("candidate_codon_signal") > 0)
+            )
+            .sum()
+            .alias("n_groups_with_candidate_peak"),
+            pl.col("log2_enrichment_over_median")
+            .filter(pl.col("_informative"))
+            .median()
+            .alias("median_log2_enrichment"),
+        )
+        .sort(["event_id", "assay"])
     )

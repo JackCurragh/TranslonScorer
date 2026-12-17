@@ -23,9 +23,10 @@ across chromosomes.
 from __future__ import annotations
 
 import hashlib
+import json
 from dataclasses import asdict
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple, Union
+from typing import Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import polars as pl
@@ -33,6 +34,9 @@ import polars as pl
 from TranslonScorer.consequential import apply_policy
 from TranslonScorer.events import SpliceContext, build_splice_context, run_extract
 from TranslonScorer.io.store import (
+    ScoreStoreConflict,
+    iter_event_batches,
+    iter_event_partitions,
     list_data_versions,
     persist_measurements,
     persist_profile_groups,
@@ -41,6 +45,7 @@ from TranslonScorer.io.store import (
     read_event_overlap,
     read_events,
     read_feature_event,
+    read_measurements,
     read_scores,
 )
 from TranslonScorer.model import (
@@ -56,7 +61,7 @@ from TranslonScorer.scoring.evidence import (
     METRIC_NAMES,
     unavailable_record,
 )
-from TranslonScorer.scoring.run import DEFAULT_PARAMS, score_events
+from TranslonScorer.scoring.run import DEFAULT_PARAMS, measure_initiation_sites, score_events
 from TranslonScorer.utils.chrom import resolve_chrom
 from TranslonScorer.utils.logging import log_info, log_warning
 
@@ -74,6 +79,7 @@ def extract_events_workflow(
     bed12_path: Optional[str] = None,
     bigbed_path: Optional[str] = None,
     fasta_path: Optional[str] = None,
+    feature_set_dir: Optional[str] = None,
     start_codons: Optional[List[str]] = None,
     stop_codons: Optional[List[str]] = None,
     min_len: int = 0,
@@ -82,22 +88,24 @@ def extract_events_workflow(
     chroms: Optional[List[str]] = None,
     context_gtf: Optional[str] = None,
     context_flank: int = 200,
+    scoring_only: bool = False,
 ) -> dict:
     """Extract deduplicated genomic events from any feature source.
 
     Exactly one source must be given: ``sqlite_path`` (annotation DB),
     ``gtf_path`` (GTF/GFF, scoring ``feature_type``), ``bed12_path``,
-    ``bigbed_path``, or ``fasta_path`` (de-novo ORF finding). Writes events/,
+    ``bigbed_path``, ``fasta_path`` (de-novo ORF finding), or ``feature_set_dir``
+    (canonical ``translons.parquet`` + ``blocks.parquet``). Writes events/,
     feature_event/, event_overlap/ Parquet trees under ``out_dir``.
     """
     from TranslonScorer.events import write_events
     from TranslonScorer.io import feature_sources as fs
 
-    sources = [sqlite_path, gtf_path, bed12_path, bigbed_path, fasta_path]
+    sources = [sqlite_path, gtf_path, bed12_path, bigbed_path, fasta_path, feature_set_dir]
     if sum(s is not None for s in sources) != 1:
         raise ValueError(
             "provide exactly one feature source: sqlite_path | gtf_path | "
-            "bed12_path | bigbed_path | fasta_path"
+            "bed12_path | bigbed_path | fasta_path | feature_set_dir"
         )
 
     # sqlite keeps its streaming per-chrom reader (the 8.85M-translon scale).
@@ -120,6 +128,8 @@ def extract_events_workflow(
             min_len=min_len,
             max_len=max_len,
         )
+    elif feature_set_dir is not None:
+        blocks, translons = fs.from_feature_set(feature_set_dir)
     else:
         raise ValueError(
             "extract_events_workflow: provide exactly one feature source "
@@ -133,6 +143,7 @@ def extract_events_workflow(
         chroms=chroms,
         context_gtf=context_gtf,
         context_flank=context_flank,
+        scoring_only=scoring_only,
     )
 
 
@@ -142,7 +153,7 @@ def extract_events_workflow(
 
 
 # Flank pad (nt) around each event when fetching coverage. The init/term
-# scorers read at most ±60 nt (flanks 9/18/30/60); 128 covers that plus the
+# scorers read at most ±60 nt (review flanks 6/9/18/30/60); 128 covers that plus the
 # P/A-site offset with margin, so scores are identical to a whole-chromosome
 # fetch while pulling only reads near events.
 _EVENT_FLANK_PAD = 128
@@ -269,9 +280,18 @@ def _map_track_for_chrom(map_provider, ev_chrom: pl.DataFrame) -> Dict[int, dict
     return out
 
 
-def _provider_chromosomes(provider) -> Optional[set]:
-    """The contigs a provider carries, or None if it does not say (duck-typed
-    test doubles), in which case no chromosome is treated as missing."""
+def _provider_chromosomes(provider, strand: Optional[int] = None) -> Optional[set]:
+    """The contigs a provider carries, optionally for one strand.
+
+    Providers with asymmetric stranded inputs can expose
+    ``chromosomes_for_strand`` so a missing forward/reverse track is recorded
+    as unavailable for only that strand.  Legacy providers retain the union
+    ``chromosomes()`` behaviour.
+    """
+    if strand is not None:
+        by_strand = getattr(provider, "chromosomes_for_strand", None)
+        if callable(by_strand):
+            return set(by_strand(strand))
     fn = getattr(provider, "chromosomes", None)
     return set(fn()) if callable(fn) else None
 
@@ -320,6 +340,7 @@ def _unavailable_measurements(
             "aspect": typ,
             "feature_family": _PRIMARY_FAMILY[typ],
             "family_version": FAMILIES[_PRIMARY_FAMILY[typ]].version,
+            "assay": "elongating_riboseq",
             "measurable": False,
             "testability_reason": reason,
         }
@@ -329,12 +350,27 @@ def _unavailable_measurements(
 
 
 def _mark_unmeasurable(scored: pl.DataFrame, aspect: str, reason: str) -> pl.DataFrame:
-    """Record ``reason`` on every ``aspect`` row the provider could not measure."""
+    """Mark provider-unavailable rows without manufacturing negative evidence.
+
+    A coverage-only provider can still run the common scorer for all event
+    types, but it cannot produce a junction measurement without read-level
+    CIGARs.  The event scorer therefore emits the ordinary zero-valued
+    junction payload first and this helper converts only the affected aspect
+    to the unavailable contract: ``metric`` is null and the reason is
+    explicit.  A present contig with zero coverage never reaches this helper
+    and remains a measured zero.
+    """
     return scored.with_columns(
-        pl.when((pl.col("aspect") == aspect) & pl.col("unavailable_reason").is_null())
-        .then(pl.lit(reason))
-        .otherwise(pl.col("unavailable_reason"))
-        .alias("unavailable_reason")
+        [
+            pl.when((pl.col("aspect") == aspect) & pl.col("unavailable_reason").is_null())
+            .then(pl.lit(reason))
+            .otherwise(pl.col("unavailable_reason"))
+            .alias("unavailable_reason"),
+            pl.when(pl.col("aspect") == aspect)
+            .then(None)
+            .otherwise(pl.col("metric"))
+            .alias("metric"),
+        ]
     )
 
 
@@ -371,6 +407,7 @@ def _preflight_registration(
     mode: str,
     store_dir: str,
     data_version: str,
+    reference_blocks: Optional[pl.DataFrame] = None,
 ) -> Optional[dict]:
     """Frame-registration pre-flight (coverage/registration.py) before scoring.
 
@@ -399,6 +436,8 @@ def _preflight_registration(
 
     if calibration_gtf:
         blocks, reference = reference_blocks_from_gtf(calibration_gtf), "annotated_cds"
+    elif reference_blocks is not None:
+        blocks, reference = reference_blocks, "candidate_events"
     else:
         blocks, reference = reference_blocks_from_events(events), "candidate_events"
     result = check_registration(provider, blocks, site=site, reference=reference)
@@ -428,14 +467,43 @@ def _preflight_registration(
     return result
 
 
+def _competition_status(events_dir: str) -> dict:
+    """Describe event-overlap input without loading the relationship table.
+
+    This is provenance, not orchestration state. It makes an absent or
+    malformed competition source visible in the run record while keeping the
+    scoring path bounded and cheap.
+    """
+    root = Path(events_dir) / "event_overlap"
+    paths = sorted(root.glob("*.parquet")) if root.is_dir() else []
+    if not paths:
+        return {"status": "unavailable", "reason": "event_overlap_missing"}
+    required = {"event_id", "other_event_id", "overlap_start", "overlap_end"}
+    try:
+        schema = pl.scan_parquet(paths).collect_schema()
+        missing = sorted(required - set(schema.names()))
+        if missing:
+            return {"status": "invalid", "reason": "missing_columns", "columns": missing}
+        n_rows = int(pl.scan_parquet(paths).select(pl.len()).collect().item())
+    except Exception as exc:
+        return {"status": "invalid", "reason": "unreadable", "detail": str(exc)}
+    if n_rows == 0:
+        return {"status": "empty_valid", "n_rows": 0, "partitions": len(paths)}
+    return {"status": "present", "n_rows": n_rows, "partitions": len(paths)}
+
+
 def _run_manifest(
     provider,
-    events: pl.DataFrame,
+    events: Optional[pl.DataFrame],
     *,
     site: str,
     params: MeasurementParams,
     annotation_version: str,
     data_version: str,
+    initiation_sources: Optional[dict] = None,
+    competition_status: Optional[dict] = None,
+    event_set: Optional[str] = None,
+    n_events: Optional[int] = None,
 ) -> Tuple[str, dict]:
     """(run_id, manifest) for one scoring run — see alignments.provenance.ScoreRunKey."""
     from TranslonScorer import __version__
@@ -444,20 +512,34 @@ def _run_manifest(
     describe = getattr(provider, "describe", None)
     coverage = describe() if callable(describe) else {"provider": type(provider).__name__}
     measurement_params = asdict(params)
-    ids = (
-        np.sort(events["event_id"].cast(pl.UInt64).to_numpy())
-        if events.height
-        else np.zeros(0, dtype=np.uint64)
-    )
+    if event_set is None:
+        if events is None:
+            raise ValueError("events or event_set is required for a score run manifest")
+        ids = (
+            np.sort(events["event_id"].cast(pl.UInt64).to_numpy())
+            if events.height
+            else np.zeros(0, dtype=np.uint64)
+        )
+        event_set = hashlib.sha256(ids.tobytes()).hexdigest()[:12]
+    if n_events is None:
+        n_events = events.height if events is not None else 0
     key = ScoreRunKey(
         software_version=__version__,
         method_version=params.version,
         measurement_params=fingerprint_payload(measurement_params),
-        event_set=hashlib.sha256(ids.tobytes()).hexdigest()[:12],
+        event_set=event_set,
         coverage_source=fingerprint_payload(coverage),
         site=site,
         annotation_version=annotation_version,
         data_version=data_version,
+        initiation_sources=fingerprint_payload(initiation_sources) if initiation_sources else "",
+    )
+    competition = competition_status or {"status": "not_checked"}
+    competition_state = competition.get("status")
+    scientific_status = (
+        "complete_with_warnings"
+        if competition_state in {"unavailable", "invalid"}
+        else "complete"
     )
     run_id = key.fingerprint()
     manifest = {
@@ -465,7 +547,17 @@ def _run_manifest(
         "key": key.as_dict(),
         "measurement_params": measurement_params,
         "coverage_source": coverage,
-        "n_events": events.height,
+        "initiation_sources": initiation_sources or {},
+        "competition": competition,
+        # This is scientific completeness, not a workflow lifecycle state.
+        # Nextflow still owns task success/failure and resume semantics.
+        "scientific_status": scientific_status,
+        "warnings": (
+            [f"competition_{competition_state}"]
+            if competition_state in {"unavailable", "invalid"}
+            else []
+        ),
+        "n_events": n_events,
     }
     return run_id, manifest
 
@@ -481,6 +573,8 @@ def _persist_with_provenance(
     annotation_version: str,
     data_version: str,
     measurements: Optional[List[dict]] = None,
+    initiation_sources: Optional[dict] = None,
+    competition_status: Optional[dict] = None,
 ) -> str:
     """Persist scores stamped with their run_id, and the run manifest beside them."""
     run_id, manifest = _run_manifest(
@@ -490,6 +584,8 @@ def _persist_with_provenance(
         params=params,
         annotation_version=annotation_version,
         data_version=data_version,
+        initiation_sources=initiation_sources,
+        competition_status=competition_status,
     )
     written = persist_scores(
         scored,
@@ -646,9 +742,211 @@ def _score_cluster_groups(
                         "sample_count": len(g["samples"]),
                         "total_raw_reads": g["total_raw_reads"],
                         "clustering_id": clustering_id,
+                        "assay": "elongating_riboseq",
                     }
                 )
     return parts
+
+
+# ---------------------------------------------------------------------------
+# Initiation-enriched assays (LTM, HARR)
+# ---------------------------------------------------------------------------
+
+INITIATION_ASSAYS = ("initiation_ltm", "initiation_harr")
+
+
+def _initiation_cluster_rows(
+    provider,
+    ev_chrom: pl.DataFrame,
+    regions: List[Region],
+    *,
+    assay: str,
+    site: str,
+    splice_context: Optional[SpliceContext],
+    feature_event: Optional[pl.DataFrame],
+    cluster_params,
+    group_sink: Optional[List[dict]],
+) -> List[dict]:
+    """``site_peak`` rows for one chromosome's starts on each accepted cluster of
+    an initiation assay's runs (clustered on that assay's own profiles, scored
+    on the raw sum of each cluster's members; docs/evidence_architecture.md §25)."""
+    from TranslonScorer.alignments.provenance import fingerprint_payload
+    from TranslonScorer.coverage.profile_groups import cluster_locus, group_id, loci_for_events
+
+    try:
+        per_sample = provider.coverage(regions, site=site, by_sample=True)
+    except TypeError:
+        log_warning(f"{assay}: provider cannot report per-sample coverage; clusters skipped")
+        return []
+    sample_col = next((c for c in ("sample_id", "sample_name") if c in per_sample.columns), None)
+    if sample_col is None or per_sample.is_empty():
+        return []
+    per_sample = per_sample.rename({sample_col: "sample"})
+    has_strand = "strand" in per_sample.columns
+    unit = getattr(provider, "signal_unit", "raw_count")
+    rows: List[dict] = []
+    loci = loci_for_events(ev_chrom, feature_event)
+    for (locus_id,), locus_events in loci.group_by(["locus_id"], maintain_order=True):
+        first = locus_events.row(0, named=True)
+        lo, hi = first["start"] - _EVENT_FLANK_PAD, first["end"] + _EVENT_FLANK_PAD
+        cov = per_sample.filter((pl.col("pos") >= lo) & (pl.col("pos") < hi))
+        if has_strand:
+            cov = cov.filter(pl.col("strand") == first["strand"])
+        groups = cluster_locus(cov.select(["sample", "pos", "count"]), cluster_params)
+        if not groups:
+            continue
+        ev_locus = ev_chrom.filter(pl.col("event_id").is_in(locus_events["event_id"].implode()))
+        clustering_id = fingerprint_payload(
+            {
+                "params": asdict(cluster_params),
+                "samples": sorted(set(cov["sample"].cast(pl.Utf8))),
+                "assay": assay,
+            }
+        )
+        for g in groups:
+            gid = group_id(str(locus_id), g["cluster_id"])
+            rows += measure_initiation_sites(
+                ev_locus,
+                g["profile"],
+                assay=assay,
+                group=gid,
+                tier="cluster",
+                coverage_site=site,
+                splice_context=splice_context,
+                signal_unit=unit,
+            )
+            if group_sink is not None:
+                group_sink.append(
+                    {
+                        "group_id": gid,
+                        "locus_id": str(locus_id),
+                        "chrom": first["chrom"],
+                        "strand": first["strand"],
+                        "start": first["start"],
+                        "end": first["end"],
+                        "cluster_id": g["cluster_id"],
+                        "samples": g["samples"],
+                        "sample_count": len(g["samples"]),
+                        "total_raw_reads": g["total_raw_reads"],
+                        "clustering_id": clustering_id,
+                        "assay": assay,
+                    }
+                )
+    return rows
+
+
+def _measure_initiation_assay(
+    events: pl.DataFrame,
+    provider,
+    *,
+    assay: str,
+    site: str = "P",
+    splice_context: Optional[SpliceContext] = None,
+    cluster_profiles: bool = False,
+    feature_event: Optional[pl.DataFrame] = None,
+    cluster_params=None,
+    group_sink: Optional[List[dict]] = None,
+) -> List[dict]:
+    """``site_peak`` rows for every start on one initiation-enriched assay:
+    the aggregate of its runs, and each accepted cluster of them when
+    ``cluster_profiles``. A start on a chromosome the input lacks gets a
+    not-measurable row with its reason, never silence (§4.6)."""
+    from TranslonScorer.coverage.profile_groups import ClusterParams
+    from TranslonScorer.scoring.registry import FAMILIES
+
+    if assay not in INITIATION_ASSAYS:
+        raise ValueError(f"initiation assay must be one of {INITIATION_ASSAYS}, got {assay!r}")
+    starts = events.filter(pl.col("type") == "init")
+    available = _provider_chromosomes(provider)
+    unit = getattr(provider, "signal_unit", "raw_count")
+    rows: List[dict] = []
+    for chrom in starts["chrom"].unique().sort().to_list():
+        ev_chrom = starts.filter(pl.col("chrom") == chrom)
+        if available is not None and resolve_chrom(str(chrom), available) is None:
+            log_warning(
+                f"{assay}: {ev_chrom.height} start(s) on chromosome {chrom!r} recorded as "
+                f"chromosome_not_found"
+            )
+            rows += [
+                {
+                    "event_id": int(eid),
+                    "group": "aggregate",
+                    "tier": "aggregate",
+                    "aspect": "init",
+                    "assay": assay,
+                    "feature_family": "site_peak",
+                    "family_version": FAMILIES["site_peak"].version,
+                    "site": "P",
+                    "signal_unit": unit,
+                    "measurable": False,
+                    "testability_reason": "chromosome_not_found",
+                }
+                for eid in ev_chrom["event_id"].to_list()
+            ]
+            continue
+        regions = _merge_event_regions(
+            str(chrom), ev_chrom["start"].to_list(), ev_chrom["end"].to_list()
+        )
+        cov_df = provider.coverage(regions, site=site)
+        has_strand = "strand" in cov_df.columns
+        for strand_val in (1, -1):
+            ev_s = ev_chrom.filter(pl.col("strand") == strand_val)
+            if ev_s.is_empty():
+                continue
+            cov_s = (cov_df.filter(pl.col("strand") == strand_val) if has_strand else cov_df).select(
+                ["pos", "count"]
+            )
+            cov_s = cov_s.group_by("pos").agg(pl.col("count").sum()).sort("pos")
+            rows += measure_initiation_sites(
+                ev_s,
+                cov_s,
+                assay=assay,
+                coverage_site=site,
+                splice_context=splice_context,
+                signal_unit=unit,
+            )
+        if cluster_profiles:
+            rows += _initiation_cluster_rows(
+                provider,
+                ev_chrom,
+                regions,
+                assay=assay,
+                site=site,
+                splice_context=splice_context,
+                feature_event=feature_event,
+                cluster_params=cluster_params or ClusterParams(),
+                group_sink=group_sink,
+            )
+    return rows
+
+
+def _initiation_provenance(providers: Dict[str, object], site: str, store_dir: str, data_version: str):
+    """Record every initiation-assay input as provenance and return the
+    sources for the run manifest. Frame registration does not apply: these
+    assays enrich start codons and carry little elongation periodicity."""
+    sources = {}
+    for assay, prov in providers.items():
+        describe = getattr(prov, "describe", None)
+        sources[assay] = describe() if callable(describe) else {"provider": type(prov).__name__}
+        report = getattr(prov, "offset_report", None)
+        if callable(report):
+            persist_provenance(
+                store_dir, data_version=data_version, name=f"offsets-{assay}", payload=report()
+            )
+    persist_provenance(
+        store_dir,
+        data_version=data_version,
+        name="initiation_assays",
+        payload={
+            assay: {
+                "coverage_source": src,
+                "site": site,
+                "registration": "not_applicable_initiation_assay",
+            }
+            for assay, src in sources.items()
+        },
+    )
+    return sources
 
 
 def _score_events_over_provider(
@@ -667,6 +965,8 @@ def _score_events_over_provider(
     cluster_params=None,
     group_sink: Optional[List[dict]] = None,
     measurement_sink: Optional[List[dict]] = None,
+    progress_callback: Optional[Callable[[int, int], None]] = None,
+    chrom_filter: Optional[str] = None,
 ) -> pl.DataFrame:
     """Score every event by querying ``provider`` per chromosome.
 
@@ -704,7 +1004,10 @@ def _score_events_over_provider(
     # no reads near the events is scored (zero reads is a measurement).
     available = _provider_chromosomes(provider)
     parts: List[pl.DataFrame] = []
-    for chrom in events["chrom"].unique().sort().to_list():
+    if chrom_filter is not None:
+        events = events.filter(pl.col("chrom") == chrom_filter)
+    chroms = events["chrom"].unique().sort().to_list()
+    for completed, chrom in enumerate(chroms, start=1):
         ev_chrom = events.filter(pl.col("chrom") == chrom)
         if available is not None and resolve_chrom(str(chrom), available) is None:
             log_warning(
@@ -722,6 +1025,8 @@ def _score_events_over_provider(
                         ev_chrom, "chromosome_not_found", group=group, tier=tier
                     )
                 )
+            if progress_callback is not None:
+                progress_callback(completed, len(chroms))
             continue
         regions = _merge_event_regions(
             str(chrom),
@@ -739,6 +1044,30 @@ def _score_events_over_provider(
         for strand_val in (1, -1):
             ev_s = ev_chrom.filter(pl.col("strand") == strand_val)
             if ev_s.is_empty():
+                continue
+            available_for_strand = (
+                _provider_chromosomes(provider, strand_val) if has_strand else available
+            )
+            if (
+                available_for_strand is not None
+                and resolve_chrom(str(chrom), available_for_strand) is None
+            ):
+                log_warning(
+                    f"{ev_s.height} event(s) on chromosome {chrom!r}, strand {strand_val}, "
+                    "recorded as chromosome_not_found: the strand-specific coverage "
+                    "source has no equivalent contig"
+                )
+                parts.append(
+                    _unavailable_rows(
+                        ev_s, "chromosome_not_found", group=group, tier=tier, params=params
+                    )
+                )
+                if measurement_sink is not None:
+                    measurement_sink.extend(
+                        _unavailable_measurements(
+                            ev_s, "chromosome_not_found", group=group, tier=tier
+                        )
+                    )
                 continue
             cov_s = (
                 cov_df.filter(pl.col("strand") == strand_val) if has_strand else cov_df
@@ -783,6 +1112,8 @@ def _score_events_over_provider(
                     measurement_sink=measurement_sink,
                 )
             )
+        if progress_callback is not None:
+            progress_callback(completed, len(chroms))
 
     if not parts:
         from TranslonScorer.scoring.evidence import _RECORD_SCHEMA
@@ -814,6 +1145,9 @@ def score_matrix_workflow(
     calibration_gtf: Optional[str] = None,
     registration: str = "enforce",
     cluster_profiles: bool = False,
+    progress_callback: Optional[Callable[[int, int], None]] = None,
+    streaming: bool = True,
+    batch_rows: Optional[int] = None,
 ) -> str:
     """Score events against the sparse annotation-scale matrix; persist results.
 
@@ -845,8 +1179,21 @@ def score_matrix_workflow(
     from TranslonScorer.matrix.provider import MatrixProvider
 
     site = "P"  # the index places P-sites; each aspect derives its own site
-    events = read_events(events_dir)
-    overlaps_df = _overlaps_df_for_scoring(events_dir, events)
+    if batch_rows is not None and batch_rows <= 0:
+        raise ValueError("batch_rows must be a positive integer")
+    use_streaming = streaming and any((Path(events_dir) / "events").glob("*.parquet"))
+    if use_streaming:
+        event_set, n_events, _n_junctions, reference_blocks = _event_store_stream_metadata(
+            events_dir
+        )
+        events = None
+    else:
+        event_set = None
+        n_events = None
+        reference_blocks = None
+        events = read_events(events_dir)
+    overlaps_df = _overlaps_df_for_scoring(events_dir, events) if events is not None else None
+    competition_status = _competition_status(events_dir)
     provider = MatrixProvider(
         partition_dirs,
         psite_index_dir=psite_index_dir,
@@ -859,13 +1206,36 @@ def score_matrix_workflow(
     measurement_sink: List[dict] = []
     _preflight_registration(
         provider,
-        events,
+        events if events is not None else pl.DataFrame(),
         site=site,
         calibration_gtf=calibration_gtf,
         mode=registration,
         store_dir=store_dir,
         data_version=data_version,
+        reference_blocks=reference_blocks if use_streaming and not calibration_gtf else None,
     )
+    if use_streaming:
+        assert event_set is not None and n_events is not None
+        return _score_event_store_streaming(
+            events_dir,
+            provider,
+            store_dir,
+            event_set=event_set,
+            n_events=n_events,
+            site=site,
+            group=group,
+            tier=tier,
+            params=params,
+            annotation_version=annotation_version,
+            data_version=data_version,
+            context_gtf=context_gtf,
+            map_provider=map_provider,
+            cluster_profiles=cluster_profiles,
+            batch_rows=batch_rows,
+            progress_callback=progress_callback,
+            competition_status=competition_status,
+        )
+    assert events is not None
     scored = _score_events_over_provider(
         events,
         provider,
@@ -880,6 +1250,7 @@ def score_matrix_workflow(
         feature_event=read_feature_event(events_dir) if cluster_profiles else None,
         group_sink=group_sink,
         measurement_sink=measurement_sink,
+        progress_callback=progress_callback,
     )
     persist_profile_groups(store_dir, data_version=data_version, groups=group_sink)
     return _persist_with_provenance(
@@ -892,6 +1263,7 @@ def score_matrix_workflow(
         params=params,
         annotation_version=annotation_version,
         data_version=data_version,
+        competition_status=competition_status,
     )
 
 
@@ -902,10 +1274,11 @@ def score_matrix_workflow(
 
 def _offset_calibration_inputs(
     offsets: OffsetParams,
-    events: pl.DataFrame,
+    events: Optional[pl.DataFrame],
     *,
     calibration_gtf: Optional[str],
     transcriptome: bool,
+    reference_blocks: Optional[pl.DataFrame] = None,
 ):
     """(start_codons, calibration_blocks) for BamSetProvider's calibration.
 
@@ -925,6 +1298,10 @@ def _offset_calibration_inputs(
     )
 
     if not calibration_gtf:
+        if reference_blocks is not None:
+            return None, reference_blocks
+        if events is None:
+            raise ValueError("events or reference_blocks is required for BAM offset calibration")
         return None, reference_blocks_from_events(events)
     starts = None
     if offsets.method == "metagene":
@@ -975,6 +1352,10 @@ def score_bams_workflow(
     calibration_gtf: Optional[str] = None,
     registration: str = "enforce",
     cluster_profiles: bool = False,
+    initiation_bams: Optional[Dict[str, Sequence[Union[str, Path]]]] = None,
+    progress_callback: Optional[Callable[[int, int], None]] = None,
+    streaming: bool = True,
+    batch_rows: Optional[int] = None,
 ) -> str:
     """Score events against a set of genome- (or transcriptome-) aligned BAMs.
 
@@ -999,15 +1380,42 @@ def score_bams_workflow(
     are written to the store as provenance (``offsets.json``).
 
     ``mappability_bigwig`` — see score_matrix_workflow.
+
+    ``initiation_bams``: ``{assay: [bam, ...]}`` for initiation-enriched runs
+    (``initiation_ltm``, ``initiation_harr``), measured at every start with the
+    ``site_peak`` family and stamped with their assay (§16.5). Their offsets
+    come from reads on the annotated start codons of ``calibration_gtf`` with
+    no per-length frame QC (these assays carry little elongation periodicity),
+    and are written as ``offsets-<assay>.json``.
     """
     from TranslonScorer.coverage.bam import BamSetProvider
     from TranslonScorer.coverage.bigwig import BigwigSetProvider
 
     site = "P"  # offsets place P-sites; each aspect derives its own site
-    events = read_events(events_dir)
-    overlaps_df = _overlaps_df_for_scoring(events_dir, events)
+    if batch_rows is not None and batch_rows <= 0:
+        raise ValueError("batch_rows must be a positive integer")
+    use_streaming = (
+        streaming
+        and any((Path(events_dir) / "events").glob("*.parquet"))
+    )
+    if use_streaming:
+        event_set, n_events, _n_junctions, reference_blocks = _event_store_stream_metadata(
+            events_dir
+        )
+        events = None
+    else:
+        event_set = None
+        n_events = None
+        reference_blocks = None
+        events = read_events(events_dir)
+    overlaps_df = _overlaps_df_for_scoring(events_dir, events) if events is not None else None
+    competition_status = _competition_status(events_dir)
     start_codons, calibration_blocks = _offset_calibration_inputs(
-        offsets, events, calibration_gtf=calibration_gtf, transcriptome=transcriptome
+        offsets,
+        events,
+        calibration_gtf=calibration_gtf,
+        transcriptome=transcriptome,
+        reference_blocks=reference_blocks if use_streaming else None,
     )
     provider = BamSetProvider(
         list(bams),
@@ -1024,15 +1432,61 @@ def score_bams_workflow(
     map_provider = BigwigSetProvider([mappability_bigwig]) if mappability_bigwig else None
     group_sink: List[dict] = []
     measurement_sink: List[dict] = []
+    initiation_providers: Dict[str, object] = {}
+    for assay, assay_bams in (initiation_bams or {}).items():
+        if offsets.method == "metagene" and not (start_codons and calibration_gtf):
+            raise ValueError(
+                f"{assay} BAMs are calibrated on annotated start codons: pass calibration_gtf "
+                f"(or file/global offsets)"
+            )
+        initiation_providers[assay] = BamSetProvider(
+            list(assay_bams),
+            offsets=offsets,
+            multimap=multimap,
+            transcriptome=transcriptome,
+            exon_df=exon_df,
+            start_codons=start_codons,
+            calibration_blocks=None,
+        )
+    initiation_sources = (
+        _initiation_provenance(initiation_providers, site, store_dir, data_version)
+        if initiation_providers
+        else None
+    )
     _preflight_registration(
         provider,
-        events,
+        events if events is not None else pl.DataFrame(),
         site=site,
         calibration_gtf=calibration_gtf,
         mode=registration,
         store_dir=store_dir,
         data_version=data_version,
+        reference_blocks=reference_blocks if use_streaming and not calibration_gtf else None,
     )
+    if use_streaming:
+        assert event_set is not None and n_events is not None
+        return _score_event_store_streaming(
+            events_dir,
+            provider,
+            store_dir,
+            event_set=event_set,
+            n_events=n_events,
+            site=site,
+            group=group,
+            tier=tier,
+            params=params,
+            annotation_version=annotation_version,
+            data_version=data_version,
+            context_gtf=context_gtf,
+            map_provider=map_provider,
+            cluster_profiles=cluster_profiles,
+            batch_rows=batch_rows,
+            progress_callback=progress_callback,
+            initiation_providers=initiation_providers,
+            initiation_sources=initiation_sources,
+            competition_status=competition_status,
+        )
+    assert events is not None
     scored = _score_events_over_provider(
         events,
         provider,
@@ -1047,7 +1501,21 @@ def score_bams_workflow(
         feature_event=read_feature_event(events_dir) if cluster_profiles else None,
         group_sink=group_sink,
         measurement_sink=measurement_sink,
+        progress_callback=progress_callback,
     )
+    for assay, initiation_provider in initiation_providers.items():
+        measurement_sink.extend(
+            _measure_initiation_assay(
+                events,
+                initiation_provider,
+                assay=assay,
+                site=site,
+                splice_context=splice_context,
+                cluster_profiles=cluster_profiles,
+                feature_event=read_feature_event(events_dir) if cluster_profiles else None,
+                group_sink=group_sink,
+            )
+        )
     persist_profile_groups(store_dir, data_version=data_version, groups=group_sink)
     return _persist_with_provenance(
         scored,
@@ -1059,6 +1527,8 @@ def score_bams_workflow(
         params=params,
         annotation_version=annotation_version,
         data_version=data_version,
+        initiation_sources=initiation_sources,
+        competition_status=competition_status,
     )
 
 
@@ -1090,6 +1560,320 @@ def _warn_bigwig_cannot_score_junctions(events: pl.DataFrame) -> int:
     return n_junction
 
 
+def _event_store_stream_metadata(
+    events_dir: str,
+) -> Tuple[str, int, int, pl.DataFrame]:
+    """Return event identity/counts and bounded registration references.
+
+    The event-set fingerprint is deliberately computed partition by partition.
+    Earlier code concatenated and globally sorted every event ID, which made the
+    metadata pass itself scale linearly in peak memory for very large stores.
+    Partition names and sorted per-partition IDs provide a deterministic,
+    bounded-memory fingerprint for the persisted event store.
+    """
+    event_set_hash = hashlib.sha256()
+    n_events = 0
+    n_junctions = 0
+    reference_parts: List[pl.DataFrame] = []
+    for _chrom, part in iter_event_partitions(events_dir, "events"):
+        n_events += part.height
+        if "type" in part.columns:
+            n_junctions += int((part["type"] == "junction").sum())
+        if part.height:
+            part_ids = np.sort(part["event_id"].cast(pl.UInt64).to_numpy())
+            name_bytes = _chrom.encode("utf-8")
+            event_set_hash.update(len(name_bytes).to_bytes(4, "big"))
+            event_set_hash.update(name_bytes)
+            event_set_hash.update(part_ids.size.to_bytes(8, "big"))
+            event_set_hash.update(part_ids.tobytes())
+        if "type" in part.columns:
+            candidate = (
+                part.filter(pl.col("type") == "elongation")
+                .select(["chrom", "start", "end", "strand", "phase"])
+                .with_columns((pl.col("end") - pl.col("start")).alias("_len"))
+                .sort("_len", descending=True)
+                .head(2000)
+                .drop("_len")
+            )
+            if not candidate.is_empty():
+                reference_parts.append(candidate)
+    references = (
+        pl.concat(reference_parts).with_columns(
+            (pl.col("end") - pl.col("start")).alias("_len")
+        )
+        .sort("_len", descending=True)
+        .head(2000)
+        .drop("_len")
+        if reference_parts
+        else pl.DataFrame(
+            schema={
+                "chrom": pl.Utf8,
+                "start": pl.Int64,
+                "end": pl.Int64,
+                "strand": pl.Int64,
+                "phase": pl.Int64,
+            }
+        )
+    )
+    return event_set_hash.hexdigest()[:12], n_events, n_junctions, references
+
+
+def _event_store_partition(events_dir: str, subdir: str, chrom: str) -> pl.DataFrame:
+    """Read one event-store partition, returning an empty frame when absent."""
+    for name, part in iter_event_partitions(events_dir, subdir):
+        if name == chrom:
+            return part
+    return pl.DataFrame()
+
+
+def _event_store_partition_filtered(
+    events_dir: str, subdir: str, chrom: str, event_ids: Sequence[int]
+) -> pl.DataFrame:
+    """Read only rows for one score batch from a relationship partition."""
+    root = Path(events_dir) / subdir / f"{chrom}.parquet"
+    if not root.is_file() or not event_ids:
+        return pl.DataFrame()
+    # Older event stores written by Polars used Int128 event IDs.  Comparing
+    # that physical type directly with the UInt64 batch IDs triggers a panic in
+    # the lazy Parquet statistics reader.  Cast the key columns inside the
+    # lazy plan before applying the predicate; this keeps the legacy path
+    # bounded instead of materialising a whole relationship partition.
+    schema = pl.read_parquet_schema(root)
+    if schema.get("event_id") == pl.Int128:
+        return (
+            pl.scan_parquet(root, use_statistics=False)
+            .with_columns(
+                pl.col("event_id").cast(pl.UInt64).alias("event_id"),
+                pl.col("other_event_id").cast(pl.UInt64).alias("other_event_id"),
+            )
+            .filter(pl.col("event_id").is_in(list(event_ids)))
+            .collect()
+        )
+    return (
+        pl.scan_parquet(root)
+        .filter(pl.col("event_id").is_in(list(event_ids)))
+        .collect()
+    )
+
+
+def _overlaps_for_event_partition(
+    events_dir: str, events: pl.DataFrame, chrom: str
+) -> Optional[pl.DataFrame]:
+    overlap = _event_store_partition(events_dir, "event_overlap", chrom)
+    if overlap.is_empty():
+        return None
+    phase_map = events.select(["event_id", "phase"]).rename({"phase": "comp_phase"})
+    return overlap.join(phase_map, left_on="other_event_id", right_on="event_id", how="inner")
+
+
+def _overlaps_for_event_batch(
+    events_dir: str, events: pl.DataFrame, partition_name: str
+) -> Optional[pl.DataFrame]:
+    """Load only overlap rows whose primary event is in the active batch."""
+    if events.is_empty():
+        return None
+    overlap = _event_store_partition_filtered(
+        events_dir, "event_overlap", partition_name, events["event_id"].to_list()
+    )
+    if overlap.is_empty():
+        return None
+    phase_map = events.select(["event_id", "phase"]).rename({"phase": "comp_phase"})
+    return overlap.join(phase_map, left_on="other_event_id", right_on="event_id", how="inner")
+
+
+def _discard_uncommitted_shard(store_dir: str, data_version: str, shard: str) -> None:
+    """Remove only artifacts for a shard that was not checkpoint-committed.
+
+    Score, measurement, and profile-group files are published independently,
+    so a process can stop between those publishes and the checkpoint write.
+    Resume is allowed to recompute that exact shard; no other shard is touched.
+    """
+    root = Path(store_dir) / f"data_version={data_version}"
+    paths = list(root.glob(f"tier=*/{shard}.parquet"))
+    paths.extend(root.glob(f"measurements/family=*/{shard}.parquet"))
+    paths.extend(root.glob(f"profile_groups/{shard}.parquet"))
+    for path in paths:
+        path.unlink(missing_ok=True)
+
+
+def _checkpoint_shard_is_published(
+    store_dir: str,
+    data_version: str,
+    shard: str,
+    run_id: str,
+    expected_artifacts: Optional[Sequence[str]] = None,
+) -> bool:
+    """Verify every published artifact behind a checkpoint before skipping it."""
+    root = Path(store_dir) / f"data_version={data_version}"
+    if expected_artifacts is None:
+        paths = list(root.glob(f"tier=*/{shard}.parquet"))
+    else:
+        paths = [root / relative for relative in expected_artifacts]
+    if not paths:
+        return False
+    try:
+        for path in paths:
+            if not path.is_file():
+                return False
+            frame = pl.read_parquet(path)
+            if frame.is_empty():
+                return False
+            if "run_id" in frame.columns:
+                if frame["run_id"].null_count():
+                    return False
+                if frame["run_id"].n_unique() != 1 or str(frame["run_id"][0]) != run_id:
+                    return False
+            if "data_version" in frame.columns and (
+                frame["data_version"].n_unique() != 1
+                or str(frame["data_version"][0]) != data_version
+            ):
+                return False
+    except Exception:
+        # A corrupt or partially published artifact is recomputed; the scoring
+        # command will surface any persistent write/read failure normally.
+        return False
+    return True
+
+
+def _checkpoint_artifact_names(version_root: Path, paths: Sequence[str]) -> list[str]:
+    """Store checkpoint artifact paths relative to the version directory."""
+    root = version_root.resolve()
+    return [str(Path(path).resolve().relative_to(root)) for path in paths]
+
+
+def _score_event_store_streaming(
+    events_dir: str,
+    provider,
+    store_dir: str,
+    *,
+    event_set: str,
+    n_events: int,
+    site: str,
+    group: str,
+    tier: str,
+    params: MeasurementParams,
+    annotation_version: str,
+    data_version: str,
+    context_gtf: Optional[str] = None,
+    map_provider=None,
+    cluster_profiles: bool = False,
+    batch_rows: Optional[int] = None,
+    progress_callback: Optional[Callable[[int, int], None]] = None,
+    initiation_providers: Optional[Dict[str, object]] = None,
+    initiation_sources: Optional[dict] = None,
+    competition_status: Optional[dict] = None,
+) -> str:
+    """Score a partitioned event store and commit one shard per event batch.
+
+    This is the shared bounded-memory path for BAM and matrix providers. The
+    provider remains alive across batches, while event/relationship/coverage
+    frames are released at each iteration. It has no checkpointing or extra
+    metadata writes: orchestration remains external, and the caller can opt
+    into progress callbacks without changing the scoring work.
+    """
+    run_id, manifest = _run_manifest(
+        provider,
+        None,
+        site=site,
+        params=params,
+        annotation_version=annotation_version,
+        data_version=data_version,
+        event_set=event_set,
+        n_events=n_events,
+        initiation_sources=initiation_sources,
+        competition_status=competition_status,
+    )
+    partition_info = []
+    for event_path in sorted((Path(events_dir) / "events").glob("*.parquet")):
+        height = int(pl.scan_parquet(event_path).select(pl.len()).collect().item())
+        partition_info.append((event_path.stem, height))
+    total_batches = sum(
+        ((height + batch_rows - 1) // batch_rows if batch_rows else (1 if height else 0))
+        for _, height in partition_info
+    )
+    splice_context = build_splice_context(context_gtf) if context_gtf else None
+    written: List[str] = []
+    completed = 0
+    for partition_name, event_batch in iter_event_batches(
+        events_dir, "events", batch_rows=batch_rows
+    ):
+        batch_groups: List[dict] = []
+        batch_measurements: List[dict] = []
+        feature_batch = (
+            _event_store_partition_filtered(
+                events_dir,
+                "feature_event",
+                partition_name,
+                event_batch["event_id"].to_list(),
+            )
+            if cluster_profiles
+            else None
+        )
+        scored = _score_events_over_provider(
+            event_batch,
+            provider,
+            site=site,
+            group=group,
+            tier=tier,
+            params=params,
+            splice_context=splice_context,
+            map_provider=map_provider,
+            overlaps_df=_overlaps_for_event_batch(events_dir, event_batch, partition_name),
+            cluster_profiles=cluster_profiles,
+            feature_event=feature_batch,
+            group_sink=batch_groups,
+            measurement_sink=batch_measurements,
+        )
+        for assay, initiation_provider in (initiation_providers or {}).items():
+            batch_measurements.extend(
+                _measure_initiation_assay(
+                    event_batch,
+                    initiation_provider,
+                    assay=assay,
+                    site=site,
+                    splice_context=splice_context,
+                    cluster_profiles=cluster_profiles,
+                    feature_event=feature_batch,
+                    group_sink=batch_groups,
+                )
+            )
+        completed += 1
+        shard_name = f"chrom-{partition_name.replace('/', '_')}"
+        if batch_rows is not None:
+            shard_name += f"-batch-{completed:06d}"
+        if not scored.is_empty():
+            written.append(
+                persist_scores(
+                    scored,
+                    store_dir,
+                    data_version=data_version,
+                    annotation_version=annotation_version,
+                    run_id=run_id,
+                    shard=shard_name,
+                    check_conflicts=False,
+                )
+            )
+        persist_measurements(
+            store_dir,
+            data_version=data_version,
+            rows=batch_measurements,
+            run_id=run_id,
+            shard=shard_name,
+        )
+        persist_profile_groups(
+            store_dir, data_version=data_version, groups=batch_groups, shard=shard_name
+        )
+        if progress_callback is not None:
+            # Report only after the complete batch has been published. This
+            # keeps the callback out of the per-chromosome/per-event scoring
+            # loop and makes the count describe committed work.
+            progress_callback(completed, total_batches)
+    persist_provenance(
+        store_dir, data_version=data_version, name=f"run-{run_id}", payload=manifest
+    )
+    return ";".join(written)
+
+
 def score_bigwigs_workflow(
     events_dir: str,
     bigwigs: Sequence[Union[str, Path, dict]],
@@ -1108,6 +1892,11 @@ def score_bigwigs_workflow(
     calibration_gtf: Optional[str] = None,
     registration: str = "enforce",
     cluster_profiles: bool = False,
+    initiation_bigwigs: Optional[Dict[str, Sequence[Union[str, Path, dict]]]] = None,
+    progress_callback: Optional[Callable[[int, int], None]] = None,
+    streaming: bool = True,
+    batch_rows: Optional[int] = None,
+    resume: bool = False,
 ) -> str:
     """Score events against 1-N genomic bigwig coverage tracks.
 
@@ -1129,15 +1918,49 @@ def score_bigwigs_workflow(
     ``mappability_bigwig`` — see score_matrix_workflow; independent of
     ``bigwigs`` (a separate, always-unstranded track). Returns the written
     store path(s).
+
+    ``initiation_bigwigs``: ``{assay: [track, ...]}`` for initiation-enriched
+    runs (``initiation_ltm``, ``initiation_harr``; forward/reverse dicts or
+    paths, recording ``track_site``), measured at every start with the
+    ``site_peak`` family and stamped with their assay (§16.5).
+
+    ``resume`` is an opt-in checkpoint mode for the partitioned BigWig path.
+    Normal runs do no checkpoint I/O; resumed runs skip only batches recorded as
+    fully committed after their score, measurement, and profile-group writes.
     """
     from TranslonScorer.coverage.bigwig import BigwigSetProvider
 
     if track_site not in ("P", "A"):
         raise ValueError(f"track_site must be 'P' or 'A', got {track_site!r}")
+    if batch_rows is not None and batch_rows <= 0:
+        raise ValueError("batch_rows must be a positive integer")
     site = track_site
-    events = read_events(events_dir)
-    overlaps_df = _overlaps_df_for_scoring(events_dir, events)
-    _warn_bigwig_cannot_score_junctions(events)
+    # Keep the legacy in-memory path available for callers that supply an
+    # abstract/monkeypatched event reader rather than a partitioned store.
+    event_root = Path(events_dir) / "events"
+    use_streaming = (
+        streaming
+        and any(event_root.glob("*.parquet"))
+    )
+    if resume and not use_streaming:
+        raise ValueError("resume is supported only for partitioned BigWig scoring")
+    if use_streaming:
+        event_set, n_events, n_junctions, reference_blocks = _event_store_stream_metadata(
+            events_dir
+        )
+        events = None
+        overlaps_df = None
+        if n_junctions:
+            log_warning(
+                f"bigwig coverage cannot score junctions: {n_junctions} junction event(s) "
+                "will be recorded INSUFFICIENT with call=null (unassessable, NOT "
+                "unsupported). Score junctions with --bam or matrix mode."
+            )
+    else:
+        events = read_events(events_dir)
+        overlaps_df = _overlaps_df_for_scoring(events_dir, events)
+        _warn_bigwig_cannot_score_junctions(events)
+    competition_status = _competition_status(events_dir)
     provider = BigwigSetProvider(
         list(bigwigs),
         sample_names=sample_names,
@@ -1147,15 +1970,278 @@ def score_bigwigs_workflow(
     map_provider = BigwigSetProvider([mappability_bigwig]) if mappability_bigwig else None
     group_sink: List[dict] = []
     measurement_sink: List[dict] = []
+    initiation_providers: Dict[str, object] = {}
+    for assay, entries in (initiation_bigwigs or {}).items():
+        entries = list(entries)
+        initiation_providers[assay] = BigwigSetProvider(
+            entries, stranded=all(isinstance(entry, dict) for entry in entries)
+        )
+    initiation_sources = (
+        _initiation_provenance(initiation_providers, site, store_dir, data_version)
+        if initiation_providers
+        else None
+    )
     _preflight_registration(
         provider,
-        events,
+        events if events is not None else pl.DataFrame(),
         site=site,
         calibration_gtf=calibration_gtf,
         mode=registration,
         store_dir=store_dir,
         data_version=data_version,
+        reference_blocks=reference_blocks if use_streaming and not calibration_gtf else None,
     )
+    if use_streaming:
+        assert event_set is not None and n_events is not None
+        run_id, run_manifest = _run_manifest(
+            provider,
+            None,
+            site=site,
+            params=params,
+            annotation_version=annotation_version,
+            data_version=data_version,
+            event_set=event_set,
+            n_events=n_events,
+            initiation_sources=initiation_sources,
+            competition_status=competition_status,
+        )
+        partition_info = []
+        for event_path in sorted((Path(events_dir) / "events").glob("*.parquet")):
+            height = int(pl.scan_parquet(event_path).select(pl.len()).collect().item())
+            partition_info.append((event_path.stem, height))
+        total_batches = sum(
+            ((height + batch_rows - 1) // batch_rows if batch_rows else (1 if height else 0))
+            for _, height in partition_info
+        )
+        expected_shards = [
+            (
+                f"chrom-{name.replace('/', '_')}"
+                if batch_rows is None
+                else f"chrom-{name.replace('/', '_')}-batch-{index:06d}"
+            )
+            for name, height in partition_info
+            for index in range(
+                1, ((height + batch_rows - 1) // batch_rows if batch_rows else (1 if height else 0)) + 1
+            )
+        ]
+        version_root = Path(store_dir) / f"data_version={data_version}"
+        preexisting_scores = any(version_root.glob("tier=*/*.parquet"))
+        checkpoint_path = version_root / "provenance" / f"checkpoint-{run_id}.json"
+        completed_shards: set[str] = set()
+        published_artifacts: Dict[str, list[str]] = {}
+        if preexisting_scores and not resume:
+            raise ScoreStoreConflict(
+                "score store already contains score shards for this data version; "
+                "use a new data version or resume the matching checkpointed run"
+            )
+        if resume:
+            if checkpoint_path.is_file():
+                try:
+                    checkpoint = json.loads(checkpoint_path.read_text())
+                except Exception as exc:
+                    raise ValueError(f"cannot read BigWig resume checkpoint {checkpoint_path}: {exc}") from exc
+                expected = {
+                    "run_id": run_id,
+                    "event_set": event_set,
+                    "n_events": n_events,
+                    "data_version": data_version,
+                    "batch_rows": batch_rows,
+                    "expected_shards": expected_shards,
+                }
+                mismatches = [
+                    key for key, value in expected.items() if checkpoint.get(key) != value
+                ]
+                if mismatches:
+                    raise ValueError(
+                        "BigWig resume checkpoint does not match this run for: "
+                        + ", ".join(mismatches)
+                    )
+                has_artifact_map = "published_artifacts" in checkpoint
+                checkpoint_artifacts = checkpoint.get("published_artifacts", {})
+                completed_shards = {
+                    shard
+                    for shard in checkpoint.get("completed_shards", [])
+                    if _checkpoint_shard_is_published(
+                        store_dir,
+                        data_version,
+                        shard,
+                        run_id,
+                        checkpoint_artifacts.get(shard) if has_artifact_map else None,
+                    )
+                }
+                published_artifacts = {
+                    shard: list(checkpoint_artifacts[shard])
+                    for shard in completed_shards
+                    if shard in checkpoint_artifacts
+                }
+            elif preexisting_scores:
+                raise ValueError(
+                    "--resume requested but existing score shards have no matching checkpoint; "
+                    "use a new data version or validate the store before resuming"
+                )
+            else:
+                persist_provenance(
+                    store_dir,
+                    data_version=data_version,
+                    name=f"checkpoint-{run_id}",
+                    payload={
+                        "schema_version": 1,
+                        "status": "running",
+                        "run_id": run_id,
+                        "event_set": event_set,
+                        "n_events": n_events,
+                        "data_version": data_version,
+                        "batch_rows": batch_rows,
+                        "expected_shards": expected_shards,
+                        "completed_shards": [],
+                        "published_artifacts": {},
+                    },
+                )
+        written_parts: List[str] = []
+        completed = 0
+        batch_numbers: Dict[str, int] = {}
+        for partition_name, event_batch in iter_event_batches(
+            events_dir, "events", batch_rows=batch_rows
+        ):
+            batch_numbers[partition_name] = batch_numbers.get(partition_name, 0) + 1
+            shard_name = (
+                f"chrom-{partition_name.replace('/', '_')}"
+                if batch_rows is None
+                else f"chrom-{partition_name.replace('/', '_')}-batch-{batch_numbers[partition_name]:06d}"
+            )
+            completed += 1
+            if resume and shard_name in completed_shards:
+                if progress_callback is not None:
+                    progress_callback(completed, total_batches)
+                continue
+            if resume:
+                _discard_uncommitted_shard(store_dir, data_version, shard_name)
+            batch_groups: List[dict] = []
+            batch_measurements: List[dict] = []
+            batch_feature = (
+                _event_store_partition_filtered(
+                    events_dir,
+                    "feature_event",
+                    partition_name,
+                    event_batch["event_id"].to_list(),
+                )
+                if cluster_profiles
+                else None
+            )
+            overlap_partition = _overlaps_for_event_batch(
+                events_dir, event_batch, partition_name
+            )
+            scored_batch = _score_events_over_provider(
+                event_batch,
+                provider,
+                site=site,
+                group=group,
+                tier=tier,
+                params=params,
+                splice_context=splice_context,
+                map_provider=map_provider,
+                overlaps_df=overlap_partition,
+                cluster_profiles=cluster_profiles,
+                feature_event=batch_feature,
+                group_sink=batch_groups,
+                measurement_sink=batch_measurements,
+            )
+            for assay, initiation_provider in initiation_providers.items():
+                batch_measurements.extend(
+                    _measure_initiation_assay(
+                        event_batch,
+                        initiation_provider,
+                        assay=assay,
+                        site=site,
+                        splice_context=splice_context,
+                        cluster_profiles=cluster_profiles,
+                        feature_event=batch_feature,
+                        group_sink=batch_groups,
+                    )
+                )
+            artifact_paths: list[str] = []
+            if not scored_batch.is_empty():
+                score_paths = persist_scores(
+                    scored_batch,
+                    store_dir,
+                    data_version=data_version,
+                    annotation_version=annotation_version,
+                    run_id=run_id,
+                    shard=shard_name,
+                    # Shard names are deterministic and pre-existing score
+                    # stores are rejected above.  Do not rescan the whole
+                    # store for every batch.
+                    check_conflicts=False,
+                )
+                written_parts.append(score_paths)
+                artifact_paths.extend(score_paths.split(";"))
+            measurement_paths = persist_measurements(
+                store_dir,
+                data_version=data_version,
+                rows=batch_measurements,
+                run_id=run_id,
+                shard=shard_name,
+            )
+            artifact_paths.extend(measurement_paths)
+            profile_path = persist_profile_groups(
+                store_dir, data_version=data_version, groups=batch_groups, shard=shard_name
+            )
+            if profile_path:
+                artifact_paths.append(profile_path)
+            if resume:
+                completed_shards.add(shard_name)
+                published_artifacts[shard_name] = _checkpoint_artifact_names(
+                    version_root, artifact_paths
+                )
+                persist_provenance(
+                    store_dir,
+                    data_version=data_version,
+                    name=f"checkpoint-{run_id}",
+                    payload={
+                        "schema_version": 1,
+                        "status": "running",
+                        "run_id": run_id,
+                        "event_set": event_set,
+                        "n_events": n_events,
+                        "data_version": data_version,
+                        "batch_rows": batch_rows,
+                        "expected_shards": expected_shards,
+                        "completed_shards": sorted(completed_shards),
+                        "published_artifacts": published_artifacts,
+                    },
+                )
+            if progress_callback is not None:
+                progress_callback(completed, total_batches)
+        if resume:
+            persist_provenance(
+                store_dir,
+                data_version=data_version,
+                name=f"checkpoint-{run_id}",
+                payload={
+                    "schema_version": 1,
+                    "status": "complete",
+                    "run_id": run_id,
+                    "event_set": event_set,
+                    "n_events": n_events,
+                    "data_version": data_version,
+                    "batch_rows": batch_rows,
+                    "expected_shards": expected_shards,
+                    "completed_shards": sorted(completed_shards),
+                    "published_artifacts": published_artifacts,
+                },
+            )
+        persist_provenance(
+            store_dir,
+            data_version=data_version,
+            name=f"run-{run_id}",
+            payload=run_manifest,
+        )
+        return ";".join(p for p in written_parts if p)
+
+    # Legacy fallback for callers without a partitioned event store.
+    feature_event = read_feature_event(events_dir) if cluster_profiles else None
+
+    assert events is not None
     scored = _score_events_over_provider(
         events,
         provider,
@@ -1167,10 +2253,24 @@ def score_bigwigs_workflow(
         map_provider=map_provider,
         overlaps_df=overlaps_df,
         cluster_profiles=cluster_profiles,
-        feature_event=read_feature_event(events_dir) if cluster_profiles else None,
+        feature_event=feature_event,
         group_sink=group_sink,
         measurement_sink=measurement_sink,
+        progress_callback=progress_callback,
     )
+    for assay, initiation_provider in initiation_providers.items():
+        measurement_sink.extend(
+            _measure_initiation_assay(
+                events,
+                initiation_provider,
+                assay=assay,
+                site=site,
+                splice_context=splice_context,
+                cluster_profiles=cluster_profiles,
+                feature_event=feature_event,
+                group_sink=group_sink,
+            )
+        )
     persist_profile_groups(store_dir, data_version=data_version, groups=group_sink)
     return _persist_with_provenance(
         scored,
@@ -1182,6 +2282,8 @@ def score_bigwigs_workflow(
         params=params,
         annotation_version=annotation_version,
         data_version=data_version,
+        initiation_sources=initiation_sources,
+        competition_status=competition_status,
     )
 
 
@@ -1225,6 +2327,8 @@ def report_workflow(
     calls (``aspect_policy``, ``aspect_policy_version``).
     """
     data_version = _resolve_report_version(store_dir, data_version)
+    if data_version is None:
+        raise ValueError(f"no score data versions found in {store_dir}")
     scores = read_scores(store_dir, data_version=data_version, tier=tier)
     if tier is None and "tier" in scores.columns and scores["tier"].n_unique() > 1:
         # Several tiers (e.g. aggregate + per-cluster) are different profiles of
@@ -1239,7 +2343,14 @@ def report_workflow(
     else:
         cluster_scores = scores.clear()
     feature_event = read_feature_event(events_dir)
-    report = compose_report(apply_aspect_calls(scores, aspect_policy), feature_event)
+    cif_fragments = read_measurements(
+        store_dir, data_version=data_version, family="cif_block_fragment"
+    )
+    report = compose_report(
+        apply_aspect_calls(scores, aspect_policy),
+        feature_event,
+        cif_fragments=cif_fragments,
+    )
     if not cluster_scores.is_empty():
         report = report.join(
             compose_group_consistency(
@@ -1253,7 +2364,9 @@ def report_workflow(
         pl.lit(aspect_policy.version).alias("aspect_policy_version"),
     )
     report = apply_policy(report, policy or ConsequentialityPolicy())
-    report.write_parquet(out_path)
+    from TranslonScorer.utils.io import write_parquet_atomic
+
+    write_parquet_atomic(report, out_path)
     return report
 
 
@@ -1288,6 +2401,8 @@ def pipeline_workflow(
     calibration_gtf: Optional[str] = None,
     registration: str = "enforce",
     cluster_profiles: bool = False,
+    batch_rows: Optional[int] = None,
+    progress_callback: Optional[Callable[[int, int], None]] = None,
     # feature source for extract-events (exactly one; forwarded verbatim)
     **source_kwargs,
 ) -> Dict[str, str]:
@@ -1354,6 +2469,8 @@ def pipeline_workflow(
             calibration_gtf=calibration_gtf,
             registration=registration,
             cluster_profiles=cluster_profiles,
+            batch_rows=batch_rows,
+            progress_callback=progress_callback,
         )
     elif bigwigs:
         score_bigwigs_workflow(
@@ -1370,6 +2487,8 @@ def pipeline_workflow(
             calibration_gtf=calibration_gtf,
             registration=registration,
             cluster_profiles=cluster_profiles,
+            batch_rows=batch_rows,
+            progress_callback=progress_callback,
         )
     else:
         score_bams_workflow(
@@ -1388,6 +2507,8 @@ def pipeline_workflow(
             calibration_gtf=calibration_gtf,
             registration=registration,
             cluster_profiles=cluster_profiles,
+            batch_rows=batch_rows,
+            progress_callback=progress_callback,
         )
     report_workflow(
         store_dir,

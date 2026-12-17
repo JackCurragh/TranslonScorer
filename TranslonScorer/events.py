@@ -92,6 +92,7 @@ def _context_junction_events(
     """
     ctx_rows: List[Tuple] = []  # (translon_id, chrom, strand_str, donor, acceptor)
 
+    donor_cache = {key: [j[0] for j in junctions] for key, junctions in splice_context.items()}
     for row in t.iter_rows(named=True):
         chrom: str = row["chrom"]
         strand_int: int = int(row["strand"])
@@ -108,7 +109,7 @@ def _context_junction_events(
         win_e = orf_end + flank
 
         # Binary-search left boundary to avoid a full scan
-        donors = [j[0] for j in junctions]
+        donors = donor_cache[(chrom, strand_str)]
         lo = bisect.bisect_left(donors, win_s)
         for donor, acceptor in junctions[lo:]:
             if donor > win_e:
@@ -187,6 +188,7 @@ def extract_events(
     annotation_version: str = "",
     splice_context: Optional[SpliceContext] = None,
     context_flank: int = 200,
+    compute_overlap: bool = True,
 ) -> Tuple[pl.DataFrame, pl.DataFrame, pl.DataFrame]:
     """Return (events, feature_event, event_overlap).
 
@@ -391,7 +393,14 @@ def extract_events(
         events = events.with_columns(pl.lit(annotation_version).alias("annotation_version"))
     feature_event = pl.concat([fe_elong, fe_junc, fe_init, fe_term])
 
-    overlap = _contention(elong_events)
+    overlap = _contention(elong_events) if compute_overlap else pl.DataFrame(
+        schema={
+            "event_id": pl.UInt64,
+            "other_event_id": pl.UInt64,
+            "overlap_start": pl.Int64,
+            "overlap_end": pl.Int64,
+        }
+    )
     return events, feature_event, overlap
 
 
@@ -404,6 +413,7 @@ def write_events(
     chroms: Optional[List[str]] = None,
     context_gtf: Optional[str] = None,
     context_flank: int = 200,
+    scoring_only: bool = False,
 ) -> dict:
     """Extract events per chromosome from in-memory blocks/translons and write Parquet.
 
@@ -430,8 +440,9 @@ def write_events(
     (out / "events").mkdir(parents=True, exist_ok=True)
     (out / "feature_event").mkdir(parents=True, exist_ok=True)
     (out / "event_overlap").mkdir(parents=True, exist_ok=True)
-    (out / "candidate_relationships").mkdir(parents=True, exist_ok=True)
-    (out / "feature_contention").mkdir(parents=True, exist_ok=True)
+    if not scoring_only:
+        (out / "candidate_relationships").mkdir(parents=True, exist_ok=True)
+        (out / "feature_contention").mkdir(parents=True, exist_ok=True)
 
     all_chroms = (
         translons["bed_chrom"].drop_nulls().unique().sort().to_list()
@@ -459,15 +470,18 @@ def write_events(
             annotation_version=annotation_version,
             splice_context=splice_ctx,
             context_flank=context_flank,
+            compute_overlap=not scoring_only,
         )
         safe = str(chrom).replace("/", "_")
         events.write_parquet(out / "events" / f"{safe}.parquet")
         fe.write_parquet(out / "feature_event" / f"{safe}.parquet")
         overlap.write_parquet(out / "event_overlap" / f"{safe}.parquet")
-        relationships, contention = candidate_relationships(events, fe)
-        relationships.write_parquet(out / "candidate_relationships" / f"{safe}.parquet")
-        contention.write_parquet(out / "feature_contention" / f"{safe}.parquet")
-        n_rel += relationships.height
+        if not scoring_only:
+            relationships, contention = candidate_relationships(events, fe)
+            relationships.write_parquet(out / "candidate_relationships" / f"{safe}.parquet")
+            contention.write_parquet(out / "feature_contention" / f"{safe}.parquet")
+        if not scoring_only:
+            n_rel += relationships.height
         n_ev += events.height
         n_fe += fe.height
         n_ov += overlap.height

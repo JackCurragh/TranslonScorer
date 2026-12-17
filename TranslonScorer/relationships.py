@@ -20,7 +20,7 @@ shared_event_relationships  — feature_event → shares_* pairs (a view, not st
 
 from __future__ import annotations
 
-from typing import Dict, List, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import polars as pl
 
@@ -33,6 +33,15 @@ RELATIONS = (
     "contains",
     "nearby_start",
     "nearby_stop",
+)
+
+ATTRIBUTION_STATES = (
+    "UNIQUE_EVENT_SUPPORT",
+    "SHARED_EVENT_SUPPORT",
+    "COMPETING_MODELS",
+    "ATTRIBUTION_UNRESOLVED",
+    "NO_COMPETITOR_IDENTIFIED",
+    "ATTRIBUTION_UNTESTABLE",
 )
 
 RELATIONSHIP_SCHEMA = {
@@ -317,3 +326,140 @@ def shared_event_relationships(
         )
         .sort(["feature_id", "relation", "other_feature_id"])
     )
+
+
+def explain_attribution(
+    events: pl.DataFrame,
+    feature_event: pl.DataFrame,
+    scores: Optional[pl.DataFrame] = None,
+    *,
+    relationships: Optional[pl.DataFrame] = None,
+    contention: Optional[pl.DataFrame] = None,
+    relationship_scope: str = "complete",
+    window_nt: int = 60,
+) -> pl.DataFrame:
+    """Summarise attribution uncertainty without changing observations.
+
+    ``scores`` is the raw event-score table, optionally filtered by the caller
+    to one group/tier.  It is used only to distinguish testable from unavailable
+    elongation evidence; no score is reweighted or recomputed.  When geometry
+    tables are omitted they are derived from the complete supplied event store.
+
+    ``relationship_scope`` is recorded in every row.  Callers using a candidate
+    subset must pass ``"partial"``; a partial graph never masquerades as a
+    complete competition explanation.
+    """
+    if relationship_scope not in {"complete", "partial"}:
+        raise ValueError("relationship_scope must be 'complete' or 'partial'")
+    elongation = feature_event.filter(pl.col("role") == "elongation").select(
+        "feature_id", pl.col("event_id").cast(pl.UInt64)
+    )
+    if relationships is None or contention is None:
+        derived_relationships, derived_contention = candidate_relationships(
+            events, feature_event, window_nt=window_nt
+        )
+        relationships = relationships if relationships is not None else derived_relationships
+        contention = contention if contention is not None else derived_contention
+
+    feature_ids = sorted(feature_event["feature_id"].unique().to_list())
+    event_to_features: Dict[int, set[str]] = {}
+    feature_events: Dict[str, set[int]] = {str(fid): set() for fid in feature_ids}
+    for fid, eid in elongation.iter_rows():
+        fid = str(fid)
+        eid = int(eid)
+        feature_events.setdefault(fid, set()).add(eid)
+        event_to_features.setdefault(eid, set()).add(fid)
+    shared_by_feature: Dict[str, set[int]] = {fid: set() for fid in feature_events}
+    for eid, fids in event_to_features.items():
+        if len(fids) > 1:
+            for fid in fids:
+                shared_by_feature.setdefault(fid, set()).add(eid)
+
+    score_by_event: Dict[int, dict] = {}
+    if scores is not None and not scores.is_empty() and "aspect" in scores.columns:
+        elong_scores = scores.filter(pl.col("aspect") == "elongation")
+        for row in elong_scores.iter_rows(named=True):
+            score_by_event.setdefault(int(row["event_id"]), row)
+
+    rel_by_feature: Dict[str, List[dict]] = {fid: [] for fid in feature_events}
+    if relationships is not None and not relationships.is_empty():
+        for row in relationships.iter_rows(named=True):
+            rel_by_feature.setdefault(str(row["feature_id"]), []).append(row)
+    contention_by_feature: Dict[str, dict] = {}
+    if contention is not None and not contention.is_empty():
+        contention_by_feature = {
+            str(row["feature_id"]): row for row in contention.iter_rows(named=True)
+        }
+
+    rows: List[dict] = []
+    for feature_id in sorted(feature_events):
+        event_ids = feature_events[feature_id]
+        observed = [score_by_event[eid] for eid in event_ids if eid in score_by_event]
+        testable = [
+            row
+            for row in observed
+            if row.get("unavailable_reason") is None and row.get("metric") is not None
+        ]
+        rels = rel_by_feature.get(feature_id, [])
+        competitor_ids = sorted(
+            {str(row["other_feature_id"]) for row in rels if row.get("other_feature_id") is not None}
+        )
+        relation_names = sorted({str(row["relation"]) for row in rels})
+        cont = contention_by_feature.get(feature_id, {})
+        unique_nt = cont.get("unique_nt")
+        shared_nt = cont.get("shared_nt")
+        unique_event_count = len(event_ids - shared_by_feature.get(feature_id, set()))
+        has_other_frame = bool(
+            {"overlapping_other_frame", "nested_in", "contains"} & set(relation_names)
+        )
+        reasons: List[str] = []
+        if shared_by_feature.get(feature_id):
+            reasons.append("shared_event")
+        if relation_names:
+            reasons.append("geometric_competitor")
+        if has_other_frame:
+            reasons.append("other_frame_or_nested_overlap")
+        if unique_nt == 0 or (unique_nt is None and unique_event_count == 0):
+            reasons.append("no_unique_segment")
+        if not testable:
+            reasons.append("no_testable_elongation_measurement")
+
+        if not testable:
+            state = "ATTRIBUTION_UNTESTABLE"
+        elif has_other_frame:
+            state = "COMPETING_MODELS"
+        elif shared_by_feature.get(feature_id) and unique_event_count:
+            state = "ATTRIBUTION_UNRESOLVED"
+        elif shared_by_feature.get(feature_id):
+            state = "SHARED_EVENT_SUPPORT"
+        elif rels:
+            state = "ATTRIBUTION_UNRESOLVED"
+        elif unique_event_count:
+            state = "UNIQUE_EVENT_SUPPORT"
+            reasons.append("no_competitor_identified")
+        else:
+            state = "NO_COMPETITOR_IDENTIFIED"
+
+        rows.append(
+            {
+                "feature_id": feature_id,
+                "attribution_state": state,
+                "attribution_reason": sorted(set(reasons)),
+                "relationship_scope": relationship_scope,
+                "relationship_graph_complete": relationship_scope == "complete",
+                "competitor_ids": competitor_ids,
+                "relationship_types": relation_names,
+                "n_competitors": len(competitor_ids),
+                "n_shared_events": len(shared_by_feature.get(feature_id, set())),
+                "n_elongation_events": len(event_ids),
+                "n_testable_elongation_events": len(testable),
+                "n_observed_elongation_events": len(observed),
+                "n_unique_elongation_events": unique_event_count,
+                "elongation_nt": cont.get("elongation_nt"),
+                "shared_nt": shared_nt,
+                "unique_nt": unique_nt,
+                "same_frame_overlap_nt": cont.get("same_frame_overlap_nt"),
+                "other_frame_overlap_nt": cont.get("other_frame_overlap_nt"),
+            }
+        )
+    return pl.DataFrame(rows)

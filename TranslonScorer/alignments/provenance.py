@@ -80,6 +80,8 @@ class ScoreRunKey:
     site: str
     annotation_version: str
     data_version: str
+    # fingerprint of the initiation-enriched (LTM, HARR) inputs, "" when none
+    initiation_sources: str = ""
 
     def as_dict(self) -> dict[str, str]:
         return asdict(self)

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import os
-from typing import Optional
+from functools import wraps
+from typing import Any, Optional, cast
 
 import click
 import polars as pl
@@ -11,6 +13,7 @@ import polars as pl
 from .config import Config
 from .file_handlers import bam as bam_handlers
 from .utils.logging import log_info, setup_logging
+from .utils.progress import ProgressMode, ProgressReporter
 
 
 def _build_and_write_frame_support(profiles, cds_df, cfg):
@@ -154,6 +157,85 @@ def common_options(func):
     return func
 
 
+def progress_options(func):
+    """Add the low-overhead progress controls shared by scoring commands."""
+    func = click.option(
+        "--progress",
+        type=click.Choice(["human", "jsonl", "off"]),
+        default="human",
+        show_default=True,
+        help="Progress output mode; Nextflow remains responsible for task caching and resume.",
+    )(func)
+    func = click.option(
+        "--progress-file",
+        type=click.Path(dir_okay=False, writable=True, path_type=str),
+        default=None,
+        help="JSONL progress destination (requires --progress jsonl).",
+    )(func)
+    func = click.option(
+        "--heartbeat-seconds",
+        type=click.FloatRange(min=0.0),
+        default=60.0,
+        show_default=True,
+        help="Minimum interval between progress heartbeat events.",
+    )(func)
+    return func
+
+
+def _phase_progress(phase: str):
+    """Wrap a utility command with one cheap, truthful phase interval.
+
+    Utility implementations often expose no safe inner work-unit callback.
+    Keeping the reporter at the command boundary avoids adding per-read or
+    per-position overhead while still making a long invocation observable.
+    """
+
+    def decorate(func):
+        @wraps(func)
+        def wrapped(*args, **kwargs):
+            progress = kwargs.pop("progress", "human")
+            progress_file = kwargs.pop("progress_file", None)
+            heartbeat_seconds = kwargs.pop("heartbeat_seconds", 60.0)
+            try:
+                reporter = ProgressReporter(
+                    progress,
+                    progress_file=progress_file,
+                    heartbeat_seconds=heartbeat_seconds,
+                )
+            except ValueError as exc:
+                raise click.BadParameter(str(exc), param_hint="--progress-file") from exc
+            with reporter:
+                reporter.phase_started(phase)
+                result = func(*args, **kwargs)
+                reporter.phase_completed(phase)
+                return result
+
+        return wrapped
+
+    return decorate
+
+
+def _progress_callback(reporter: ProgressReporter):
+    """Return a callback only when progress is enabled."""
+    if reporter.mode == "off":
+        return None
+    return lambda completed, total: reporter.progress(
+        "score_evidence", completed, total, unit="batch", force=completed == total
+    )
+
+
+def _effective_batch_rows(batch_rows: Optional[int], batch_chrom: bool) -> Optional[int]:
+    """Resolve the two mutually exclusive CLI memory controls.
+
+    ``None`` is the workflow API's explicit one-partition/chromosome mode;
+    leaving ``batch_rows`` unchanged when ``--batch-chrom`` is present would
+    silently make that flag a no-op.
+    """
+    if batch_chrom and batch_rows is not None:
+        raise click.BadParameter("--batch-chrom and --batch-rows are mutually exclusive")
+    return None if batch_chrom else batch_rows
+
+
 @click.group()
 def cli():
     """TranslonScorer: identify and score translational events from Ribo-seq data.
@@ -165,6 +247,7 @@ def cli():
       score-bams      score events against 1-20 genome/transcriptome BAMs
       score-bigwig    score events against 1-20 bigWigs (coverage only)
       report          compose per-translon report + consequentiality
+      annotate        apply a named annotation strategy to stored evidence
       consequential   re-gate an existing report under a policy
 
     Two command groups hold work that is not part of that path:
@@ -175,15 +258,305 @@ def cli():
     """
 
 
+@cli.command("validate-annotation-policy")
+@click.argument("policy_dir", type=click.Path(exists=True, file_okay=False, path_type=str))
+def validate_annotation_policy_cmd(policy_dir: str) -> None:
+    """Validate and summarise a versioned translon-annotation policy."""
+    from .annotation import load_policy
+
+    policy = load_policy(policy_dir)
+    click.echo(f"valid: {policy.name} {policy.architecture_version}")
+
+
+@cli.command("validate-store")
+@click.option(
+    "--store-dir",
+    required=True,
+    type=click.Path(exists=True, file_okay=False, path_type=str),
+    help="Score store produced by score-matrix, score-bams, or score-bigwig.",
+)
+@click.option(
+    "--events-dir",
+    default=None,
+    type=click.Path(exists=True, file_okay=False, path_type=str),
+    help="Optional extract-events directory for event-ID and shard referential checks.",
+)
+@click.option(
+    "--data-version",
+    default=None,
+    help="Version to validate; required when the store contains several versions.",
+)
+def validate_store_cmd(store_dir: str, events_dir: Optional[str], data_version: Optional[str]) -> None:
+    """Audit score/measurement shards and report broken or incomplete joins."""
+    from .io.store import validate_store
+
+    result = validate_store(store_dir, data_version=data_version, events_dir=events_dir)
+    click.echo(json.dumps(result, indent=2, sort_keys=True))
+    if not result["ok"]:
+        raise click.exceptions.Exit(1)
+
+
+@cli.command("explain-competition")
+@click.option(
+    "--events-dir",
+    required=True,
+    type=click.Path(exists=True, file_okay=False, path_type=str),
+    help="Complete extract-events directory.",
+)
+@click.option(
+    "--store-dir",
+    required=True,
+    type=click.Path(exists=True, file_okay=False, path_type=str),
+    help="Score store containing raw event measurements.",
+)
+@click.option("--out", "out_path", required=True, help="Output attribution explanation Parquet.")
+@click.option(
+    "--data-version",
+    default=None,
+    help="Score data version; required when the store contains several versions.",
+)
+@click.option("--group", default="aggregate", show_default=True, help="Score group to explain.")
+@click.option("--tier", default="aggregate", show_default=True, help="Score tier to explain.")
+@click.option(
+    "--relationship-scope",
+    type=click.Choice(["complete", "partial"]),
+    default="complete",
+    show_default=True,
+    help="Whether the supplied event/candidate graph is complete or a subset.",
+)
+def explain_competition_cmd(
+    events_dir: str,
+    store_dir: str,
+    out_path: str,
+    data_version: Optional[str],
+    group: str,
+    tier: str,
+    relationship_scope: str,
+) -> None:
+    """Explain shared and competing candidate support without changing scores."""
+    from .io.store import (
+        list_data_versions,
+        read_candidate_relationships,
+        read_events,
+        read_feature_contention,
+        read_feature_event,
+        read_scores,
+    )
+    from .relationships import explain_attribution
+    from .utils.io import write_parquet_atomic
+
+    versions = list_data_versions(store_dir)
+    if data_version is None and len(versions) > 1:
+        raise click.BadParameter(
+            "store contains several data versions; pass --data-version " + ", ".join(versions)
+        )
+    version = data_version or (versions[0] if versions else None)
+    scores = read_scores(store_dir, data_version=version, tier=tier)
+    if group and not scores.is_empty() and "group" in scores.columns:
+        scores = scores.filter(pl.col("group") == group)
+    events = read_events(events_dir)
+    feature_event = read_feature_event(events_dir)
+    relationships = read_candidate_relationships(events_dir)
+    contention = read_feature_contention(events_dir)
+    out = explain_attribution(
+        events,
+        feature_event,
+        scores,
+        relationships=relationships,
+        contention=contention,
+        relationship_scope=relationship_scope,
+    )
+    write_parquet_atomic(out, out_path)
+    log_info(f"Competition explanation written: {out_path} ({out.height} features)")
+
+
+@cli.command("annotate")
+@click.option(
+    "--profile",
+    "profile_path",
+    required=False,
+    type=click.Path(exists=True, dir_okay=False, path_type=str),
+    help="Optional profile table with locus_id; used by strategies that derive metrics from profiles.",
+)
+@click.option(
+    "--candidates",
+    "candidates_path",
+    required=False,
+    type=click.Path(exists=True, dir_okay=False, path_type=str),
+    help="Normalized candidate table with locus_id and candidate_id.",
+)
+@click.option(
+    "--metrics",
+    "metrics_path",
+    type=click.Path(exists=True, dir_okay=False, path_type=str),
+    help="Optional metric table keyed by candidate_id.",
+)
+@click.option(
+    "--events-dir",
+    type=click.Path(exists=True, file_okay=False, path_type=str),
+    help="Canonical extract-events directory; use with --store-dir instead of --candidates.",
+)
+@click.option(
+    "--store-dir",
+    type=click.Path(exists=True, file_okay=False, path_type=str),
+    help="Canonical score store; use with --events-dir instead of --candidates.",
+)
+@click.option("--data-version", default=None, help="Score data version to read from the store.")
+@click.option(
+    "--test-alpha",
+    type=float,
+    default=0.05,
+    show_default=True,
+    help="Two-sided event-test alpha used for density and periodicity evidence.",
+)
+@click.option(
+    "--group",
+    "score_group",
+    default="aggregate",
+    show_default=True,
+    help="Score group used when adapting event/score inputs.",
+)
+@click.option(
+    "--tier",
+    "score_tier",
+    default="aggregate",
+    show_default=True,
+    help="Score tier used when adapting event/score inputs.",
+)
+@click.option(
+    "--strategy",
+    type=click.Choice(["density", "periodicity", "density-periodicity", "winner"]),
+    required=True,
+)
+@click.option("--out-dir", required=True, type=click.Path(file_okay=False, path_type=str))
+@click.option("--threshold", type=float, default=0.0, show_default=True)
+@click.option("--density-threshold", type=float, default=0.0, show_default=True)
+@click.option("--periodicity-threshold", type=float, default=0.0, show_default=True)
+@click.option("--score-column", default="density_delta", show_default=True)
+@click.option("--margin", type=float, default=0.0, show_default=True)
+def run_strategy_cmd(
+    profile_path: str,
+    candidates_path: str,
+    metrics_path: Optional[str],
+    events_dir: Optional[str],
+    store_dir: Optional[str],
+    data_version: Optional[str],
+    test_alpha: float,
+    score_group: str,
+    score_tier: str,
+    strategy: str,
+    out_dir: str,
+    threshold: float,
+    density_threshold: float,
+    periodicity_threshold: float,
+    score_column: str,
+    margin: float,
+) -> None:
+    """Apply one annotation strategy to precomputed evidence.
+
+    Use either normalized ``--profile/--candidates/--metrics`` tables or the
+    canonical ``--events-dir/--store-dir`` outputs of the scoring workflow.
+    Strategies receive only per-locus tables; storage and simulator truth stay
+    outside the strategy function.
+    """
+    from .annotation import (
+        evaluate_boundary_measurements,
+        make_strategy,
+        run_strategy_tables,
+        write_strategy_run,
+    )
+    from .annotation.inputs import candidate_tables_from_evidence
+    from .io.store import (
+        list_data_versions,
+        read_events,
+        read_feature_event,
+        read_measurements,
+        read_scores,
+    )
+
+    def read_table(path: str) -> pl.DataFrame:
+        return (
+            pl.read_parquet(path)
+            if path.endswith(".parquet")
+            else pl.read_csv(path, separator="\t")
+        )
+
+    table_mode = candidates_path is not None
+    evidence_mode = events_dir is not None or store_dir is not None
+    event_tests = pl.DataFrame()
+    if table_mode == evidence_mode:
+        raise click.UsageError(
+            "choose either --candidates (with --profile) or --events-dir together with --store-dir"
+        )
+
+    if table_mode:
+        if profile_path is None:
+            raise click.UsageError("--candidates requires --profile")
+        profile = read_table(profile_path)
+        candidates = read_table(candidates_path)
+        metrics = read_table(metrics_path) if metrics_path else None
+        if "locus_id" not in profile.columns:
+            raise click.BadParameter("--profile must contain locus_id")
+        if not {"locus_id", "candidate_id"}.issubset(candidates.columns):
+            raise click.BadParameter("--candidates must contain locus_id and candidate_id")
+    else:
+        if events_dir is None or store_dir is None:
+            raise click.UsageError("--events-dir and --store-dir must be supplied together")
+        events = read_events(events_dir)
+        feature_event = read_feature_event(events_dir)
+        scores = read_scores(store_dir, data_version=data_version, tier=score_tier)
+        if score_group and "group" in scores.columns:
+            scores = scores.filter(pl.col("group") == score_group)
+        measurement_version = data_version
+        if measurement_version is None:
+            versions = list_data_versions(store_dir)
+            if len(versions) == 1:
+                measurement_version = versions[0]
+            elif len(versions) > 1:
+                raise click.BadParameter(
+                    "store contains several data versions; pass --data-version "
+                    + ", ".join(versions)
+                )
+        measurements = read_measurements(
+            store_dir,
+            data_version=measurement_version or "",
+            family="boundary_window",
+        )
+        if score_group and "group" in measurements.columns:
+            measurements = measurements.filter(pl.col("group") == score_group)
+        if score_tier and "tier" in measurements.columns:
+            measurements = measurements.filter(pl.col("tier") == score_tier)
+        event_tests = evaluate_boundary_measurements(
+            measurements,
+            scores=scores,
+            test_alpha=test_alpha,
+        )
+        candidates, metrics = candidate_tables_from_evidence(
+            events,
+            feature_event,
+            scores,
+            event_tests=event_tests,
+            group=score_group,
+            tier=score_tier,
+        )
+        profile = read_table(profile_path) if profile_path else pl.DataFrame(schema={"locus_id": pl.Utf8})
+
+    fn = make_strategy(
+        strategy,
+        threshold=threshold,
+        density_threshold=density_threshold,
+        periodicity_threshold=periodicity_threshold,
+        score_column=score_column,
+        margin=margin,
+    )
+    run = run_strategy_tables(fn, profile, candidates, metrics)
+    write_strategy_run(run, out_dir, event_tests=event_tests)
+    click.echo(f"wrote annotation results to {out_dir}")
+
+
 @cli.group("research")
 def research():
-    """Experimental frame-assignment work and method comparisons.
-
-    These are research tools, not part of the scoring path: nothing under
-    `research` is imported by the scorer. They are grouped here so the
-    top-level surface stays the workflow, not deleted — the analyses they
-    support are live.
-    """
+    """Experimental frame-assignment work and method comparisons."""
 
 
 @cli.group("legacy")
@@ -254,6 +627,7 @@ def legacy():
     default=False,
     help="Skip the count-table build.",
 )
+@progress_options
 def build_cache(
     partition_dir,
     out_dir,
@@ -267,6 +641,9 @@ def build_cache(
     bam_glob,
     skip_alignments,
     skip_counts,
+    progress,
+    progress_file,
+    heartbeat_seconds,
 ):
     """Build the durable evidence cache: the alignment table + raw 5′ count tables.
 
@@ -312,53 +689,67 @@ def build_cache(
     count_path = out_path / "counts"
     chrom_list = list(chroms) or None
 
-    if not skip_alignments:
-        logging.info("=== Building alignment table ===")
-        build_alignments(
-            partition_path,
-            alignment_path,
-            key,
-            chroms=chrom_list,
-            workers=workers,
-            samtools_threads=samtools_threads,
-            bam_glob=bam_glob,
+    try:
+        reporter = ProgressReporter(
+            cast(ProgressMode, progress),
+            progress_file=progress_file,
+            heartbeat_seconds=heartbeat_seconds,
         )
-    else:
-        logging.info(
-            "Skipping alignments (--skip-alignments set); expecting shards in %s", alignment_path
-        )
+    except ValueError as exc:
+        raise click.BadParameter(str(exc), param_hint="--progress-file") from exc
+    with reporter:
+        if not skip_alignments:
+            reporter.phase_started("build_alignments")
+            logging.info("=== Building alignment table ===")
+            build_alignments(
+                partition_path,
+                alignment_path,
+                key,
+                chroms=chrom_list,
+                workers=workers,
+                samtools_threads=samtools_threads,
+                bam_glob=bam_glob,
+            )
+            reporter.counter(
+                "build_alignments",
+                "parquet_shards",
+                sum(1 for path in alignment_path.rglob("*.parquet")),
+                force=True,
+            )
+            reporter.phase_completed("build_alignments")
+        else:
+            reporter.phase_skipped("build_alignments", reason="--skip-alignments")
+            logging.info(
+                "Skipping alignments (--skip-alignments set); expecting shards in %s", alignment_path
+            )
 
-    if not skip_counts:
-        logging.info("=== Building count tables ===")
-        build_counts(
-            alignment_path,
-            partition_path,
-            count_path,
-            key,
-            chroms=chrom_list,
-            workers=workers,
-        )
-    else:
-        logging.info("Skipping counts (--skip-counts set)")
+        if not skip_counts:
+            reporter.phase_started("build_counts")
+            logging.info("=== Building count tables ===")
+            build_counts(
+                alignment_path,
+                partition_path,
+                count_path,
+                key,
+                chroms=chrom_list,
+                workers=workers,
+            )
+            reporter.counter(
+                "build_counts",
+                "parquet_shards",
+                sum(1 for path in count_path.rglob("*.parquet")),
+                force=True,
+            )
+            reporter.phase_completed("build_counts")
+        else:
+            reporter.phase_skipped("build_counts", reason="--skip-counts")
+            logging.info("Skipping counts (--skip-counts set)")
 
     logging.info("Cache build complete. alignments → %s  counts → %s", alignment_path, count_path)
 
 
-@cli.command("process-bam")
-@click.option("--bam", "-b", required=True, help="Input BAM file (genomic or transcriptomic).")
-@click.option(
-    "--chromsizes",
-    "-c",
-    required=True,
-    help="Chromosome sizes file (required for bigWig conversion).",
-)
-@click.option("--annotation", "-a", required=True, help="GTF annotation file.")
-@click.option("--output", "-o", required=True, help="Base name for output files.")
-@click.option(
-    "--stranded/--unstranded", default=False, help="Write strand-specific bigWigs if enabled."
-)
-def process_bam(bam: str, chromsizes: str, annotation: str, output: str, stranded: bool):
-    """Process BAM to coverage (bedGraph/bigWig)."""
+def _process_bam_impl(bam: str, chromsizes: str, annotation: str, output: str, stranded: bool):
+    """Implementation shared by the legacy command and compatibility alias."""
     setup_logging()
     config = Config(
         bam=bam,
@@ -380,8 +771,47 @@ def process_bam(bam: str, chromsizes: str, annotation: str, output: str, strande
     log_info("BAM processing complete!")
 
 
+def _process_bam_options(func):
+    func = click.option(
+        "--bam", "-b", required=True, help="Input BAM file (genomic or transcriptomic)."
+    )(func)
+    func = click.option(
+        "--chromsizes",
+        "-c",
+        required=True,
+        help="Chromosome sizes file (required for bigWig conversion).",
+    )(func)
+    func = click.option("--annotation", "-a", required=True, help="GTF annotation file.")(func)
+    func = click.option("--output", "-o", required=True, help="Base name for output files.")(func)
+    func = click.option(
+        "--stranded/--unstranded", default=False, help="Write strand-specific bigWigs if enabled."
+    )(func)
+    return func
+
+
+@legacy.command("process-bam")
+@_process_bam_options
+def legacy_process_bam(bam: str, chromsizes: str, annotation: str, output: str, stranded: bool):
+    """Legacy BAM-to-coverage conversion (use the event-scoring workflow instead)."""
+    _process_bam_impl(bam, chromsizes, annotation, output, stranded)
+
+
+@cli.command("process-bam")
+@_process_bam_options
+def process_bam_compat(bam: str, chromsizes: str, annotation: str, output: str, stranded: bool):
+    """Deprecated compatibility alias for ``legacy process-bam``."""
+    click.echo(
+        "Warning: top-level process-bam is deprecated; use "
+        "'translonscorer legacy process-bam' instead.",
+        err=True,
+    )
+    _process_bam_impl(bam, chromsizes, annotation, output, stranded)
+
+
 @cli.command("profiles")
 @common_options
+@progress_options
+@_phase_progress("build_profiles")
 @click.option(
     "--profiles-out",
     required=False,
@@ -604,6 +1034,8 @@ def profiles(**kwargs):
     )
     # Sparse Parquet lane: global unique-read BAM + sparse per-run count matrix
     if config.sparse_matrix_manifest:
+        if config.bam is None:
+            raise click.BadParameter("Sparse Parquet profiles require --bam for read-to-genome mapping")
         prof, offsets, _genomic_counts = profiles_from_sparse_parquet_matrix(
             bam_path=config.bam,
             manifest_path=config.sparse_matrix_manifest,
@@ -712,17 +1144,18 @@ def profiles(**kwargs):
         if not config.samples or len(config.samples) == 0:
             if kwargs.get("all_samples"):
                 # Discover sample names from Zarr store (v2/v3; group/array roots)
+                open_counts_helper: Any = None
                 try:
                     # Reuse robust opener to locate counts array
                     from .file_handlers.zarr import (
-                        _open_counts as _open_counts_helper,  # type: ignore
+                        _open_counts as open_counts_helper,  # type: ignore
                     )
                 except Exception:
-                    _open_counts_helper = None
+                    open_counts_helper = None
                 names: list[str] | None = None
-                if _open_counts_helper is not None:
+                if open_counts_helper is not None:
                     try:
-                        arr = _open_counts_helper(config.zarr_root)
+                        arr = open_counts_helper(config.zarr_root)
                         # Heuristic: smaller dim = samples
                         n = arr.shape[0] if arr.shape[0] <= arr.shape[1] else arr.shape[1]
                         names = [str(i) for i in range(n)]
@@ -780,6 +1213,8 @@ def profiles(**kwargs):
                 if kwargs.get("profiles_out")
                 else "read_index.parquet"
             )
+            assert config.zarr_read_key is not None
+            assert config.bam_key is not None
             config.read_index_parquet = build_read_index_from_bam(
                 bam_path=config.bam,
                 zarr_root=config.zarr_root,
@@ -847,6 +1282,7 @@ def profiles(**kwargs):
             else config.bigwig
         )
         log_info("Computing profiles from BigWig…")
+        assert bw is not None
         prof = profiles_from_bigwig(bw, exon_df, stranded=config.stranded)
         log_info(f"Writing profiles to: {kwargs['profiles_out']}")
         write_profiles_parquet(prof, kwargs["profiles_out"])
@@ -1158,6 +1594,7 @@ def compare_read_assignment_cmd(
 )
 @click.option("--bam-key", type=click.Choice(["auto", "qname", "sequence"]), default="auto")
 @click.option("--hash-alg", type=click.Choice(["sha1", "md5", "xxh64"]), default="sha1")
+@progress_options
 def index_from_bam_cmd(
     bam: str,
     zarr_root: str,
@@ -1167,21 +1604,36 @@ def index_from_bam_cmd(
     zarr_read_key: str,
     bam_key: str,
     hash_alg: str,
+    progress: str,
+    progress_file: str | None,
+    heartbeat_seconds: float,
 ):
     """Build read_index.parquet for Zarr counts by aligning rows to BAM reads."""
     setup_logging()
     from .coverage.index_from_bam import build_read_index_from_bam
 
-    path = build_read_index_from_bam(
-        bam_path=bam,
-        zarr_root=zarr_root,
-        out_index=out_index,
-        zarr_metadata=zarr_metadata_parquet,
-        zarr_reads_fasta=zarr_reads_fasta,
-        zarr_read_key=zarr_read_key,
-        bam_key=bam_key,
-        hash_alg=hash_alg,
-    )
+    try:
+        reporter = ProgressReporter(
+            cast(ProgressMode, progress),
+            progress_file=progress_file,
+            heartbeat_seconds=heartbeat_seconds,
+        )
+    except ValueError as exc:
+        raise click.BadParameter(str(exc), param_hint="--progress-file") from exc
+    with reporter:
+        reporter.phase_started("build_coverage_index")
+        path = build_read_index_from_bam(
+            bam_path=bam,
+            zarr_root=zarr_root,
+            out_index=out_index,
+            zarr_metadata=zarr_metadata_parquet,
+            zarr_reads_fasta=zarr_reads_fasta,
+            zarr_read_key=zarr_read_key,
+            bam_key=bam_key,
+            hash_alg=hash_alg,
+        )
+        reporter.counter("build_coverage_index", "outputs_written", 1, force=True)
+        reporter.phase_completed("build_coverage_index")
     log_info(f"Read index written: {path}")
 
 
@@ -1238,11 +1690,33 @@ def orfs_import_cmd(
     help="Legacy output prefix for feature tables (Parquet).",
 )
 @click.option("--progress/--no-progress", default=True, help="Show progress bars (default: on).")
+@click.option(
+    "--progress-mode",
+    type=click.Choice(["human", "jsonl", "off"]),
+    default=None,
+    help="Optional unified progress mode; the legacy --progress switch remains supported.",
+)
+@click.option(
+    "--progress-file",
+    type=click.Path(dir_okay=False, writable=True, path_type=str),
+    default=None,
+    help="JSONL progress destination (requires --progress-mode jsonl).",
+)
+@click.option(
+    "--heartbeat-seconds",
+    type=click.FloatRange(min=0.0),
+    default=60.0,
+    show_default=True,
+    help="Minimum interval between progress heartbeat events.",
+)
 def features(
     annotation: str,
     out_dir: Optional[str] = None,
     output_prefix: Optional[str] = None,
     progress: bool = True,
+    progress_mode: Optional[str] = None,
+    progress_file: Optional[str] = None,
+    heartbeat_seconds: float = 60.0,
 ):
     """Build an annotation bundle (exons, CDS, features, feature_map, transcripts, loci, manifest)."""
     setup_logging()
@@ -1260,7 +1734,24 @@ def features(
     from .io.annotation_bundle import build_annotation_bundle
 
     assert out_dir is not None  # guarded by the BadParameter check above
-    bdir, paths = build_annotation_bundle(annotation, out_dir, progress=progress)
+    report_mode = cast(ProgressMode, progress_mode or ("human" if progress else "off"))
+    try:
+            reporter = ProgressReporter(
+            report_mode,
+            progress_file=progress_file,
+            heartbeat_seconds=heartbeat_seconds,
+        )
+    except ValueError as exc:
+        raise click.BadParameter(str(exc), param_hint="--progress-file") from exc
+    with reporter:
+        reporter.phase_started("build_features")
+        bdir, paths = build_annotation_bundle(
+            annotation,
+            out_dir,
+            progress=(report_mode == "human" and progress),
+        )
+        reporter.counter("build_features", "outputs_written", len(paths), force=True)
+        reporter.phase_completed("build_features")
     log_info(f"Annotation bundle written at: {bdir}")
 
     # Write legacy outputs if requested
@@ -1390,6 +1881,11 @@ def inspect_cmd(parquet_path: str, limit: int, expand: bool, out_csv: Optional[s
     "--fasta", "fasta_path", help="FASTA for de-novo ORF finding (genome/contig records)."
 )
 @click.option("--sqlite", "sqlite_path", help="Annotation sqlite (translons + translon_blocks).")
+@click.option(
+    "--feature-set",
+    "feature_set_dir",
+    help="Canonical feature-set directory containing translons.parquet and blocks.parquet.",
+)
 # --- de-novo ORF options (with --fasta) ---
 @click.option(
     "--start-codons",
@@ -1446,6 +1942,13 @@ def inspect_cmd(parquet_path: str, limit: int, expand: bool, out_csv: Optional[s
     show_default=True,
     help="Window (nt) around each ORF to search for host-transcript context junctions.",
 )
+@click.option(
+    "--scoring-only",
+    is_flag=True,
+    default=False,
+    help="Write only events, feature_event, and event_overlap; skip relationship/contention tables.",
+)
+@progress_options
 def extract_events_cmd(
     out_dir,
     gtf_path,
@@ -1454,6 +1957,7 @@ def extract_events_cmd(
     bigbed_path,
     fasta_path,
     sqlite_path,
+    feature_set_dir,
     start_codons,
     stop_codons,
     min_len,
@@ -1462,38 +1966,62 @@ def extract_events_cmd(
     chroms,
     context_gtf,
     context_flank,
+    scoring_only,
+    progress,
+    progress_file,
+    heartbeat_seconds,
 ):
     """Extract deduplicated genomic events from a feature source.
 
-    Exactly one of --gtf / --bed12 / --bigbed / --fasta / --sqlite. No annotation
+    Exactly one of --gtf / --bed12 / --bigbed / --fasta / --sqlite / --feature-set. No annotation
     database is required: score annotated CDSs from a GTF, your own ORFs from a
     BED12/bigBed, or find ORFs de-novo in a FASTA.
     """
     setup_logging()
     from .workflows import extract_events_workflow
 
-    n_src = sum(bool(x) for x in (gtf_path, bed12_path, bigbed_path, fasta_path, sqlite_path))
+    n_src = sum(
+        bool(x)
+        for x in (gtf_path, bed12_path, bigbed_path, fasta_path, sqlite_path, feature_set_dir)
+    )
     if n_src != 1:
         raise click.BadParameter(
-            "provide exactly one source: --gtf | --bed12 | --bigbed | --fasta | --sqlite"
+            "provide exactly one source: --gtf | --bed12 | --bigbed | --fasta | --sqlite | --feature-set"
         )
-    summary = extract_events_workflow(
-        out_dir,
-        sqlite_path=sqlite_path or None,
-        gtf_path=gtf_path or None,
-        feature_type=feature_type,
-        bed12_path=bed12_path or None,
-        bigbed_path=bigbed_path or None,
-        fasta_path=fasta_path or None,
-        start_codons=[c.strip() for c in start_codons.split(",") if c.strip()],
-        stop_codons=[c.strip() for c in stop_codons.split(",") if c.strip()],
-        min_len=min_len,
-        max_len=max_len,
-        annotation_version=annotation_version,
-        chroms=list(chroms) or None,
-        context_gtf=context_gtf or None,
-        context_flank=context_flank,
-    )
+    try:
+        reporter = ProgressReporter(
+            progress,
+            progress_file=progress_file,
+            heartbeat_seconds=heartbeat_seconds,
+        )
+    except ValueError as exc:
+        raise click.BadParameter(str(exc), param_hint="--progress-file") from exc
+    with reporter:
+        reporter.phase_started("extract_events")
+        summary = extract_events_workflow(
+            out_dir,
+            sqlite_path=sqlite_path or None,
+            gtf_path=gtf_path or None,
+            feature_type=feature_type,
+            bed12_path=bed12_path or None,
+            bigbed_path=bigbed_path or None,
+            fasta_path=fasta_path or None,
+            feature_set_dir=feature_set_dir or None,
+            start_codons=[c.strip() for c in start_codons.split(",") if c.strip()],
+            stop_codons=[c.strip() for c in stop_codons.split(",") if c.strip()],
+            min_len=min_len,
+            max_len=max_len,
+            annotation_version=annotation_version,
+            chroms=list(chroms) or None,
+            context_gtf=context_gtf or None,
+            context_flank=context_flank,
+            scoring_only=scoring_only,
+        )
+        reporter.counter("extract_events", "events", summary["events"], force=True)
+        reporter.counter(
+            "extract_events", "feature_links", summary["feature_event"], force=True
+        )
+        reporter.phase_completed("extract_events")
     log_info(
         f"Extracted events: {summary['events']} events, "
         f"{summary['feature_event']} feature links, "
@@ -1538,8 +2066,19 @@ def extract_events_cmd(
     help="Skip Phase 1 and use existing offsets.parquet in --out-dir.",
 )
 @click.option("--n-workers", type=int, default=None, help="Worker processes (default: all cores).")
+@progress_options
 def build_psite_index_cmd(
-    matrix_dir, cds_bigbed, cds_gtf, calibration_gtf, out_dir, chrom, skip_calibration, n_workers
+    matrix_dir,
+    cds_bigbed,
+    cds_gtf,
+    calibration_gtf,
+    out_dir,
+    chrom,
+    skip_calibration,
+    n_workers,
+    progress,
+    progress_file,
+    heartbeat_seconds,
 ):
     """Build a P-site index from the cohort matrix (one-time, fast subsequent queries).
 
@@ -1597,33 +2136,59 @@ def build_psite_index_cmd(
     out_path = _Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
 
-    offsets_df = None
-    if not skip_calibration:
-        # Phase 1: calibrate using the FULL annotation (not chrom-filtered)
-        # so all samples get calibrated offsets even for a chrom-restricted build.
-        offsets_df, qc_df = calibrate_cohort(matrix_dir, cal_cds_df, n_workers=n_workers)
-        offsets_df.write_parquet(out_path / "offsets.parquet")
-        qc_df.write_parquet(out_path / "qc_per_sample.parquet")
-        log_info(
-            f"Phase 1 complete: {offsets_df.height} (sample, length) offsets, "
-            f"{qc_df.height} samples QC'd → {out_path}"
+    try:
+        reporter = ProgressReporter(
+            progress,
+            progress_file=progress_file,
+            heartbeat_seconds=heartbeat_seconds,
         )
+    except ValueError as exc:
+        raise click.BadParameter(str(exc), param_hint="--progress-file") from exc
+    with reporter:
+        offsets_df = None
+        if not skip_calibration:
+            # Phase 1: calibrate using the FULL annotation (not chrom-filtered)
+            # so all samples get calibrated offsets even for a chrom-restricted build.
+            reporter.phase_started("calibrate_offsets")
+            offsets_df, qc_df = calibrate_cohort(matrix_dir, cal_cds_df, n_workers=n_workers)
+            offsets_df.write_parquet(out_path / "offsets.parquet")
+            qc_df.write_parquet(out_path / "qc_per_sample.parquet")
+            log_info(
+                f"Phase 1 complete: {offsets_df.height} (sample, length) offsets, "
+                f"{qc_df.height} samples QC'd → {out_path}"
+            )
+            reporter.counter("calibrate_offsets", "offsets", offsets_df.height, force=True)
+            reporter.counter("calibrate_offsets", "samples_qc", qc_df.height, force=True)
+            reporter.phase_completed("calibrate_offsets")
+        else:
+            reporter.phase_skipped("calibrate_offsets", reason="--skip-calibration")
 
-    # Phase 2: build index with baked offsets
-    build_psite_index(
-        matrix_dir,
-        cds_df,
-        out_dir,
-        offsets_df=offsets_df,
-        n_workers=n_workers,
-        chrom=chrom,
-    )
+        # Phase 2: build index with baked offsets
+        reporter.phase_started("build_coverage_index")
+        build_psite_index(
+            matrix_dir,
+            cds_df,
+            out_dir,
+            offsets_df=offsets_df,
+            n_workers=n_workers,
+            chrom=chrom,
+        )
+        reporter.counter(
+            "build_coverage_index",
+            "index_files",
+            sum(1 for path in out_path.rglob("*.parquet")),
+            force=True,
+        )
+        reporter.phase_completed("build_coverage_index")
 
 
 @cli.command("build-matrix-cache")
 @click.option("--matrix-dir", required=True, help="Matrix ROOT directory (all partitions).")
 @click.option("--n-workers", type=int, default=None, help="Worker processes (default: all cores).")
-def build_matrix_cache_cmd(matrix_dir, n_workers):
+@progress_options
+def build_matrix_cache_cmd(
+    matrix_dir, n_workers, progress, progress_file, heartbeat_seconds
+):
     """Pre-build the per-partition (read_id, total_count) cache (one-time).
 
     After this, aggregate score-matrix reads compact per-read totals instead of
@@ -1633,7 +2198,21 @@ def build_matrix_cache_cmd(matrix_dir, n_workers):
     setup_logging()
     from .matrix.rollup import build_read_totals_cache
 
-    summary = build_read_totals_cache(matrix_dir, n_workers=n_workers)
+    try:
+        reporter = ProgressReporter(
+            progress,
+            progress_file=progress_file,
+            heartbeat_seconds=heartbeat_seconds,
+        )
+    except ValueError as exc:
+        raise click.BadParameter(str(exc), param_hint="--progress-file") from exc
+    with reporter:
+        reporter.phase_started("build_matrix_cache")
+        summary = build_read_totals_cache(matrix_dir, n_workers=n_workers)
+        for name in ("partitions", "built", "already_cached", "empty"):
+            if name in summary:
+                reporter.counter("build_matrix_cache", name, int(summary[name]), force=True)
+        reporter.phase_completed("build_matrix_cache")
     log_info(
         f"cache: {summary['built']} built, {summary['already_cached']} existing, "
         f"{summary['empty']} empty ({summary['partitions']} partitions)"
@@ -1733,6 +2312,19 @@ def build_matrix_cache_cmd(matrix_dir, n_workers):
         "clusters support it. Needs a multi-sample source."
     ),
 )
+@click.option(
+    "--batch-rows",
+    type=click.IntRange(min=1),
+    default=None,
+    help="Bounded event rows per chromosome batch for streaming matrix scoring.",
+)
+@click.option(
+    "--batch-chrom",
+    is_flag=True,
+    default=False,
+    help="Process each event partition/chromosome as one scoring batch (mutually exclusive with --batch-rows).",
+)
+@progress_options
 def score_matrix_cmd(
     events_dir,
     matrix_dir,
@@ -1748,6 +2340,11 @@ def score_matrix_cmd(
     calibration_gtf,
     registration,
     cluster_profiles,
+    batch_rows,
+    batch_chrom,
+    progress,
+    progress_file,
+    heartbeat_seconds,
 ):
     """Score extracted events against the sparse annotation-scale matrix.
 
@@ -1762,6 +2359,8 @@ def score_matrix_cmd(
     from .io.matrix import discover_partitions
     from .workflows import score_matrix_workflow
 
+    batch_rows = _effective_batch_rows(batch_rows, batch_chrom)
+
     if bool(matrix_dir) == bool(partitions):
         raise click.BadParameter(
             "provide exactly one of --matrix-dir (recommended) or --partitions"
@@ -1772,21 +2371,38 @@ def score_matrix_cmd(
     log_info(f"Scoring against {len(part_dirs)} matrix partitions")
     log_info(f"Reading offset-corrected coverage from P-site index {psite_index_dir}")
 
-    written = score_matrix_workflow(
-        events_dir,
-        part_dirs,
-        store_dir,
-        data_version=data_version,
-        annotation_version=annotation_version,
-        psite_index_dir=psite_index_dir,
-        sample_names=list(sample_names) or None,
-        n_workers=n_workers,
-        context_gtf=context_gtf,
-        mappability_bigwig=mappability_bigwig,
-        calibration_gtf=calibration_gtf,
-        registration=registration,
-        cluster_profiles=cluster_profiles,
-    )
+    try:
+        reporter = ProgressReporter(
+            progress,
+            progress_file=progress_file,
+            heartbeat_seconds=heartbeat_seconds,
+        )
+    except ValueError as exc:
+        raise click.BadParameter(str(exc), param_hint="--progress-file") from exc
+    with reporter:
+        reporter.phase_started("validate_inputs")
+        reporter.phase_completed("validate_inputs")
+        reporter.phase_started("score_evidence")
+        written = score_matrix_workflow(
+            events_dir,
+            part_dirs,
+            store_dir,
+            data_version=data_version,
+            annotation_version=annotation_version,
+            psite_index_dir=psite_index_dir,
+            sample_names=list(sample_names) or None,
+            n_workers=n_workers,
+            context_gtf=context_gtf,
+            mappability_bigwig=mappability_bigwig,
+            calibration_gtf=calibration_gtf,
+            registration=registration,
+            cluster_profiles=cluster_profiles,
+            progress_callback=_progress_callback(reporter),
+            batch_rows=batch_rows,
+        )
+        reporter.phase_completed("score_evidence")
+        reporter.phase_started("write_outputs")
+        reporter.phase_completed("write_outputs")
     log_info(f"Scores written: {written or '(no events scored)'}")
 
 
@@ -1903,6 +2519,19 @@ def score_matrix_cmd(
         "clusters support it. Needs a multi-sample source."
     ),
 )
+@click.option(
+    "--batch-rows",
+    type=click.IntRange(min=1),
+    default=None,
+    help="Bounded event rows per chromosome batch for streaming BAM scoring.",
+)
+@click.option(
+    "--batch-chrom",
+    is_flag=True,
+    default=False,
+    help="Process each event partition/chromosome as one scoring batch (mutually exclusive with --batch-rows).",
+)
+@progress_options
 def score_bams_cmd(
     events_dir,
     bams,
@@ -1921,11 +2550,18 @@ def score_bams_cmd(
     calibration_gtf,
     registration,
     cluster_profiles,
+    batch_rows,
+    batch_chrom,
+    progress,
+    progress_file,
+    heartbeat_seconds,
 ):
     """Score extracted events against 1-20 genome- or transcriptome-aligned BAMs."""
     setup_logging()
     from .model import OffsetParams
     from .workflows import score_bams_workflow
+
+    batch_rows = _effective_batch_rows(batch_rows, batch_chrom)
 
     exon_df = None
     if transcriptome:
@@ -1939,23 +2575,40 @@ def score_bams_cmd(
     offsets = OffsetParams(
         method=offset_method, global_offset=global_offset, offsets_file=offsets_file
     )
-    written = score_bams_workflow(
-        events_dir,
-        list(bams),
-        store_dir,
-        data_version=data_version,
-        annotation_version=annotation_version,
-        offsets=offsets,
-        sample_names=list(sample_names) or None,
-        multimap=multimap,
-        transcriptome=transcriptome,
-        exon_df=exon_df,
-        context_gtf=context_gtf,
-        mappability_bigwig=mappability_bigwig,
-        calibration_gtf=calibration_gtf,
-        registration=registration,
-        cluster_profiles=cluster_profiles,
-    )
+    try:
+        reporter = ProgressReporter(
+            progress,
+            progress_file=progress_file,
+            heartbeat_seconds=heartbeat_seconds,
+        )
+    except ValueError as exc:
+        raise click.BadParameter(str(exc), param_hint="--progress-file") from exc
+    with reporter:
+        reporter.phase_started("validate_inputs")
+        reporter.phase_completed("validate_inputs")
+        reporter.phase_started("score_evidence")
+        written = score_bams_workflow(
+            events_dir,
+            list(bams),
+            store_dir,
+            data_version=data_version,
+            annotation_version=annotation_version,
+            offsets=offsets,
+            sample_names=list(sample_names) or None,
+            multimap=multimap,
+            transcriptome=transcriptome,
+            exon_df=exon_df,
+            context_gtf=context_gtf,
+            mappability_bigwig=mappability_bigwig,
+            calibration_gtf=calibration_gtf,
+            registration=registration,
+            cluster_profiles=cluster_profiles,
+            progress_callback=_progress_callback(reporter),
+            batch_rows=batch_rows,
+        )
+        reporter.phase_completed("score_evidence")
+        reporter.phase_started("write_outputs")
+        reporter.phase_completed("write_outputs")
     log_info(f"Scores written: {written or '(no events scored)'}")
 
 
@@ -2056,6 +2709,25 @@ def score_bams_cmd(
         "clusters support it. Needs a multi-sample source."
     ),
 )
+@click.option(
+    "--batch-rows",
+    type=click.IntRange(min=1),
+    default=None,
+    help="Bounded event rows per chromosome batch for score-bigwig.",
+)
+@click.option(
+    "--batch-chrom",
+    is_flag=True,
+    default=False,
+    help="Process each event partition/chromosome as one scoring batch (mutually exclusive with --batch-rows).",
+)
+@click.option(
+    "--resume",
+    is_flag=True,
+    default=False,
+    help="Resume an interrupted partitioned BigWig run from its atomic checkpoint.",
+)
+@progress_options
 def score_bigwig_cmd(
     events_dir,
     bigwigs,
@@ -2071,6 +2743,12 @@ def score_bigwig_cmd(
     calibration_gtf,
     registration,
     cluster_profiles,
+    batch_rows,
+    batch_chrom,
+    resume,
+    progress,
+    progress_file,
+    heartbeat_seconds,
 ):
     """Score extracted events against 1-N genomic bigwig coverage tracks.
 
@@ -2084,6 +2762,17 @@ def score_bigwig_cmd(
     """
     setup_logging()
     from .workflows import score_bigwigs_workflow
+
+    batch_rows = _effective_batch_rows(batch_rows, batch_chrom)
+
+    try:
+        reporter = ProgressReporter(
+            progress,
+            progress_file=progress_file,
+            heartbeat_seconds=heartbeat_seconds,
+        )
+    except ValueError as exc:
+        raise click.BadParameter(str(exc), param_hint="--progress-file") from exc
 
     has_plain = bool(bigwigs)
     has_stranded = bool(forward_bigwigs) or bool(reverse_bigwigs)
@@ -2104,21 +2793,31 @@ def score_bigwig_cmd(
         if stranded
         else list(bigwigs)
     )
-    written = score_bigwigs_workflow(
-        events_dir,
-        entries,
-        store_dir,
-        data_version=data_version,
-        annotation_version=annotation_version,
-        sample_names=list(sample_names) or None,
-        stranded=stranded,
-        track_site=track_site,
-        context_gtf=context_gtf,
-        mappability_bigwig=mappability_bigwig,
-        calibration_gtf=calibration_gtf,
-        registration=registration,
-        cluster_profiles=cluster_profiles,
-    )
+    with reporter:
+        reporter.phase_started("validate_inputs")
+        reporter.phase_completed("validate_inputs")
+        reporter.phase_started("score_evidence")
+        written = score_bigwigs_workflow(
+            events_dir,
+            entries,
+            store_dir,
+            data_version=data_version,
+            annotation_version=annotation_version,
+            sample_names=list(sample_names) or None,
+            stranded=stranded,
+            track_site=track_site,
+            context_gtf=context_gtf,
+            mappability_bigwig=mappability_bigwig,
+            calibration_gtf=calibration_gtf,
+            registration=registration,
+            cluster_profiles=cluster_profiles,
+            progress_callback=_progress_callback(reporter),
+            batch_rows=batch_rows,
+            resume=resume,
+        )
+        reporter.phase_completed("score_evidence")
+        reporter.phase_started("write_outputs")
+        reporter.phase_completed("write_outputs")
     log_info(f"Scores written: {written or '(no events scored)'}")
 
 
@@ -2171,6 +2870,7 @@ def score_bigwig_cmd(
     show_default=True,
     help="Scale applied to the composite consequentiality score.",
 )
+@progress_options
 def report_cmd(
     store_dir,
     events_dir,
@@ -2180,6 +2880,9 @@ def report_cmd(
     min_tier_confidence,
     min_expression_percentile,
     context_weight,
+    progress,
+    progress_file,
+    heartbeat_seconds,
 ):
     """Compose a per-translon report from scored events and apply the policy."""
     setup_logging()
@@ -2191,18 +2894,80 @@ def report_cmd(
         min_expression_percentile=min_expression_percentile,
         context_weight=context_weight,
     )
-    rep = report_workflow(
-        store_dir,
-        events_dir,
-        out_path,
-        data_version=data_version,
-        tier=tier,
-        policy=policy,
-    )
+    try:
+        reporter = ProgressReporter(
+            progress,
+            progress_file=progress_file,
+            heartbeat_seconds=heartbeat_seconds,
+        )
+    except ValueError as exc:
+        raise click.BadParameter(str(exc), param_hint="--progress-file") from exc
+    with reporter:
+        reporter.phase_started("compose_report")
+        rep = report_workflow(
+            store_dir,
+            events_dir,
+            out_path,
+            data_version=data_version,
+            tier=tier,
+            policy=policy,
+        )
+        reporter.phase_completed("compose_report")
     n_conseq = (
         int(rep["consequential"].sum()) if "consequential" in rep.columns and rep.height else 0
     )
     log_info(f"Report written: {out_path} ({rep.height} translons, {n_conseq} consequential)")
+
+
+@cli.command("annotation-report")
+@click.option("--events-dir", required=True, type=click.Path(exists=True, file_okay=False, path_type=str))
+@click.option("--store-dir", required=True, type=click.Path(exists=True, file_okay=False, path_type=str))
+@click.option("--annotation-dir", required=True, type=click.Path(exists=True, file_okay=False, path_type=str))
+@click.option("--data-version", required=True)
+@click.option("--gtf", required=True, type=click.Path(exists=True, dir_okay=False, path_type=str))
+@click.option("--fasta", required=True, type=click.Path(exists=True, dir_okay=False, path_type=str))
+@click.option("--out-dir", required=True, type=click.Path(file_okay=False, path_type=str))
+@click.option("--tier", default=None, help="Score tier; defaults to the only tier or aggregate.")
+@click.option("--forward-bigwig", default=None, type=click.Path(exists=True, dir_okay=False, path_type=str))
+@click.option("--reverse-bigwig", default=None, type=click.Path(exists=True, dir_okay=False, path_type=str))
+@click.option("--metagene-window", default=60, show_default=True, type=click.IntRange(min=1))
+def annotation_report_cmd(
+    events_dir,
+    store_dir,
+    annotation_dir,
+    data_version,
+    gtf,
+    fasta,
+    out_dir,
+    tier,
+    forward_bigwig,
+    reverse_bigwig,
+    metagene_window,
+):
+    """Generate a standalone HTML, table, and plot report for one annotation run."""
+    setup_logging()
+    if bool(forward_bigwig) != bool(reverse_bigwig):
+        raise click.UsageError("provide both --forward-bigwig and --reverse-bigwig, or neither")
+    from .annotation_report import generate_annotation_report
+
+    summary = generate_annotation_report(
+        events_dir=events_dir,
+        store_dir=store_dir,
+        annotation_dir=annotation_dir,
+        data_version=data_version,
+        gtf=gtf,
+        fasta=fasta,
+        out_dir=out_dir,
+        tier=tier,
+        forward_bigwig=forward_bigwig,
+        reverse_bigwig=reverse_bigwig,
+        metagene_window=metagene_window,
+    )
+    log_info(
+        f"Annotation report written: {out_dir} "
+        f"({summary['counts']['unique_events']} unique events, "
+        f"{summary['counts']['features']} features)"
+    )
 
 
 @cli.command("consequential")
@@ -2233,8 +2998,16 @@ def report_cmd(
     show_default=True,
     help="Scale applied to the composite consequentiality score.",
 )
+@progress_options
 def consequential_cmd(
-    report_path: str, out_path: str, min_tier_confidence, min_expression_percentile, context_weight
+    report_path: str,
+    out_path: str,
+    min_tier_confidence,
+    min_expression_percentile,
+    context_weight,
+    progress,
+    progress_file,
+    heartbeat_seconds,
 ):
     """Apply the consequentiality policy to an existing per-translon report."""
     setup_logging()
@@ -2246,13 +3019,28 @@ def consequential_cmd(
         min_expression_percentile=min_expression_percentile,
         context_weight=context_weight,
     )
-    report = (
-        pl.read_parquet(report_path)
-        if report_path.endswith(".parquet")
-        else pl.read_csv(report_path)
-    )
-    out = consequential_workflow(report, policy)
-    out.write_parquet(out_path)
+    try:
+        reporter = ProgressReporter(
+            progress,
+            progress_file=progress_file,
+            heartbeat_seconds=heartbeat_seconds,
+        )
+    except ValueError as exc:
+        raise click.BadParameter(str(exc), param_hint="--progress-file") from exc
+    with reporter:
+        reporter.phase_started("load_report")
+        report = (
+            pl.read_parquet(report_path)
+            if report_path.endswith(".parquet")
+            else pl.read_csv(report_path)
+        )
+        reporter.phase_completed("load_report")
+        reporter.phase_started("apply_policy")
+        out = consequential_workflow(report, policy)
+        from .utils.io import write_parquet_atomic
+
+        write_parquet_atomic(out, out_path)
+        reporter.phase_completed("apply_policy")
     log_info(f"Consequentiality labels written: {out_path}")
 
 
@@ -2267,6 +3055,11 @@ def consequential_cmd(
 @click.option("--bigbed", "bigbed_path", help="bigBed (BED12) feature file.")
 @click.option("--fasta", "fasta_path", help="FASTA for de-novo ORF finding.")
 @click.option("--sqlite", "sqlite_path", help="Annotation sqlite (translons + translon_blocks).")
+@click.option(
+    "--feature-set",
+    "feature_set_dir",
+    help="Canonical feature-set directory containing translons.parquet and blocks.parquet.",
+)
 @click.option("--start-codons", default="ATG", show_default=True, help="Start codons for --fasta.")
 @click.option(
     "--stop-codons", default="TAA,TAG,TGA", show_default=True, help="Stop codons for --fasta."
@@ -2447,6 +3240,19 @@ def consequential_cmd(
         "clusters support it. Needs a multi-sample source."
     ),
 )
+@click.option(
+    "--batch-rows",
+    type=click.IntRange(min=1),
+    default=None,
+    help="Bounded event rows per chromosome batch for the scoring stage.",
+)
+@click.option(
+    "--batch-chrom",
+    is_flag=True,
+    default=False,
+    help="Process each event partition/chromosome as one scoring batch (mutually exclusive with --batch-rows).",
+)
+@progress_options
 def pipeline_cmd(
     out_dir,
     gtf_path,
@@ -2455,6 +3261,7 @@ def pipeline_cmd(
     bigbed_path,
     fasta_path,
     sqlite_path,
+    feature_set_dir,
     start_codons,
     stop_codons,
     matrix_dir,
@@ -2482,10 +3289,15 @@ def pipeline_cmd(
     calibration_gtf,
     registration,
     cluster_profiles,
+    batch_rows,
+    batch_chrom,
+    progress,
+    progress_file,
+    heartbeat_seconds,
 ):
     """One-shot event-scoring run: extract-events → score → report.
 
-    Feature source (exactly one): --gtf / --bed12 / --bigbed / --fasta / --sqlite.
+    Feature source (exactly one): --gtf / --bed12 / --bigbed / --fasta / --sqlite / --feature-set.
     Coverage source (exactly one): --matrix-dir (whole sharded matrix), --bam
     (1-20 BAMs), or bigwigs (--bigwig, or --forward-bigwig/--reverse-bigwig
     pairs). Equivalent to running extract-events, score-matrix/score-bams/
@@ -2499,6 +3311,8 @@ def pipeline_cmd(
     from .io.matrix import discover_partitions
     from .model import ConsequentialityPolicy, OffsetParams
     from .workflows import pipeline_workflow
+
+    batch_rows = _effective_batch_rows(batch_rows, batch_chrom)
 
     if forward_bigwigs or reverse_bigwigs:
         if len(forward_bigwigs) != len(reverse_bigwigs):
@@ -2522,10 +3336,13 @@ def pipeline_cmd(
             "provide exactly one coverage source: --matrix-dir (matrix mode), --bam "
             "(BAM mode), or --bigwig / --forward-bigwig+--reverse-bigwig (bigwig mode)"
         )
-    n_src = sum(bool(x) for x in (gtf_path, bed12_path, bigbed_path, fasta_path, sqlite_path))
+    n_src = sum(
+        bool(x)
+        for x in (gtf_path, bed12_path, bigbed_path, fasta_path, sqlite_path, feature_set_dir)
+    )
     if n_src != 1:
         raise click.BadParameter(
-            "provide exactly one feature source: --gtf | --bed12 | --bigbed | --fasta | --sqlite"
+            "provide exactly one feature source: --gtf | --bed12 | --bigbed | --fasta | --sqlite | --feature-set"
         )
     partition_dirs = [str(p) for p in discover_partitions(matrix_dir)] if matrix_dir else None
     if partition_dirs:
@@ -2545,41 +3362,55 @@ def pipeline_cmd(
         min_tier_confidence=min_tier_confidence,
         min_expression_percentile=min_expression_percentile,
     )
-    paths = pipeline_workflow(
-        out_dir,
-        partition_dirs=partition_dirs,
-        bams=list(bams) or None,
-        bigwigs=bigwig_arg or None,
-        stranded=stranded,
-        data_version=data_version,
-        chroms=list(chroms) or None,
-        annotation_version=annotation_version,
-        offsets=OffsetParams(
-            method=offset_method, global_offset=global_offset, offsets_file=offsets_file
-        ),
-        sample_names=list(sample_names) or None,
-        track_site=track_site,
-        transcriptome=transcriptome,
-        n_workers=n_workers,
-        exon_df=exon_df,
-        policy=policy,
-        context_gtf=context_gtf,
-        context_flank=context_flank,
-        mappability_bigwig=mappability_bigwig,
-        calibration_gtf=calibration_gtf,
-        registration=registration,
-        cluster_profiles=cluster_profiles,
-        psite_index_dir=psite_index_dir,
-        # feature source forwarded to extract-events
-        sqlite_path=sqlite_path or None,
-        gtf_path=gtf_path or None,
-        feature_type=feature_type,
-        bed12_path=bed12_path or None,
-        bigbed_path=bigbed_path or None,
-        fasta_path=fasta_path or None,
-        start_codons=[c.strip() for c in start_codons.split(",") if c.strip()],
-        stop_codons=[c.strip() for c in stop_codons.split(",") if c.strip()],
-    )
+    try:
+        reporter = ProgressReporter(
+            progress,
+            progress_file=progress_file,
+            heartbeat_seconds=heartbeat_seconds,
+        )
+    except ValueError as exc:
+        raise click.BadParameter(str(exc), param_hint="--progress-file") from exc
+    with reporter:
+        reporter.phase_started("pipeline")
+        paths = pipeline_workflow(
+            out_dir,
+            partition_dirs=partition_dirs,
+            bams=list(bams) or None,
+            bigwigs=bigwig_arg or None,
+            stranded=stranded,
+            data_version=data_version,
+            chroms=list(chroms) or None,
+            annotation_version=annotation_version,
+            offsets=OffsetParams(
+                method=offset_method, global_offset=global_offset, offsets_file=offsets_file
+            ),
+            sample_names=list(sample_names) or None,
+            track_site=track_site,
+            transcriptome=transcriptome,
+            n_workers=n_workers,
+            exon_df=exon_df,
+            policy=policy,
+            context_gtf=context_gtf,
+            context_flank=context_flank,
+            mappability_bigwig=mappability_bigwig,
+            calibration_gtf=calibration_gtf,
+            registration=registration,
+            cluster_profiles=cluster_profiles,
+            batch_rows=batch_rows,
+            progress_callback=_progress_callback(reporter),
+            psite_index_dir=psite_index_dir,
+            # feature source forwarded to extract-events
+            sqlite_path=sqlite_path or None,
+            gtf_path=gtf_path or None,
+            feature_type=feature_type,
+            bed12_path=bed12_path or None,
+            bigbed_path=bigbed_path or None,
+            fasta_path=fasta_path or None,
+            feature_set_dir=feature_set_dir or None,
+            start_codons=[c.strip() for c in start_codons.split(",") if c.strip()],
+            stop_codons=[c.strip() for c in stop_codons.split(",") if c.strip()],
+        )
+        reporter.phase_completed("pipeline")
     log_info(f"Pipeline complete: {paths['report']}")
 
 

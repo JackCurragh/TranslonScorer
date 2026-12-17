@@ -22,8 +22,11 @@ decide              — one raw evidence dict → {eligibility, call, call_reaso
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
 
 import polars as pl
+
+from TranslonScorer.scoring.boundary import summarize_boundary_evidence
 
 # Boundary window sizes whose periodicity tests can resolve a borderline step.
 FLANKS = (9, 18, 30, 60)
@@ -170,6 +173,37 @@ def apply_aspect_calls(
         pl.lit(policy.name).alias("policy"),
         pl.lit(policy.version).alias("policy_version"),
     )
+    # Keep the multi-scale evidence summary separate from the aspect call.
+    # It is derived from the stored evidence and never replaces raw metrics or
+    # changes the existing call thresholds.
+    if "evidence" in out.columns:
+        out = out.with_columns(
+            pl.when(pl.col("aspect").is_in(["init", "term"]))
+            .then(
+                pl.col("evidence").map_elements(
+                    lambda value: summarize_boundary_evidence(
+                        json.loads(value) if value else {}
+                    ),
+                    return_dtype=pl.Struct(
+                        [
+                            pl.Field("boundary_evidence_state", pl.Utf8),
+                            pl.Field("n_flanks_available", pl.Int64),
+                            pl.Field("n_density_tested", pl.Int64),
+                            pl.Field("n_density_support", pl.Int64),
+                            pl.Field("n_density_contradicted", pl.Int64),
+                            pl.Field("n_periodicity_tested", pl.Int64),
+                            pl.Field("n_periodicity_support", pl.Int64),
+                            pl.Field("n_uniformity_tested", pl.Int64),
+                            pl.Field("n_uniformity_support", pl.Int64),
+                            pl.Field("n_lens_support", pl.Int64),
+                            pl.Field("n_scales_supported", pl.Int64),
+                        ]
+                    ),
+                )
+            )
+            .otherwise(None)
+            .alias("boundary_evidence_summary")
+        ).unnest("boundary_evidence_summary")
     if "map_track_mean" in out.columns:
         out = out.with_columns(
             pl.when(pl.col("map_track_mean").is_not_null())

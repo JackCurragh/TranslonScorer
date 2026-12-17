@@ -199,7 +199,7 @@ def test_periodicity_resolves_ambiguous_on_minus_strand_too():
 def test_score_initiation_event_carries_boundary_axes_by_flank():
     coverage = {p: (30.0 if p % 3 == 0 else 5.0) for p in range(100, 200)}
     s = score_initiation_event(100, 1, coverage, params=_PARAMS)
-    assert set(s["boundary_axes_by_flank"]) == {9, 18, 30, 60}
+    assert set(s["boundary_axes_by_flank"]) == {6, 9, 18, 30, 60}
     for axes in s["boundary_axes_by_flank"].values():
         assert "periodicity_body" in axes
 
@@ -217,7 +217,7 @@ def test_score_termination_event_minus_strand_spliced_does_not_crash():
         100, -1, coverage, params=_PARAMS, chrom="chr1", splice_context=splice_ctx
     )
     assert s["flank_spliced"] is True
-    assert set(s["boundary_axes_by_flank"]) == {9, 18, 30, 60}
+    assert set(s["boundary_axes_by_flank"]) == {6, 9, 18, 30, 60}
 
 
 # ---------------------------------------------------------------------------

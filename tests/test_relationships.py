@@ -8,6 +8,7 @@ from TranslonScorer.events import _contention, event_overlaps, extract_events
 from TranslonScorer.relationships import (
     RELATIONS,
     candidate_relationships,
+    explain_attribution,
     shared_event_relationships,
 )
 
@@ -115,6 +116,33 @@ def test_shared_event_relationships_are_derived_not_stored():
     }
     trunc = shared.filter((pl.col("feature_id") == "TRUNC") & (pl.col("other_feature_id") == "CDS"))
     assert trunc["relation"].to_list() == ["shares_stop"]
+
+
+def test_attribution_explanation_is_explicit_and_does_not_reweight_scores():
+    events, fe, _ = _inputs()
+    rel, cont = candidate_relationships(events, fe)
+    elong_ids = events.filter(pl.col("type") == "elongation")["event_id"].to_list()
+    scores = pl.DataFrame(
+        {
+            "event_id": pl.Series(elong_ids, dtype=pl.UInt64),
+            "aspect": ["elongation"] * len(elong_ids),
+            "metric": [0.8] * len(elong_ids),
+            "unavailable_reason": [None] * len(elong_ids),
+        }
+    )
+    explanation = explain_attribution(events, fe, scores, relationships=rel, contention=cont)
+    rows = {row["feature_id"]: row for row in explanation.iter_rows(named=True)}
+    assert rows["UORF"]["attribution_state"] == "UNIQUE_EVENT_SUPPORT"
+    assert rows["OOF"]["attribution_state"] == "COMPETING_MODELS"
+    assert rows["CDS"]["relationship_graph_complete"] is True
+    assert "other_frame_or_nested_overlap" in rows["OOF"]["attribution_reason"]
+
+    unavailable = scores.with_columns(
+        pl.lit("provider_cannot_measure").alias("unavailable_reason"),
+        pl.lit(None, dtype=pl.Float64).alias("metric"),
+    )
+    untestable = explain_attribution(events, fe, unavailable, relationships=rel, contention=cont)
+    assert set(untestable["attribution_state"]) == {"ATTRIBUTION_UNTESTABLE"}
 
 
 def test_extraction_writes_relationship_tables(tmp_path):

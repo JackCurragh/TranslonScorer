@@ -227,6 +227,56 @@ def test_bam_set_provider_mappability_ledger_empty():
         assert col in result.columns
 
 
+def test_bam_set_provider_mappability_ledger_counts_competing_reads(tmp_path):
+    """The opt-in ledger counts NH and records events sharing an observation."""
+    pysam = pytest.importorskip("pysam")
+    from TranslonScorer.coverage.bam import BamSetProvider
+    from TranslonScorer.model import OffsetParams
+
+    unsorted = tmp_path / "input.bam"
+    sorted_bam = tmp_path / "sorted.bam"
+    header = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chr1", "LN": 1000}]}
+    with pysam.AlignmentFile(str(unsorted), "wb", header=header) as out:
+        for qname, start, nh, secondary in (
+            ("unique", 100, 1, False),
+            ("multi", 115, 2, False),
+            ("multi", 300, 2, True),
+        ):
+            rec = pysam.AlignedSegment()
+            rec.query_name = qname
+            rec.query_sequence = "A" * 30
+            rec.flag = 256 if secondary else 0
+            rec.reference_id = 0
+            rec.reference_start = start
+            rec.mapping_quality = 60
+            rec.cigar = [(0, 30)]
+            rec.query_qualities = pysam.qualitystring_to_array("I" * 30)
+            rec.set_tag("NH", nh)
+            out.write(rec)
+    pysam.sort("-o", str(sorted_bam), str(unsorted))
+    pysam.index(str(sorted_bam))
+
+    events = pl.DataFrame(
+        {
+            "event_id": pl.Series([1, 2], dtype=pl.UInt64),
+            "chrom": ["chr1", "chr1"],
+            "start": [100, 140],
+            "end": [130, 170],
+            "strand": [1, 1],
+        }
+    )
+    ledger = BamSetProvider(
+        [sorted_bam], offsets=OffsetParams(method="global", global_offset=12)
+    ).mappability_ledger(events)
+    rows = {int(row["event_id"]): row for row in ledger.iter_rows(named=True)}
+    assert rows[1]["unique_reads"] == 1.0
+    assert rows[1]["multimapper_reads"] == 1.0
+    assert rows[1]["mean_loci_per_multiread"] == 2.0
+    assert rows[1]["competing_event_ids"] == "[2]"
+    assert rows[2]["unique_reads"] == 0.0
+    assert rows[2]["competing_event_ids"] == "[1]"
+
+
 # ---------------------------------------------------------------------------
 # Real-data tests (skipped unless SRR11005875.bam is present)
 # ---------------------------------------------------------------------------

@@ -78,6 +78,36 @@ def test_window_profile_shape_columns():
     assert row["codon_dispersion"] > 1  # concentrated, not Poisson-like
 
 
+def test_observable_codon_breadth_is_reported_separately():
+    start = 3000
+    cov = {start + 3 * k: 6.0 for k in range(0, 20, 2)}
+    rows = _measure([(1, "init", start, start + 1, 1, None)], cov)
+    w = derived.boundary_profile(_family(rows, "boundary_window")).filter(
+        (pl.col("window_side") == "downstream") & (pl.col("window_nt") == 60)
+    ).row(0, named=True)
+    assert w["n_codons"] == 20
+    assert w["n_codons_observable"] == 10
+    assert w["codon_breadth_candidate_frame"] == pytest.approx(10 / 20)
+    assert w["codon_breadth_candidate_frame_observable"] == pytest.approx(1.0)
+
+
+def test_prior_adjusted_frame_composition_is_not_a_call():
+    start = 3000
+    cov = {}
+    for k in range(20):
+        base = start + 3 * k
+        cov.update({base: 6.0, base + 1: 3.0, base + 2: 1.0})
+    rows = _measure([(1, "init", start, start + 1, 1, None)], cov)
+    w = _family(rows, "boundary_window").filter(
+        (pl.col("window_side") == "downstream") & (pl.col("window_nt") == 60)
+    )
+    out = derived.prior_adjusted_frame_composition(w, (0.6, 0.3, 0.1))
+    row = out.row(0, named=True)
+    assert row["observed_frame0_fraction"] == pytest.approx(0.6)
+    assert row["frame0_log2_enrichment_vs_prior"] == pytest.approx(0.0, abs=1e-5)
+    assert row["frame_composition_js_distance"] == pytest.approx(0.0, abs=1e-5)
+
+
 # ---------------------------------------------------------------------------
 # Elongation: local frame stability, concentration, gaps (§17.4–§17.6)
 # ---------------------------------------------------------------------------
@@ -211,7 +241,7 @@ def test_the_stop_codon_peak_ranks_first_with_no_displacement():
     cov = {p: 4.0 for p in range(3000, 3300, 3)}
     cov[3294] = 80.0  # P-site on the last sense codon: the A-site is on the stop codon
     peak = derived.site_peak_enrichment(_family(_stop(cov), "site_peak"))
-    assert peak["window_nt"].to_list() == [9, 18, 30, 60]
+    assert peak["window_nt"].to_list() == [6, 9, 18, 30, 60]
     assert peak["candidate_is_window_max"].all()
     assert (peak["max_codon_offset"] == 0).all() and (peak["peak_width_codons"] == 1).all()
     assert (peak["candidate_codon_frame_0_fraction"] == 1.0).all()

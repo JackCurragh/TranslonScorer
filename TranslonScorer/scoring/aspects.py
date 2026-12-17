@@ -16,6 +16,7 @@ score_junction_event    — splice-junction confident-spanning count + psi
 
 from __future__ import annotations
 
+import json
 import math
 import statistics
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -29,6 +30,7 @@ from TranslonScorer.scoring.primitives import (
     abs_frame,
     codon_bins,
     codon_levels,
+    orf_signal_fragment,
     orf_signal_vector,
     project_flank,
 )
@@ -254,6 +256,7 @@ def _boundary_window_row(
     codon_sums = [sum(vals[i : i + 3]) for i in range(0, len(vals), 3)]
     median, _, total = codon_levels(coverage, positions)
     ranked = sorted(codon_sums, reverse=True)
+    n_signal = sum(1 for s in codon_sums if s > 0)
     return {
         "feature_family": "boundary_window",
         "window_side": side,
@@ -261,7 +264,14 @@ def _boundary_window_row(
         "signal": float(total),
         "median_codon_signal": float(median),
         "n_codons": n_codons,
-        "n_codons_covered": sum(1 for s in codon_sums if s > 0),
+        # For sparse coverage providers, a codon is conservatively observable
+        # only when the queried window contains signal. Keep this distinct from
+        # n_codons: zero-signal codons must not silently become evidence of a
+        # frame proportion. A future mappability-aware provider can replace
+        # this with a stronger denominator without changing downstream names.
+        "n_codons_observable": n_signal,
+        "n_codons_covered": n_signal,
+        "n_codons_frame_testable": sum(1 for s in codon_sums if s >= 1.0),
         "frame_0": float(sum(vals[0::3])),
         "frame_1": float(sum(vals[1::3])),
         "frame_2": float(sum(vals[2::3])),
@@ -453,7 +463,7 @@ def score_initiation_event(
     strand: int,
     coverage: Dict[int, float],
     *,
-    flanks: Sequence[int] = (9, 18, 30, 60),
+    flanks: Optional[Sequence[int]] = None,
     params: MeasurementParams = _DEFAULT_PARAMS,
     chrom: Optional[str] = None,
     splice_context: Optional[SpliceContext] = None,
@@ -466,6 +476,7 @@ def score_initiation_event(
     across a nearby intron instead of read as raw flanking genomic bases —
     see project_flank. Omit for the legacy flat-genomic behaviour.
     """
+    flanks = tuple(params.boundary_flanks_nt if flanks is None else flanks)
     s = _step_score(
         start_pos,
         strand,
@@ -490,7 +501,7 @@ def score_termination_event(
     strand: int,
     coverage: Dict[int, float],
     *,
-    flanks: Sequence[int] = (9, 18, 30, 60),
+    flanks: Optional[Sequence[int]] = None,
     params: MeasurementParams = _DEFAULT_PARAMS,
     chrom: Optional[str] = None,
     splice_context: Optional[SpliceContext] = None,
@@ -503,6 +514,7 @@ def score_termination_event(
     nearby intron instead of read as raw flanking genomic bases — see
     project_flank. Omit for the legacy flat-genomic behaviour.
     """
+    flanks = tuple(params.boundary_flanks_nt if flanks is None else flanks)
     # The step is measured across the boundary AFTER the stop codon — the
     # base following term_pos in transcript order — so every window starts
     # on codon position 1 and the stop codon is the last upstream codon.
@@ -892,6 +904,7 @@ def elongation_measurements(
     profile: dict,
     competitor_frames: Optional[Dict[int, int]] = None,
     vec: Optional[_np.ndarray] = None,
+    fragment: Optional[dict] = None,
     window_codons: int = 20,
 ) -> List[dict]:
     """``frame_composition`` rows for one block — ``whole``, ``clean`` and
@@ -939,6 +952,15 @@ def elongation_measurements(
     ]
     if vec is not None:
         rows.append(frame_window_row(vec, window_codons))
+    if fragment is not None:
+        rows.append(
+            {
+                "feature_family": "cif_block_fragment",
+                "window_side": "whole",
+                "window_nt": span_nt,
+                "fragment_json": json.dumps(fragment, separators=(",", ":")),
+            }
+        )
     return rows
 
 
@@ -1033,6 +1055,7 @@ def score_elongation_event(
     _cov_pos = _np.array([p for p in range(start, end) if coverage.get(p)], dtype=_np.int64)
     _cov_cnt = _np.array([float(coverage[int(p)]) for p in _cov_pos], dtype=float)
     _vec = orf_signal_vector(_cov_pos, _cov_cnt, start, end, a_e, strand)
+    _fragment = orf_signal_fragment(_cov_pos, _cov_cnt, start, end, a_e, strand)
 
     ev = elongation_evidence(
         n,
@@ -1058,6 +1081,7 @@ def score_elongation_event(
         profile=ev["codon_profile"],
         competitor_frames=comp_frame,
         vec=_vec,
+        fragment=_fragment,
         window_codons=params.frame_window_codons,
     )
     return ev

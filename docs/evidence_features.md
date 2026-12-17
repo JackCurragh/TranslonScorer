@@ -17,6 +17,7 @@ one row per event, profile group and window. Derived features are views over the
 | `tier` | `aggregate` or `cluster` |
 | `aspect` | init, elongation, term or junction |
 | `feature_family` | the family below |
+| `assay` | `elongating_riboseq`, `initiation_ltm` or `initiation_harr`; assays are never pooled |
 | `family_version` | version of the family definition |
 | `window_side` | which window of the event the row describes |
 | `window_nt` | window length in nucleotides |
@@ -27,20 +28,42 @@ one row per event, profile group and window. Derived features are views over the
 | `run_id` | run identity; leads to provenance/run-<run_id>.json |
 | `data_version` | the store partition |
 
-## `boundary_window` (version 3)
+## `cif_block_fragment` (version 1)
+
+**Question.** What compact block evidence is needed to compose exact CIF across transcript blocks without retaining full nucleotide vectors?
+
+**Aspects:** elongation. **Assays:** elongating_riboseq. **Kind:** profile derived.
+
+**Windows.** The complete elongation block, retaining only edge signal and phase summaries.
+
+| measurement | meaning |
+|---|---|
+| `fragment_json` | edge nucleotide signal and per-phase codon summaries |
+
+| derived feature | definition |
+|---|---|
+| `exact_transcript_cif` | report-stage CIF after joining complete ranked block fragments in transcript order; not a headline call |
+
+**Other explanations of the same observation:** incorrect first-block phase; incomplete feature_event block membership; coverage-provider offset or strand errors.
+
+**Does not establish:** that the feature is translated; that exact transcript-level CIF has been composed by this row alone.
+
+## `boundary_window` (version 4)
 
 **Question.** Does ribosome density, and its frame composition, change across the candidate's start or stop?
 
 **Aspects:** init, term. **Assays:** elongating_riboseq. **Kind:** count derivable.
 
-**Windows.** `upstream` and `downstream` of the boundary at 9, 18, 30 and 60 nt, codon-aligned so index 0 of each window is codon position 1. The start boundary is the start codon's first base; the stop boundary is the base after the stop codon, so the stop codon is the last codon upstream. Start windows read P-site coverage (an initiating ribosome's P-site is on the start codon); stop windows read A-site coverage (a terminating ribosome's A-site is on the stop codon). Windows walk across annotated introns when a context GTF is given. Version 2: stop windows at the A-site (were at whichever site the input supplied). Version 3: profile-shape columns.
+**Windows.** `upstream` and `downstream` of the boundary at 6, 9, 18, 30 and 60 nt, codon-aligned so index 0 of each window is codon position 1. The start boundary is the start codon's first base; the stop boundary is the base after the stop codon, so the stop codon is the last codon upstream. Start windows read P-site coverage (an initiating ribosome's P-site is on the start codon); stop windows read A-site coverage (a terminating ribosome's A-site is on the stop codon). Windows walk across annotated introns when a context GTF is given. Version 2: stop windows at the A-site (were at whichever site the input supplied). Version 3: profile-shape columns. The 6-nt window is descriptive only: it is too short for the normal periodicity/uniformity tests.
 
 | measurement | meaning |
 |---|---|
 | `signal` | total signal in the window |
 | `median_codon_signal` | median of per-codon sums (a level robust to spikes) |
 | `n_codons` | codons in the window |
+| `n_codons_observable` | codons with non-zero signal available to assess in a sparse profile |
 | `n_codons_covered` | codons with any signal |
+| `n_codons_frame_testable` | codons with at least the configured signal floor for frame assessment |
 | `frame_0` | signal on codon position 1 (the candidate's frame) |
 | `frame_1` | signal on codon position 2 |
 | `frame_2` | signal on codon position 3 |
@@ -57,8 +80,9 @@ one row per event, profile group and window. Derived features are views over the
 | `candidate_frame_fraction_upstream / _downstream` | frame_0 / (frame_0 + frame_1 + frame_2) on each side |
 | `candidate_frame_change` | downstream minus upstream candidate-frame fraction |
 | `log_candidate_frame_density_change` | the density change restricted to codon position 1: log2((downstream + α) / (upstream + α)) of frame_0 per codon |
+| `log_candidate_frame_density_change_observable` | the same candidate-frame density change using observable codons as the denominator; retained separately from the all-codon version |
 | `frame_entropy_bits, best_decoy_fraction, candidate_vs_best_decoy_p` | per window: spread of signal over the three codon positions, the stronger alternative position, and the one-sided test that the candidate beats it (raw counts only) — `derived.boundary_profile` |
-| `codon_breadth_candidate_frame, top_codon_fraction, codon_dispersion` | profile shape per window: codons with candidate-frame signal, share of the top codon(s), variance / mean of codon signal |
+| `codon_breadth_candidate_frame, codon_breadth_candidate_frame_observable, top_codon_fraction, codon_dispersion` | profile shape per window: candidate-frame codon breadth over all codons and over observable codons, share of the top codon(s), variance / mean of codon signal |
 | `candidate_frame_persistence` | stops: candidate-frame density downstream / upstream, with the downstream candidate-frame fraction and breadth — possible readthrough (`derived.readthrough`) |
 
 **Other explanations of the same observation:** transcript 5′ or 3′ end inside the window; an upstream or overlapping ORF; a nearby candidate start or stop; an unannotated splice site; a pause site or stop-codon peak; a mappability drop.
@@ -181,9 +205,9 @@ one row per event, profile group and window. Derived features are views over the
 
 **Question.** Does signal peak on the candidate start or stop codon itself, compared with the codons around it?
 
-**Aspects:** init, term. **Assays:** elongating_riboseq. **Kind:** profile derived.
+**Aspects:** init, term. **Assays:** elongating_riboseq, initiation_ltm, initiation_harr. **Kind:** profile derived.
 
-**Windows.** the candidate codon and the codons within 9, 18, 30 and 60 nt either side; the start codon at the P-site (an initiating ribosome), the stop codon at the A-site (a terminating ribosome)
+**Windows.** the candidate codon and the codons within 9, 18, 30 and 60 nt either side; the start codon at the P-site (an initiating ribosome), the stop codon at the A-site (a terminating ribosome). On initiation-enriched assays (LTM, HARR) only starts are measured, each assay separately: their rows never pool with each other or with elongating rows, and feed no shared initiation score (§16.5)
 
 | measurement | meaning |
 |---|---|
@@ -203,7 +227,8 @@ one row per event, profile group and window. Derived features are views over the
 | `log2_enrichment_over_median / _mean` | log2((candidate + α) / (background + α)) (`derived.site_peak_enrichment`) |
 | `candidate_is_window_max` | candidate_rank == 1 |
 | `candidate_codon_frame_0_fraction` | candidate_frame_0 over the codon's signal |
+| `n_groups_with_candidate_peak` | per start and assay: profile groups where the start codon is the window's highest codon, with informative groups and median enrichment (`derived.initiation_group_consistency`) |
 
-**Other explanations of the same observation:** a pause at a nearby codon; a nearby candidate start or stop; drug-induced accumulation on start codons; ligation and sequence bias.
+**Other explanations of the same observation:** a pause at a nearby codon; a nearby candidate start or stop; drug-induced accumulation on start codons; LTM and HARR also arrest ribosomes at upstream and internal starts; ligation and sequence bias.
 
 **Does not establish:** that initiation or termination happens at this codon.

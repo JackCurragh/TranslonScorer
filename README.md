@@ -167,6 +167,22 @@ translonscorer pipeline \
 not restrict the matrix — all partitions are still read. Omit it for the whole
 genome.
 
+#### Matrix preparation command roles
+
+The matrix commands have deliberately different roles:
+
+| Command | Role | Required by `score-matrix`? | Main outputs |
+| --- | --- | --- | --- |
+| `build-psite-index` | Required preparation: calibrates offsets and builds offset-corrected genomic coverage | Yes | `offsets.parquet`, `qc_per_sample.parquet`, chromosomal coverage-index Parquets |
+| `build-matrix-cache` | Optional performance optimization: precomputes per-read totals | No | Per-partition read-total cache |
+| `build-cache` | Retained evidence-maintenance utility: builds alignment and raw count tables from partitioned BAMs | No | `alignments/` and `counts/` cache trees |
+| `profiles` | Analysis utility: creates transcript/locus profiles or frame-support inputs | No | Profile Parquet/Zarr outputs (and optional frame-support tables) |
+| `index-from-bam` | Preparation utility for Zarr-backed profile workflows | No | `read_index.parquet` |
+
+Only `build-psite-index` is a scoring prerequisite. The other commands remain
+supported for maintenance or analysis workflows; their outputs are not
+silently required by `score-matrix`.
+
 BAM/bigWig mode needs no index — it calibrates its own offsets per file (see
 `--offset-method`). That is the only difference between the two modes: the
 events, the scorer, the report and the store are identical.
@@ -175,7 +191,7 @@ events, the scorer, the report and the store are identical.
 
 ```sh
 # 1. events (once per feature set; reused across all scoring runs).
-#    Source can be --gtf / --bed12 / --bigbed / --fasta / --sqlite.
+#    Source can be --gtf / --bed12 / --bigbed / --fasta / --sqlite / --feature-set.
 translonscorer extract-events --gtf annotation.gtf --feature-type CDS \
     --out-dir run/events --chrom chr12
 
@@ -196,6 +212,14 @@ translonscorer report --store-dir run/scores --events-dir run/events \
 # 4. (optional) re-gate under a stricter policy without re-scoring
 translonscorer consequential --report run/report.parquet \
     --out run/strict.parquet --min-tier-confidence 1.0
+
+# Optional hand-off/integrity audit (does not run during scoring).
+translonscorer validate-store --store-dir run/scores --events-dir run/events \
+    --data-version v1
+
+# Optional attribution explanation; this never changes event scores.
+translonscorer explain-competition --events-dir run/events --store-dir run/scores \
+    --data-version v1 --out run/competition.parquet
 ```
 
 Key options: `--offset-method {metagene,file,global}` (default metagene, with

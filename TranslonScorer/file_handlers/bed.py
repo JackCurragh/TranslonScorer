@@ -28,7 +28,9 @@ def saveorfsandexons(orf_df, exon_df, filename):
 
     # Keep original chromosome names and concatenate coordinate columns
     exon_df = exon_df.with_columns(
-        pl.col("start", "stop", "tran_start", "tran_stop").apply(lambda x: ",".join(map(str, x)))
+        pl.col("start", "stop", "tran_start", "tran_stop").map_elements(
+            lambda x: ",".join(map(str, x)), return_dtype=pl.Utf8
+        )
     )
     exon_df.write_csv(f"{filename}_exons.csv")
     return f"{filename}_annotated_orfs.csv", f"{filename}_exons.csv"
@@ -101,7 +103,7 @@ def bedtobigwig(bedfile, chromsize, filename):
         bedfile,
         separator="\t",
         has_header=False,
-        dtypes={
+        schema_overrides={
             "column_1": pl.String,
             "column_2": pl.Int64,
             "column_3": pl.Int64,
@@ -192,7 +194,7 @@ def bedtobigwig(bedfile, chromsize, filename):
                     log_warning(f"No valid entries for chromosome {chrom} after trimming")
                     continue
 
-                starts, ends, values = zip(*valid_entries)
+                starts, ends, values = (list(column) for column in zip(*valid_entries))
 
             # Add entries chromosome by chromosome
             bw_file.addEntries([chrom] * len(starts), starts, ends=ends, values=values)

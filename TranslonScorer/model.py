@@ -55,7 +55,13 @@ class MeasurementParams:
     # v2: codon breadth; stop windows codon-aligned. v3: starts read at the P-site,
     # elongation and stops at the A-site; no count tests on track units. v4: window
     # profile shape, local frame windows, stop/start-local peaks, bleed inputs.
-    version: str = "v4"
+    # v5: every row names its assay; initiation-enriched assays (LTM, HARR).
+    # v6: configurable boundary scales, including a short descriptive window,
+    # observable/testable codon denominators, and explicit frame-shape evidence.
+    version: str = "v6"
+    # Six nt is deliberately retained for local start behaviour only: it is two
+    # codons and cannot support the normal periodicity/uniformity tests.
+    boundary_flanks_nt: Tuple[int, ...] = (6, 9, 18, 30, 60)
     step_pseudocount: float = 1.0  # density floor α in the boundary log2 change
     periodicity_min_codons: int = 5  # per-side codon floor for the boundary share tests
     codon_test_min_reads: int = 10  # reads a codon needs before its frame is tested

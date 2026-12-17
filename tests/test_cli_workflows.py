@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import click
 import polars as pl
 import pytest
 from click.testing import CliRunner
@@ -32,6 +33,27 @@ def test_pipeline_workflow_requires_exactly_one_mode(tmp_path: Path):
         pipeline_workflow(out, partition_dirs=["p"], bams=["b"])  # both coverage modes
 
 
+def test_legacy_int128_relationship_partition_uses_safe_reader(tmp_path: Path):
+    """Old Int128 event-overlap Parquets must not trigger Polars' lazy-reader panic."""
+    from TranslonScorer.workflows import _event_store_partition_filtered
+
+    root = tmp_path / "event_overlap"
+    root.mkdir()
+    first_id = 2**63 + 1
+    second_id = 2**63 + 2
+    pl.DataFrame(
+        {
+            "event_id": pl.Series([first_id, second_id], dtype=pl.Int128),
+            "other_event_id": pl.Series([7, 8], dtype=pl.Int128),
+            "overlap_start": [10, 20],
+            "overlap_end": [15, 25],
+        }
+    ).write_parquet(root / "chr1.parquet")
+
+    out = _event_store_partition_filtered(str(tmp_path), "event_overlap", "chr1", [second_id])
+    assert out["event_id"].to_list() == [second_id]
+
+
 @pytest.mark.parametrize(
     "name",
     [
@@ -39,8 +61,10 @@ def test_pipeline_workflow_requires_exactly_one_mode(tmp_path: Path):
         "score-matrix",
         "score-bams",
         "score-bigwig",
-        "report",
-        "consequential",
+            "report",
+            "annotate",
+            "consequential",
+            "validate-annotation-policy",
         "pipeline",
     ],
 )
@@ -100,7 +124,11 @@ def test_top_level_is_the_workflow():
         "score-bams",
         "score-bigwig",
         "report",
+        "annotate",
         "consequential",
+        "validate-annotation-policy",
+        "validate-store",
+        "explain-competition",
         # build/inspect infrastructure the workflow depends on
         "build-cache",
         "build-matrix-cache",
@@ -115,6 +143,49 @@ def test_top_level_is_the_workflow():
         "legacy",
     }
     assert set(cli.commands) == expected
+
+
+def test_process_bam_top_level_alias_is_explicitly_deprecated():
+    runner = CliRunner()
+    result = runner.invoke(cli, ["process-bam", "--help"])
+    assert result.exit_code == 0, result.output
+    assert "process-bam" in cli.commands["legacy"].commands
+
+
+@pytest.mark.parametrize(
+    ("name", "required_args"),
+    [
+        (
+            "score-matrix",
+            ["--events-dir", "e", "--store-dir", "s", "--data-version", "v", "--psite-index", "p"],
+        ),
+        (
+            "score-bams",
+            ["--events-dir", "e", "--store-dir", "s", "--data-version", "v", "--bam", "b"],
+        ),
+        (
+            "score-bigwig",
+            ["--events-dir", "e", "--store-dir", "s", "--data-version", "v", "--bigwig", "b"],
+        ),
+        ("pipeline", ["--out-dir", "o", "--gtf", "g", "--bigwig", "b"]),
+    ],
+)
+def test_batch_chrom_and_batch_rows_are_mutually_exclusive(name, required_args):
+    runner = CliRunner()
+    result = runner.invoke(
+        cli, [name, *required_args, "--batch-rows", "2", "--batch-chrom"]
+    )
+    assert result.exit_code != 0
+    assert "mutually exclusive" in result.output
+
+
+def test_batch_chrom_selects_partition_mode():
+    from TranslonScorer.cli import _effective_batch_rows
+
+    assert _effective_batch_rows(None, True) is None
+    assert _effective_batch_rows(100, False) == 100
+    with pytest.raises(click.BadParameter, match="mutually exclusive"):
+        _effective_batch_rows(100, True)
 
 
 # ---------------------------------------------------------------------------

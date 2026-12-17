@@ -20,10 +20,10 @@ Requires pyBigWig (pip install pyBigWig).
 
 from __future__ import annotations
 
-import math
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Set, Tuple, Union
 
+import numpy as np
 import polars as pl
 
 from TranslonScorer.coverage.base import ProviderReadError, file_identity
@@ -159,7 +159,7 @@ class BigwigSetProvider:
         if by_sample:
             schema["sample_id"] = pl.Utf8
 
-        all_rows: List[dict] = []
+        frames: List[pl.DataFrame] = []
         for bw_entry, sample_id in zip(self._bigwigs, self._sample_names):
             # (path, strand_value) pairs to read for this entry. strand_value
             # is None when unstranded (no strand column emitted).
@@ -200,33 +200,37 @@ class BigwigSetProvider:
                         if rstart >= rend:
                             continue
                         try:
-                            vals = bw.values(src_chrom, rstart, rend, numpy=False)
+                            vals = bw.values(src_chrom, rstart, rend, numpy=True)
                         except RuntimeError as exc:
                             raise ProviderReadError(
                                 f"failed reading {src_chrom}:{rstart}-{rend} from bigwig "
                                 f"{path}: {exc}"
                             ) from exc
-                        if vals is None:
+                        if vals is None or len(vals) == 0:
                             continue
-                        for i, v in enumerate(vals):
-                            is_missing = v is None or (isinstance(v, float) and math.isnan(v))
-                            if is_missing:
-                                continue
-                            if not include_zero and not v > 0:
-                                continue
-                            row: dict = {"pos": rstart + i, "count": float(v)}
-                            if self._stranded:
-                                row["strand"] = strand_val
-                            if by_sample:
-                                row["sample_id"] = sample_id
-                            all_rows.append(row)
+                        arr = np.asarray(vals, dtype=np.float64)
+                        mask = ~np.isnan(arr)
+                        if not include_zero:
+                            mask &= arr > 0
+                        if not mask.any():
+                            continue
+                        hit_idx = np.flatnonzero(mask)
+                        cols: Dict[str, object] = {
+                            "pos": (hit_idx + rstart).astype(np.int64),
+                            "count": arr[hit_idx],
+                        }
+                        if self._stranded:
+                            cols["strand"] = np.full(len(hit_idx), strand_val, dtype=np.int64)
+                        if by_sample:
+                            cols["sample_id"] = [sample_id] * len(hit_idx)
+                        frames.append(pl.DataFrame(cols, schema=schema))
                 finally:
                     bw.close()
 
-        if not all_rows:
+        if not frames:
             return pl.DataFrame(schema=schema)
 
-        df = pl.DataFrame(all_rows)
+        df = pl.concat(frames) if len(frames) > 1 else frames[0]
         group_cols = (
             ["pos"] + (["strand"] if self._stranded else []) + (["sample_id"] if by_sample else [])
         )
@@ -239,6 +243,35 @@ class BigwigSetProvider:
         names: Set[str] = set()
         for path in _entry_paths(self._bigwigs):
             bw = _open_bigwig(pyBigWig, path)
+            try:
+                names.update(bw.chroms())
+            finally:
+                bw.close()
+        return names
+
+    def chromosomes_for_strand(self, strand: int) -> Set[str]:
+        """Contigs carried by the track used for one genomic strand.
+
+        ``chromosomes()`` intentionally reports the union for provider
+        discovery, but a stranded pair can have asymmetric contig headers.
+        Scoring must not turn a missing forward/reverse track into measured
+        zero signal for only the affected strand.
+        """
+        if not self._stranded:
+            return self.chromosomes()
+        if strand not in (1, -1):
+            raise ValueError(f"strand must be 1 or -1, got {strand!r}")
+        key = "forward" if strand == 1 else "reverse"
+        import pyBigWig
+
+        names: Set[str] = set()
+        for entry in self._bigwigs:
+            if not isinstance(entry, dict) or key not in entry:
+                raise ValueError(
+                    "stranded=True requires every bigwig entry to contain "
+                    f"{key!r}: {entry!r}"
+                )
+            bw = _open_bigwig(pyBigWig, entry[key])
             try:
                 names.update(bw.chroms())
             finally:

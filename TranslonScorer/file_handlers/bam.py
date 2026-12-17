@@ -207,20 +207,28 @@ def get_bam_tran(bam_df, exon_df):
             continue
 
         # Find overlaps within the window using a more efficient join
-        overlaps = window_reads.join(window_exons, on="chr", how="inner").filter(
+        join_cols = (
+            ["chr", "strand"]
+            if "strand" in window_reads.columns and "strand" in window_exons.columns
+            else ["chr"]
+        )
+        overlaps = window_reads.join(window_exons, on=join_cols, how="inner").filter(
             (pl.col("start") >= pl.col("start_right")) & (pl.col("stop") <= pl.col("stop_right"))
         )
 
         if not overlaps.is_empty():
-            # Calculate transcript coordinates
+            # Calculate transcript coordinates (minus strand runs 5'->3' from stop_right down to start_right)
+            is_minus = pl.col("strand") == "-" if "strand" in overlaps.columns else pl.lit(False)
             mapped = overlaps.with_columns(
                 [
-                    (pl.col("tran_start") + (pl.col("start") - pl.col("start_right"))).alias(
-                        "tran_start_bam"
-                    ),
-                    (pl.col("tran_stop") - (pl.col("stop_right") - pl.col("stop"))).alias(
-                        "tran_stop_bam"
-                    ),
+                    pl.when(is_minus)
+                    .then(pl.col("tran_start") + (pl.col("stop_right") - pl.col("stop")))
+                    .otherwise(pl.col("tran_start") + (pl.col("start") - pl.col("start_right")))
+                    .alias("tran_start_bam"),
+                    pl.when(is_minus)
+                    .then(pl.col("tran_start") + (pl.col("stop_right") - pl.col("start")))
+                    .otherwise(pl.col("tran_stop") - (pl.col("stop_right") - pl.col("stop")))
+                    .alias("tran_stop_bam"),
                 ]
             ).select(pl.all().exclude("start_right", "stop_right", "tran_start", "tran_stop"))
             results.append(mapped)

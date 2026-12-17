@@ -628,6 +628,13 @@ def _load_shard(index_dir: Path, chrom: str) -> Optional[pl.DataFrame]:
     return pl.read_parquet(shard)
 
 
+def _scan_shard(index_dir: Path, chrom: str) -> Optional[pl.LazyFrame]:
+    shard = index_dir / f"chrom={chrom}" / "data.parquet"
+    if not shard.exists():
+        return None
+    return pl.scan_parquet(shard)
+
+
 def _exon_intervals_for_chrom(
     cds_df: pl.DataFrame, chrom: str
 ) -> List[Tuple[str, str, int, int, int, List[Tuple[int, int, int]]]]:
@@ -707,7 +714,10 @@ def _assign_psite_to_features(
         hit_exon = exon_idx[hit_mask]
         hit_ps = p_site_arr[hit_idxs]
 
-        tx_pos_arr = ex_tran[hit_exon] + (hit_ps - ex_starts[hit_exon]).astype(np.int32)
+        if strand == "+":
+            tx_pos_arr = ex_tran[hit_exon] + (hit_ps - ex_starts[hit_exon]).astype(np.int32)
+        else:
+            tx_pos_arr = ex_tran[hit_exon] + ((ex_stops[hit_exon] - 1) - hit_ps).astype(np.int32)
 
         feat_ids.extend([fid] * len(hit_idxs))
         samp_ids.extend(sample_id_arr[hit_idxs].tolist())
@@ -929,7 +939,7 @@ def query_genomic_coverage(
 
     by_chrom: Dict[str, List[Tuple[int, int]]] = {}
     for chrom, start, end in regions:
-        by_chrom.setdefault(chrom, []).append((start - a_shift, end - a_shift))
+        by_chrom.setdefault(chrom, []).append((start, end))
 
     schema: Dict[str, type] = {"pos": pl.Int64, "count": pl.Float64, "strand": pl.Int64}
     if group_level == "sample":
@@ -937,31 +947,47 @@ def query_genomic_coverage(
 
     parts: List[pl.DataFrame] = []
     for chrom, wins in by_chrom.items():
-        shard = _load_shard(index_dir, chrom)
-        if shard is None:
+        lf = _scan_shard(index_dir, chrom)
+        if lf is None:
             continue
+        min_s = min(s for s, _ in wins) - a_shift
+        max_e = max(e for _, e in wins) + a_shift
+        lf = lf.filter((pl.col("p_site") >= min_s) & (pl.col("p_site") < max_e))
         if allowed_ids is not None:
-            shard = shard.filter(pl.col("sample_id").is_in(list(allowed_ids)))
+            lf = lf.filter(pl.col("sample_id").is_in(list(allowed_ids)))
+        mask = pl.lit(False)
+        for s, e in wins:
+            mask = mask | ((pl.col("p_site") >= s - a_shift) & (pl.col("p_site") < e + a_shift))
+        window = lf.filter(mask).collect()
+        if window.is_empty():
+            continue
         if usable_df is not None:
-            shard = (
-                shard.join(usable_df, on=["sample_id", "length"], how="left")
+            window = (
+                window.join(usable_df, on=["sample_id", "length"], how="left")
                 .filter(pl.col("_usable").fill_null(False))
                 .drop("_usable")
             )
-        if shard.is_empty():
-            continue
+            if window.is_empty():
+                continue
 
-        mask = pl.lit(False)
-        for s, e in wins:
-            mask = mask | ((pl.col("p_site") >= s) & (pl.col("p_site") < e))
-        window = shard.filter(mask)
-        if window.is_empty():
-            continue
-
+        pos_expr = (
+            pl.when(pl.col("strand"))
+            .then(pl.col("p_site") + a_shift)
+            .otherwise(pl.col("p_site") - a_shift)
+            if a_shift
+            else pl.col("p_site")
+        )
         window = window.with_columns(
-            (pl.col("p_site") + a_shift).cast(pl.Int64).alias("pos"),
+            pos_expr.cast(pl.Int64).alias("pos"),
             pl.when(pl.col("strand")).then(1).otherwise(-1).cast(pl.Int64).alias("strand"),
         )
+        if a_shift:
+            pos_mask = pl.lit(False)
+            for s, e in wins:
+                pos_mask = pos_mask | ((pl.col("pos") >= s) & (pl.col("pos") < e))
+            window = window.filter(pos_mask)
+            if window.is_empty():
+                continue
         group_cols = ["pos", "strand"]
         if group_level == "sample":
             window = window.join(sample_map, on="sample_id", how="left")

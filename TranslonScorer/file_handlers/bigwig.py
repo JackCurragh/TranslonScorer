@@ -195,7 +195,7 @@ def process_batch(batch_data):
     bw_cache = BigWigCache(bigwig_path, max_cache_size=cache_size)
 
     # Group regions by transcript AND chromosome for better locality
-    regions_by_transcript = {}
+    regions_by_transcript: dict[str, dict[str, list[tuple[int, int]]]] = {}
     for region in regions:
         chrom, start, stop, tran_id = region
         if tran_id not in regions_by_transcript:
@@ -213,8 +213,8 @@ def process_batch(batch_data):
     # Process each transcript's regions
     for tran_id, chroms in regions_by_transcript.items():
         # Store as sparse representation
-        positions = []
-        values = []
+        positions: list[int] = []
+        values: list[float] = []
         max_position = 0
 
         # Process each chromosome separately for better BigWig cache efficiency
@@ -257,9 +257,8 @@ def process_batch(batch_data):
                 "max_pos": max_position,
             }
 
-    # Clear references to help garbage collection
-    bw_cache = None
-    regions_by_transcript = None
+    # The local references leave scope after this worker returns; collect any
+    # backend-owned arrays without assigning incompatible ``None`` values.
     gc.collect()
 
     return {"results": batch_results, "processed": processed, "failed": failed}
@@ -354,9 +353,8 @@ def process_genomic_bigwig(bw_handle, exon_df):
     _cache: dict[tuple[str, int, int], np.ndarray] = {}
     _cache_cap = 50000
 
-    # Process each transcript
-    for tran_id in exon_df["tran_id"].unique():
-        tran_exons = exon_df.filter(pl.col("tran_id") == tran_id)
+    # Process each transcript in O(T) via single group_by pass
+    for (tran_id,), tran_exons in exon_df.group_by("tran_id", maintain_order=False):
 
         # Skip if no exons
         if tran_exons.is_empty():

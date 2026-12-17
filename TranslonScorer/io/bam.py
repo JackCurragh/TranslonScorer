@@ -154,6 +154,10 @@ def readbam(
         bamfile = ox.read_bam(bampath)
         log_info("BAM read via oxbow")
         df = pl.read_ipc(bamfile)
+        if "flag" in df.columns:
+            df = df.filter((pl.col("flag").cast(pl.Int64) & 4) == 0)
+        if "pos" in df.columns:
+            df = df.with_columns((pl.col("pos").cast(pl.Int64) - 1).alias("pos"))
     else:
         log_info("oxbow unavailable; using pysam")
         rows = []

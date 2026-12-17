@@ -152,7 +152,8 @@ def size_factors(
         .pivot(values="count", index="pos", on=sample_col)
         .fill_null(0.0)
     )
-    mat = wide.drop("pos").to_numpy().astype(float)
+    ordered_cols = [str(s) for s in samples]
+    mat = wide.select(ordered_cols).to_numpy().astype(float)
     log_mat = np.log(mat + eps)
     geo_mean = log_mat.mean(axis=1)
     nz = geo_mean > np.log(eps * 10)

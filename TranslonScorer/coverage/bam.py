@@ -21,8 +21,9 @@ oxbow   — optional faster reader (falls back to pysam when unavailable)
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
-from typing import Dict, List, Optional, Set, Tuple, Union
+from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
 import numpy as np
 import polars as pl
@@ -33,7 +34,7 @@ from TranslonScorer.coverage.base import (
     file_identity,
 )
 from TranslonScorer.coverage.psite_profile import site_position
-from TranslonScorer.io.bam import is_unique
+from TranslonScorer.io.bam import cigar_blocks, is_unique
 from TranslonScorer.io.junctions import JunctionReadPolicy, junction_reads
 from TranslonScorer.model import OffsetParams, Region
 from TranslonScorer.offsets import (
@@ -316,6 +317,8 @@ class BamSetProvider:
                         continue
                     if self._multimap == "unique" and not is_unique(rec):
                         continue
+                    if (-1 if rec.is_reverse else 1) != int(strand):
+                        continue
                     length = rec.query_length or 0
                     if length == 0 or rec.reference_end is None:
                         continue
@@ -385,6 +388,7 @@ class BamSetProvider:
             try:
                 with pysam.AlignmentFile(str(bam_path), "rb") as bam:
                     refs = set(bam.references)
+                    seen_alignments = set()
                     for region in regions:
                         chrom = resolve_chrom(region.chrom, refs)
                         if chrom is None:
@@ -394,6 +398,23 @@ class BamSetProvider:
                                 continue
                             if self._multimap == "unique" and not is_unique(rec):
                                 continue
+                            # Padded event windows can overlap.  pysam returns
+                            # an alignment once for every overlapping fetch, so
+                            # the same read would otherwise be counted twice
+                            # when event batches split those windows.  Include
+                            # alignment coordinates/orientation rather than
+                            # query name alone because paired reads share a
+                            # name but are distinct observations.
+                            alignment_key = (
+                                rec.query_name,
+                                rec.reference_start,
+                                rec.reference_end,
+                                bool(rec.is_reverse),
+                                rec.flag,
+                            )
+                            if alignment_key in seen_alignments:
+                                continue
+                            seen_alignments.add(alignment_key)
                             length = rec.query_length or 0
                             if length == 0 or rec.reference_end is None:
                                 continue
@@ -609,8 +630,123 @@ class BamSetProvider:
     # ------------------------------------------------------------------
 
     def mappability_ledger(self, events: pl.DataFrame) -> pl.DataFrame:
-        """Per-event unique/multimapper accounting (stub; full in Phase 4)."""
-        return pl.DataFrame(schema=MAPPABILITY_LEDGER_SCHEMA)
+        """Count unique and multimapping read observations per event.
+
+        This is an explicit diagnostic operation, not part of ``coverage()``
+        or the scoring hot path. It makes one bounded coordinate sweep per BAM
+        and chromosome span, assigns a read to every overlapping event, and
+        records event pairs sharing a read in ``competing_event_ids``. NH is
+        used when available; an alignment without NH that fails the provider's
+        uniqueness test is conservatively treated as a two-locus read.
+        """
+        if events.is_empty() or not self._bams:
+            return pl.DataFrame(schema=MAPPABILITY_LEDGER_SCHEMA)
+        required = {"event_id", "chrom", "start", "end", "strand"}
+        missing = required - set(events.columns)
+        if missing:
+            raise ValueError(f"mappability ledger requires columns: {', '.join(sorted(missing))}")
+        if self._transcriptome:
+            raise NotImplementedError(
+                "mappability_ledger currently requires genome-aligned BAMs; "
+                "transcriptome projection has no alignment-level loci ledger"
+            )
+
+        event_rows: list[dict[str, Any]] = [
+            {
+                "event_id": int(row["event_id"]),
+                "chrom": str(row["chrom"]),
+                "start": int(row["start"]),
+                "end": int(row["end"]),
+                "strand": int(row["strand"]),
+            }
+            for row in events.select(sorted(required)).iter_rows(named=True)
+        ]
+        reads_by_event: dict[int, dict[tuple[int, str], int]] = {
+            row["event_id"]: {} for row in event_rows
+        }
+
+        import pysam
+
+        for bam_index, bam_path in enumerate(self._bams):
+            try:
+                with pysam.AlignmentFile(str(bam_path), "rb") as bam:
+                    refs = set(bam.references)
+                    by_ref: dict[str, list[dict]] = {}
+                    for row in event_rows:
+                        ref = resolve_chrom(row["chrom"], refs)
+                        if ref is not None:
+                            by_ref.setdefault(ref, []).append(row)
+                    for ref, ref_events in by_ref.items():
+                        ref_events.sort(key=lambda row: (row["start"], row["end"], row["event_id"]))
+                        query_start = min(row["start"] for row in ref_events)
+                        query_end = max(row["end"] for row in ref_events)
+                        event_cursor = 0
+                        n_ref_events = len(ref_events)
+                        for rec in bam.fetch(ref, query_start, query_end):
+                            if rec.is_unmapped or rec.is_secondary or rec.is_supplementary:
+                                continue
+                            if rec.reference_end is None or rec.reference_end <= rec.reference_start:
+                                continue
+                            while (
+                                event_cursor < n_ref_events
+                                and ref_events[event_cursor]["end"] <= rec.reference_start
+                            ):
+                                event_cursor += 1
+                            if event_cursor >= n_ref_events:
+                                break
+                            rec_strand = -1 if rec.is_reverse else 1
+                            blocks = cigar_blocks(rec.reference_start, rec.cigartuples or [])
+                            if not blocks:
+                                continue
+                            try:
+                                loci = (
+                                    int(rec.get_tag("NH"))
+                                    if rec.has_tag("NH")
+                                    else (1 if is_unique(rec) else 2)
+                                )
+                            except (KeyError, TypeError, ValueError):
+                                loci = 1 if is_unique(rec) else 2
+                            observation = (bam_index, str(rec.query_name))
+                            for idx in range(event_cursor, n_ref_events):
+                                event = ref_events[idx]
+                                if event["start"] >= rec.reference_end:
+                                    break
+                                if event["end"] <= rec.reference_start or event["strand"] != rec_strand:
+                                    continue
+                                overlaps = any(
+                                    block_start < event["end"] and event["start"] < block_end
+                                    for block_start, block_end in blocks
+                                )
+                                if overlaps:
+                                    previous = reads_by_event[event["event_id"]].get(observation, 0)
+                                    reads_by_event[event["event_id"]][observation] = max(previous, loci)
+            except (OSError, ValueError) as exc:
+                raise ProviderReadError(f"failed reading BAM {bam_path}: {exc}") from exc
+
+        observations_to_events: dict[tuple[int, str], set[int]] = {}
+        for event_id, observations in reads_by_event.items():
+            for observation in observations:
+                observations_to_events.setdefault(observation, set()).add(event_id)
+        rows: list[dict] = []
+        for event in event_rows:
+            observations = reads_by_event[event["event_id"]]
+            multi = [loci for loci in observations.values() if loci > 1]
+            competing = sorted(
+                other
+                for observation in observations
+                for other in observations_to_events.get(observation, set())
+                if other != event["event_id"]
+            )
+            rows.append(
+                {
+                    "event_id": event["event_id"],
+                    "unique_reads": float(sum(loci <= 1 for loci in observations.values())),
+                    "multimapper_reads": float(len(multi)),
+                    "mean_loci_per_multiread": float(np.mean(multi)) if multi else 0.0,
+                    "competing_event_ids": json.dumps(sorted(set(competing))),
+                }
+            )
+        return pl.DataFrame(rows, schema=MAPPABILITY_LEDGER_SCHEMA).sort("event_id")
 
 
 # ---------------------------------------------------------------------------

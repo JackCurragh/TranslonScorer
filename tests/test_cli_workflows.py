@@ -79,46 +79,29 @@ def test_new_subcommands_registered(name):
 
 
 @pytest.mark.parametrize(
-    "name", ["score-orfs", "feature-metrics", "orf-composite", "all", "find-orfs"]
+    "name",
+    [
+        "score-orfs",
+        "feature-metrics",
+        "orf-composite",
+        "all",
+        "find-orfs",
+        "research",
+        "legacy",
+        "process-bam",
+        "profiles",
+        "features",
+        "inspect",
+        "index-from-bam",
+    ],
 )
 def test_deprecated_commands_removed(name):
-    """The deprecated ORF-composite/legacy-pipeline commands are gone."""
+    """The deprecated ORF-composite/legacy/research commands are gone."""
     assert name not in cli.commands
 
 
-# ---------------------------------------------------------------------------
-# Command grouping: the top level is the workflow; research/legacy are grouped
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    "group,name",
-    [
-        ("research", "compare-read-assignment"),
-        ("research", "validate-panel"),
-        ("research", "export-rdg-flux"),
-        ("legacy", "orfs-import"),
-        ("legacy", "assemble"),
-        ("legacy", "map-orfs"),
-    ],
-)
-def test_grouped_commands_moved_not_deleted(group, name):
-    """Grouped commands left the top level but still run.
-
-    The point of the grouping is to shrink the advertised surface without
-    losing anything, so assert BOTH halves: gone from the top level, present
-    and invokable under its group.
-    """
-    assert name not in cli.commands, f"{name} should no longer be top-level"
-    assert name in cli.commands[group].commands
-
-    runner = CliRunner()
-    result = runner.invoke(cli, [group, name, "--help"])
-    assert result.exit_code == 0, result.output
-
-
 def test_top_level_is_the_workflow():
-    """Top level holds the scoring path + build/inspect infra, nothing else."""
+    """Top level holds the scoring/annotation workflow + matrix infra, nothing else."""
     expected = {
         # the workflow
         "pipeline",
@@ -139,27 +122,12 @@ def test_top_level_is_the_workflow():
         "index-transcript-models",
         "build-splice-context",
         "generate-candidates",
-        # build/inspect infrastructure the workflow depends on
+        # matrix cache infrastructure (moved to ribomatrix in next milestone)
         "build-cache",
         "build-matrix-cache",
         "build-psite-index",
-        "features",
-        "index-from-bam",
-        "inspect",
-        "process-bam",
-        "profiles",
-        # the two groups
-        "research",
-        "legacy",
     }
     assert set(cli.commands) == expected
-
-
-def test_process_bam_top_level_alias_is_explicitly_deprecated():
-    runner = CliRunner()
-    result = runner.invoke(cli, ["process-bam", "--help"])
-    assert result.exit_code == 0, result.output
-    assert "process-bam" in cli.commands["legacy"].commands
 
 
 @pytest.mark.parametrize(

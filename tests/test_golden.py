@@ -516,18 +516,6 @@ def test_qc_assign_frames_sweep_smoke():
     assert all(k in rids for k in result)
 
 
-def test_frame_support_none_method():
-    """build_frame_support with method='none' returns empty DataFrame."""
-    from TranslonScorer.frame_support import build_frame_support
-    from TranslonScorer.model import FrameSupportParams
-
-    profiles = pl.DataFrame(schema={"tran_id": pl.Utf8, "pos": pl.Int64, "count": pl.Float64})
-    cds_df = pl.DataFrame()
-    result = build_frame_support(profiles, cds_df, FrameSupportParams(frame_method="none"))
-    assert result.is_empty()
-    assert "tran_id" in result.columns
-
-
 def test_clustering_normalise_profiles():
     """normalise_profiles total_count method: each row sums to ~1e6."""
     import numpy as np

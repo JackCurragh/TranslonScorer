@@ -9,7 +9,7 @@ import polars as pl
 
 
 def _builder_module():
-    path = Path(__file__).parents[2] / "scripts" / "build_sequence_orf_events.py"
+    path = Path(__file__).parents[1] / "scripts" / "build_sequence_orf_events.py"
     spec = importlib.util.spec_from_file_location("build_sequence_orf_events", path)
     assert spec and spec.loader
     module = importlib.util.module_from_spec(spec)

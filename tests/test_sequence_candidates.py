@@ -183,13 +183,13 @@ def test_chunked_candidate_event_extraction_matches_unchunked_and_cli_e2e(tmp_pa
     runner = CliRunner()
     model_idx = tmp_path / "model_index"
     r_idx = runner.invoke(
-        cli, ["index-transcript-models", "--gtf", str(gtf), "--out-dir", str(model_idx)]
+        cli, ["events", "index-models", "--gtf", str(gtf), "--out-dir", str(model_idx)]
     )
     assert r_idx.exit_code == 0, r_idx.output
 
     splice_json = tmp_path / "splice_context.json"
     r_sc = runner.invoke(
-        cli, ["build-splice-context", "--gtf", str(gtf), "--out", str(splice_json)]
+        cli, ["events", "splice-context", "--gtf", str(gtf), "--out", str(splice_json)]
     )
     assert r_sc.exit_code == 0, r_sc.output
     assert load_splice_context_index(splice_json) == build_splice_context(str(gtf))
@@ -199,7 +199,8 @@ def test_chunked_candidate_event_extraction_matches_unchunked_and_cli_e2e(tmp_pa
     r_cand = runner.invoke(
         cli,
         [
-            "generate-candidates",
+            "events",
+            "candidates",
             "--gtf",
             str(gtf),
             "--model-index",
@@ -228,7 +229,8 @@ def test_chunked_candidate_event_extraction_matches_unchunked_and_cli_e2e(tmp_pa
     r_ev = runner.invoke(
         cli,
         [
-            "extract-events",
+            "events",
+            "extract",
             "--candidates-dir",
             str(cand_dir),
             "--splice-context-json",
@@ -282,7 +284,7 @@ def test_chunked_candidate_event_extraction_matches_unchunked_and_cli_e2e(tmp_pa
     r_score = runner.invoke(
         cli,
         [
-            "score-bigwig",
+            "score",
             "--events-dir",
             str(events_dir),
             "--forward-bigwig",

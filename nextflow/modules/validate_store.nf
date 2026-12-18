@@ -13,7 +13,7 @@ process TS_VALIDATE_STORE {
     def ts = params.translonscorer_bin ?: 'translonscorer'
     """
     set -euo pipefail
-    ${ts} validate-store \\
+    ${ts} store validate \\
         --store-dir score_store \\
         --data-version '${job.data_version}' > validation.json
     """

@@ -55,26 +55,29 @@ def test_legacy_int128_relationship_partition_uses_safe_reader(tmp_path: Path):
 
 
 @pytest.mark.parametrize(
-    "name",
+    "cmd_path",
     [
-        "extract-events",
-        "score-bams",
-        "score-bigwig",
-        "report",
-        "annotate",
-        "consequential",
-        "validate-annotation-policy",
-        "shard-events",
-        "list-event-partitions",
-        "assemble-score-store",
-        "pipeline",
+        ["events", "extract"],
+        ["events", "candidates"],
+        ["events", "index-models"],
+        ["events", "splice-context"],
+        ["score"],
+        ["annotate", "run"],
+        ["annotate", "validate-policy"],
+        ["annotate", "explain"],
+        ["store", "partitions"],
+        ["store", "shard"],
+        ["store", "assemble"],
+        ["store", "validate"],
+        ["report", "translons"],
+        ["report", "consequential"],
+        ["report", "annotation"],
     ],
 )
-def test_new_subcommands_registered(name):
+def test_new_subcommands_registered(cmd_path):
     runner = CliRunner()
-    result = runner.invoke(cli, [name, "--help"])
+    result = runner.invoke(cli, [*cmd_path, "--help"])
     assert result.exit_code == 0, result.output
-    assert name in cli.commands
 
 
 @pytest.mark.parametrize(
@@ -96,34 +99,20 @@ def test_new_subcommands_registered(name):
         "build-matrix-cache",
         "build-psite-index",
         "score-matrix",
+        "score-bams",
+        "score-bigwig",
+        "pipeline",
+        "extract-events",
     ],
 )
 def test_deprecated_commands_removed(name):
-    """The deprecated/extracted commands are gone."""
+    """The deprecated/extracted/legacy flat commands are gone."""
     assert name not in cli.commands
 
 
 def test_top_level_is_the_workflow():
-    """Top level holds the scoring/annotation workflow, nothing else."""
-    expected = {
-        "pipeline",
-        "extract-events",
-        "score-bams",
-        "score-bigwig",
-        "report",
-        "annotate",
-        "annotation-report",
-        "consequential",
-        "validate-annotation-policy",
-        "validate-store",
-        "shard-events",
-        "list-event-partitions",
-        "assemble-score-store",
-        "explain-competition",
-        "index-transcript-models",
-        "build-splice-context",
-        "generate-candidates",
-    }
+    """Top level exposes only the 5 domain commands: events, score, annotate, store, report."""
+    expected = {"events", "score", "annotate", "store", "report"}
     assert set(cli.commands) == expected
 
 
@@ -131,14 +120,13 @@ def test_top_level_is_the_workflow():
     ("name", "required_args"),
     [
         (
-            "score-bams",
+            "score",
             ["--events-dir", "e", "--store-dir", "s", "--data-version", "v", "--bam", "b"],
         ),
         (
-            "score-bigwig",
+            "score",
             ["--events-dir", "e", "--store-dir", "s", "--data-version", "v", "--bigwig", "b"],
         ),
-        ("pipeline", ["--out-dir", "o", "--gtf", "g", "--bigwig", "b"]),
     ],
 )
 def test_batch_chrom_and_batch_rows_are_mutually_exclusive(name, required_args):
@@ -573,7 +561,7 @@ def test_consequential_cmd_roundtrip(tmp_path: Path):
 
     runner = CliRunner()
     result = runner.invoke(
-        cli, ["consequential", "--report", str(report_path), "--out", str(out_path)]
+        cli, ["report", "consequential", "--report", str(report_path), "--out", str(out_path)]
     )
     assert result.exit_code == 0, result.output
     out = pl.read_parquet(out_path)
@@ -814,7 +802,7 @@ def test_score_bigwig_cmd_rejects_both_plain_and_stranded(tmp_path: Path):
     result = runner.invoke(
         cli,
         [
-            "score-bigwig",
+            "score",
             "--events-dir",
             str(tmp_path / "events"),
             "--store-dir",
@@ -830,7 +818,7 @@ def test_score_bigwig_cmd_rejects_both_plain_and_stranded(tmp_path: Path):
         ],
     )
     assert result.exit_code != 0
-    assert "not both, not neither" in result.output
+    assert "not both" in result.output
 
 
 def test_score_bigwig_cmd_rejects_neither_mode(tmp_path: Path):
@@ -838,7 +826,7 @@ def test_score_bigwig_cmd_rejects_neither_mode(tmp_path: Path):
     result = runner.invoke(
         cli,
         [
-            "score-bigwig",
+            "score",
             "--events-dir",
             str(tmp_path / "events"),
             "--store-dir",
@@ -856,7 +844,7 @@ def test_score_bigwig_cmd_rejects_mismatched_strand_pair_counts(tmp_path: Path):
     result = runner.invoke(
         cli,
         [
-            "score-bigwig",
+            "score",
             "--events-dir",
             str(tmp_path / "events"),
             "--store-dir",

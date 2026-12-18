@@ -100,7 +100,8 @@ def test_extract_events_progress_off_keeps_stdout_machine_clean(tmp_path):
     result = CliRunner(**runner_kwargs).invoke(
         cli,
         [
-            "extract-events",
+            "events",
+            "extract",
             "--gtf",
             str(gtf),
             "--out-dir",

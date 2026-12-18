@@ -15,7 +15,7 @@ process TS_EXTRACT_EVENTS {
     """
     set -euo pipefail
     mkdir -p events
-    ${ts} extract-events \\
+    ${ts} events extract \\
         ${source_flag} '${job.candidate_source}' \\
         --context-gtf '${job.context_gtf}' \\
         --out-dir events \\

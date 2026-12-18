@@ -7,9 +7,11 @@ return DataFrames / dicts with no side effects.
 from __future__ import annotations
 
 import collections
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import polars as pl
+
+from ..utils.logging import log_error, log_info
 
 
 def _blocks_from_gtf(gtf_path: str, feature_type: str) -> pl.DataFrame:
@@ -237,3 +239,110 @@ def build_gene_spans(
             (int(row["g_start"]), int(row["g_stop"]), code_of[row["gene_id"]])
         )
     return {k: sorted(v, key=lambda x: x[0]) for k, v in spans.items()}, id_of
+
+
+def getexons_and_cds(
+    annotation_file: str,
+    tran: Optional[Sequence[str]] = None,
+) -> Tuple[pl.DataFrame, pl.DataFrame]:
+    """Extract 0-based half-open CDS and exon coordinates from a GTF annotation file."""
+    log_info("Reading annotation file")
+    df = pl.read_csv(
+        annotation_file,
+        has_header=False,
+        separator="\t",
+        comment_prefix="#",
+        columns=["column_1", "column_3", "column_4", "column_5", "column_7", "column_9"],
+        schema_overrides={"column_1": pl.Utf8},
+    ).rename(
+        {
+            "column_1": "chr",
+            "column_3": "type",
+            "column_4": "start",
+            "column_5": "stop",
+            "column_7": "strand",
+            "column_9": "attributes",
+        }
+    )
+    df = df.with_columns(
+        [
+            (pl.col("start").cast(pl.Int64) - 1).alias("start"),
+            pl.col("stop").cast(pl.Int64).alias("stop"),
+            pl.col("attributes").str.extract(r'transcript_id "([^"]*)"').alias("tran_id"),
+        ]
+    )
+    if tran:
+        df = df.filter(pl.col("tran_id").is_in(list(tran)))
+
+    cds_df = df.filter(pl.col("type") == "CDS")
+    exon_df = df.filter(pl.col("type") == "exon")
+    if cds_df.is_empty() or exon_df.is_empty():
+        log_error("No CDS or exon features found in annotation file")
+
+    cds_df = cds_df.group_by("tran_id").agg(
+        [
+            pl.col("chr").first(),
+            pl.col("start").min().alias("start"),
+            pl.col("stop").max().alias("stop"),
+            pl.col("strand").first(),
+        ]
+    )
+    exon_df = exon_df.group_by("tran_id").agg(
+        [
+            pl.col("chr").first(),
+            pl.col("start").sort(),
+            pl.col("stop").sort(),
+            pl.col("strand").first(),
+        ]
+    )
+    exon_df = exon_df.with_columns(
+        [
+            pl.when(pl.col("strand") == "-")
+            .then(pl.col("start").list.reverse())
+            .otherwise(pl.col("start"))
+            .alias("start"),
+            pl.when(pl.col("strand") == "-")
+            .then(pl.col("stop").list.reverse())
+            .otherwise(pl.col("stop"))
+            .alias("stop"),
+        ]
+    )
+    exon_df = exon_df.with_columns(
+        [
+            pl.struct(["start", "stop"])
+            .map_elements(
+                lambda s: [int(b) - int(a) for a, b in zip(s["start"], s["stop"])],
+                return_dtype=pl.List(pl.Int64),
+            )
+            .alias("_lens")
+        ]
+    )
+
+    def _cumstarts(lens: list[int]) -> list[int]:
+        acc = 0
+        out = []
+        for length in lens:
+            out.append(acc)
+            acc += int(length)
+        return out
+
+    exon_df = exon_df.with_columns(
+        [
+            pl.col("_lens")
+            .map_elements(_cumstarts, return_dtype=pl.List(pl.Int64))
+            .alias("tran_start")
+        ]
+    )
+    exon_df = exon_df.with_columns(
+        [
+            pl.struct(["tran_start", "_lens"])
+            .map_elements(
+                lambda s: [int(ts) + int(length) for ts, length in zip(s["tran_start"], s["_lens"])],
+                return_dtype=pl.List(pl.Int64),
+            )
+            .alias("tran_stop")
+        ]
+    ).drop("_lens")
+
+    log_info(f"Found {len(cds_df)} CDS and {len(exon_df)} exon features")
+    return cds_df, exon_df

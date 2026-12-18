@@ -8,7 +8,7 @@ relative to transcript features.
 import polars as pl
 from pyfaidx import Fasta
 
-from ..file_handlers.bam import getexons_and_cds
+from ..io.annotation import getexons_and_cds
 from ..utils.logging import log_info, log_warning
 
 

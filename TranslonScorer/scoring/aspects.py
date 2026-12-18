@@ -1225,12 +1225,13 @@ def zero_elongation_profile_stats(
             "codon_profile": profile,
             "count_statistics_unavailable": None if count_units else "non_count_units",
         }
-    sig = (
+    sig_mask = [False] * nc
+    sig: Optional[dict] = (
         {
             "frac_significant": None,
             "n_testable": 0,
             "n_codons": nc,
-            "sig_mask": [False] * nc,
+            "sig_mask": sig_mask,
         }
         if count_units
         else None
@@ -1250,7 +1251,7 @@ def zero_elongation_profile_stats(
         "cif_value": 0.0,
         "n_codons": nc,
         "cif_significance": sig,
-        "cif_contiguity": cif_codon_contiguity(sig["sig_mask"]) if sig else None,
+        "cif_contiguity": cif_codon_contiguity(sig_mask) if sig is not None else None,
         "body_uniformity_p": None,
         "codon_profile": profile,
         "count_statistics_unavailable": None if count_units else "non_count_units",

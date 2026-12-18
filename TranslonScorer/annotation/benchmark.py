@@ -14,7 +14,7 @@ import hashlib
 import json
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Iterable, Mapping
+from typing import Any, Iterable, Mapping, Sequence
 
 import polars as pl
 
@@ -632,10 +632,10 @@ def generate_smoke_case(
     max_end = max(int(candidate["end"]) for candidate in scenario.candidates)
     for locus_index in range(scenario.n_loci):
         locus_id = f"{scenario.scenario_id}:{split}:{locus_index:04d}"
-        locus_candidates = []
+        locus_candidates: list[tuple[dict[str, Any], bool]] = []
         for raw in scenario.candidates:
             candidate_id = f"{locus_id}:{raw['candidate_id']}"
-            row = {
+            row: dict[str, Any] = {
                 "locus_id": locus_id,
                 "candidate_id": candidate_id,
                 "start": int(raw["start"]),
@@ -707,7 +707,7 @@ def _selected(result: Any) -> set[str]:
 def _decision_rows(
     strategy_name: str, cases: Iterable[Mapping[str, Any]], params: Mapping[str, float]
 ) -> tuple[list[dict[str, Any]], list[Any]]:
-    strategy = make_strategy(strategy_name, **params)
+    strategy = make_strategy(strategy_name, **params)  # type: ignore[arg-type]
     rows: list[dict[str, Any]] = []
     results = []
     for case in cases:
@@ -972,7 +972,7 @@ def summarize_failure_attribution(failures: pl.DataFrame) -> pl.DataFrame:
     )
 
 
-def _calibration_rows(calibration_cases: list[Mapping[str, Any]]) -> list[dict[str, Any]]:
+def _calibration_rows(calibration_cases: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     rows = []
     for case in calibration_cases:
         truth = {
@@ -1032,7 +1032,7 @@ def _calibrate_gates(
 
 
 def calibrate_strategy(
-    strategy: str, calibration_cases: list[Mapping[str, Any]], target_fdr: float
+    strategy: str, calibration_cases: Sequence[Mapping[str, Any]], target_fdr: float
 ) -> dict[str, float]:
     """Choose thresholds using calibration truth only, maximizing TP at target FDR."""
     if strategy in FIXED_STRATEGY_PARAMS:
@@ -1160,6 +1160,8 @@ def run_benchmark(manifest_path: str | Path, out_dir: str | Path) -> dict[str, A
             for metric, status_column in event_metrics.items():
                 values = group[metric].drop_nulls()
                 statuses = group[status_column]
+                mean_val = values.mean() if values.len() else None
+                median_val = values.median() if values.len() else None
                 event_summary_rows.append(
                     {
                         "scenario_id": keys[0],
@@ -1171,8 +1173,12 @@ def run_benchmark(manifest_path: str | Path, out_dir: str | Path) -> dict[str, A
                         "inconclusive_events": int((statuses == "INCONCLUSIVE").sum()),
                         "detected_events": int((statuses == "DETECTED").sum()),
                         "contradicted_events": int((statuses == "CONTRADICTED").sum()),
-                        "mean_effect": float(values.mean()) if values.len() else None,
-                        "median_effect": float(values.median()) if values.len() else None,
+                        "mean_effect": (
+                            float(mean_val) if isinstance(mean_val, (int, float)) else None
+                        ),
+                        "median_effect": (
+                            float(median_val) if isinstance(median_val, (int, float)) else None
+                        ),
                     }
                 )
         pl.DataFrame(event_summary_rows).write_csv(

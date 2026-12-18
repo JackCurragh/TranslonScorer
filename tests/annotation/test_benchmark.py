@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 
 import polars as pl
 import pytest
@@ -183,9 +184,12 @@ def test_failure_attribution_explains_missing_and_threshold_blockers():
 
 
 def test_repository_manifest_loads():
-    scenarios = load_manifest(
+    manifest = Path(
         "/Users/jackt/projects/all-RiboSeq/annotation_policy_pilot/coverage_benchmark_manifest.json"
     )
+    if not manifest.is_file():
+        pytest.skip("external annotation_policy_pilot manifest not present in this checkout")
+    scenarios = load_manifest(manifest)
     assert {scenario.layout for scenario in scenarios} == {
         "isolated",
         "same_frame_shared_stop",

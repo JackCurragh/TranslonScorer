@@ -192,8 +192,8 @@ def assemble_score_stores(
             copied.append(str(target))
 
     digest = hashlib.sha256()
-    for path in sorted(copied):
-        _update_digest_from_file(digest, Path(path))
+    for copied_path in sorted(copied):
+        _update_digest_from_file(digest, Path(copied_path))
     assembly = {
         "schema_version": 1,
         "data_version": data_version,

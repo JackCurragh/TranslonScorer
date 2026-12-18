@@ -695,7 +695,11 @@ def run_strategy_cmd(
     }
     write_strategy_run(run, out_dir, event_tests=event_tests, provenance=provenance)
     if loaded_policy is not None:
-        manifest_inputs = [p for p in (profile_path, candidates_path, metrics_path) if p]
+        from pathlib import Path
+
+        manifest_inputs: list[str | Path] = [
+            p for p in (profile_path, candidates_path, metrics_path) if p
+        ]
         manifest = build_manifest(loaded_policy, manifest_inputs)
         manifest.write(os.path.join(out_dir, "manifest.json"))
     click.echo(f"wrote annotation results to {out_dir}")

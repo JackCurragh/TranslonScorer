@@ -97,13 +97,15 @@ def _score_table(
             }
         )
     candidate_decisions = pl.DataFrame(scored)
-    selected = candidate_decisions.filter(pl.col("selected"))["candidate_id"].to_list()
+    selected_ids: list[str] = candidate_decisions.filter(pl.col("selected"))[
+        "candidate_id"
+    ].to_list()
     inconclusive = candidate_decisions.filter(
         pl.col("decision_reason").str.contains("inconclusive|no_measurement")
     ).height
-    if not selected:
+    if not selected_ids:
         state = "unresolved" if inconclusive else "no_supported_start"
-    elif len(selected) == 1:
+    elif len(selected_ids) == 1:
         state = "one_supported_start"
     else:
         state = "multiple_supported_starts"
@@ -111,8 +113,8 @@ def _score_table(
         {
             "locus_id": [locus_id],
             "state": [state],
-            "n_supported_starts": [len(selected)],
-            "supported_starts": [selected],
+            "n_supported_starts": [len(selected_ids)],
+            "supported_starts": [selected_ids],
             "release_category": [
                 (
                     "translated_locus_model_resolved"
@@ -300,7 +302,7 @@ def apply_evidence_policy(
         values = [row.get(column) for column, _, _, _ in gates]
         if any(value is None for value in values):
             return None
-        return sum(float(value) for value in values)
+        return float(sum(float(value) for value in values if value is not None))
 
     def decision(row: dict, value: Optional[float]) -> tuple[bool, str]:
         if value is None:

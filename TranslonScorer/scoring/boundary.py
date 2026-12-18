@@ -45,41 +45,58 @@ def summarize_boundary_evidence(
     for scale in scales:
         rise = rises.get(scale, rises.get(str(scale)))
         axis = axes.get(scale, axes.get(str(scale), {})) or {}
-        if _finite(rise):
+        rise_val = float(rise) if isinstance(rise, (int, float)) and _finite(rise) else None
+        if rise_val is not None:
             density_tested += 1
-            if float(rise) > 0:
+            if rise_val > 0:
                 density_support += 1
             else:
                 density_contradicted += 1
 
         periodicity_p = axis.get("periodicity_p")
         periodicity_delta = axis.get("periodicity_delta")
-        periodicity_observed = _finite(periodicity_p) and _finite(periodicity_delta)
-        if periodicity_observed:
+        periodicity_p_val = (
+            float(periodicity_p)
+            if isinstance(periodicity_p, (int, float)) and _finite(periodicity_p)
+            else None
+        )
+        periodicity_delta_val = (
+            float(periodicity_delta)
+            if isinstance(periodicity_delta, (int, float)) and _finite(periodicity_delta)
+            else None
+        )
+        periodicity_observed = periodicity_p_val is not None and periodicity_delta_val is not None
+        if periodicity_p_val is not None and periodicity_delta_val is not None:
             periodicity_tested += 1
-            if float(periodicity_p) < periodicity_alpha and float(periodicity_delta) > 0:
+            if periodicity_p_val < periodicity_alpha and periodicity_delta_val > 0:
                 periodicity_support += 1
 
         consistency_p = axis.get("body_share_consistency_p")
-        if _finite(consistency_p):
+        consistency_p_val = (
+            float(consistency_p)
+            if isinstance(consistency_p, (int, float)) and _finite(consistency_p)
+            else None
+        )
+        if consistency_p_val is not None:
             uniformity_tested += 1
-            if float(consistency_p) >= consistency_alpha:
+            if consistency_p_val >= consistency_alpha:
                 uniformity_support += 1
 
         lens = int(
-            (_finite(rise) and float(rise) > 0)
+            (rise_val is not None and rise_val > 0)
             + (
-                periodicity_observed
-                and float(periodicity_p) < periodicity_alpha
-                and float(periodicity_delta) > 0
+                periodicity_p_val is not None
+                and periodicity_delta_val is not None
+                and periodicity_p_val < periodicity_alpha
+                and periodicity_delta_val > 0
             )
-            + (_finite(consistency_p) and float(consistency_p) >= consistency_alpha)
+            + (consistency_p_val is not None and consistency_p_val >= consistency_alpha)
         )
         if lens >= 2 or (
-            _finite(rise)
-            and float(rise) > 0
+            rise_val is not None
+            and rise_val > 0
             and not periodicity_observed
-            and not _finite(consistency_p)
+            and consistency_p_val is None
         ):
             scale_support += 1
 

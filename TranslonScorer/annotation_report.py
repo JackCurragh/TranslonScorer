@@ -659,14 +659,14 @@ def _plot_reports(
             (axes[1], "start_codon", "Start codons"),
         ):
             if col in feat.columns:
-                vals = (
+                col_counts = (
                     feat.filter(pl.col(col).is_not_null())
                     .group_by(col)
                     .len()
                     .sort("len", descending=True)
                     .head(20)
                 )
-                ax.bar(vals[col].cast(pl.Utf8).to_list(), vals["len"].to_list())
+                ax.bar(col_counts[col].cast(pl.Utf8).to_list(), col_counts["len"].to_list())
                 ax.tick_params(axis="x", rotation=70)
                 ax.set_title(title)
         fig.tight_layout()
@@ -694,21 +694,21 @@ def _plot_reports(
                 if strand < 0:
                     values.reverse()
                 left = window - (center - lo)
-                profile = [None] * (2 * window + 1)
+                profile: list[float | None] = [None] * (2 * window + 1)
                 for i, value in enumerate(values):
                     j = left + i
                     if 0 <= j < len(profile):
                         profile[j] = float(value or 0.0)
                 finite = [x for x in profile if x is not None]
                 scale = max(finite) if finite else 0.0
-                for pos, value in enumerate(profile):
+                for pos_idx, value in enumerate(profile):
                     if value is not None:
                         profiles.append(
                             {
                                 "type": row["type"],
                                 "feature_id": row.get("feature_id"),
                                 "comparison_class": row.get("comparison_class") or "unclassified",
-                                "position": pos - window,
+                                "position": pos_idx - window,
                                 "raw": value,
                                 "per_event": value / scale if scale else 0.0,
                             }

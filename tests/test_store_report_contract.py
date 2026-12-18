@@ -187,7 +187,9 @@ def test_validate_store_audits_relationship_references(tmp_path):
     result = validate_store(store, events_dir=str(events_dir))
     assert result["ok"] is False
     assert any("event_overlap event_id reference" in error for error in result["errors"])
-    assert any("candidate_relationships feature_id reference" in error for error in result["errors"])
+    assert any(
+        "candidate_relationships feature_id reference" in error for error in result["errors"]
+    )
 
 
 def test_rescoring_an_event_under_the_same_version_is_refused(tmp_path):

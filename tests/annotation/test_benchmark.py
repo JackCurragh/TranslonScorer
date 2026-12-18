@@ -93,8 +93,20 @@ def test_benchmark_runs_all_layouts_and_fdr_targets(tmp_path):
                         "layout": "isolated",
                         "n_loci": 2,
                         "candidates": [
-                            {"candidate_id": "a", "start": 3, "end": 18, "frame": 0, "active": True},
-                            {"candidate_id": "b", "start": 24, "end": 36, "frame": 1, "active": False},
+                            {
+                                "candidate_id": "a",
+                                "start": 3,
+                                "end": 18,
+                                "frame": 0,
+                                "active": True,
+                            },
+                            {
+                                "candidate_id": "b",
+                                "start": 24,
+                                "end": 36,
+                                "frame": 1,
+                                "active": False,
+                            },
                         ],
                         "read_depths": [30],
                         "loadings": [0.5],
@@ -107,11 +119,23 @@ def test_benchmark_runs_all_layouts_and_fdr_targets(tmp_path):
     output = run_benchmark(manifest, tmp_path / "out")
     assert set(output["operating_points"]["target_fdr"]) == set(FDR_TARGETS)
     assert set(output["operating_points"]["strategy"]) == {
-        "density", "periodicity", "density-periodicity", "winner",
-        "body-frame", "body-frame-uniform", "body-frame-stop",
-        "density-frame", "density-frame-uniform", "density-frame-stop",
-        "frame-periodicity", "full-evidence", "policy-global", "policy-depth",
-        "policy-locus", "policy-v1", "policy-v1-fixed",
+        "density",
+        "periodicity",
+        "density-periodicity",
+        "winner",
+        "body-frame",
+        "body-frame-uniform",
+        "body-frame-stop",
+        "density-frame",
+        "density-frame-uniform",
+        "density-frame-stop",
+        "frame-periodicity",
+        "full-evidence",
+        "policy-global",
+        "policy-depth",
+        "policy-locus",
+        "policy-v1",
+        "policy-v1-fixed",
     }
     assert (tmp_path / "out" / "candidate_decisions.tsv").is_file()
     assert (tmp_path / "out" / "event_metrics.tsv").is_file()
@@ -148,13 +172,25 @@ def test_failure_attribution_explains_missing_and_threshold_blockers():
         }
     )
     failures = build_failure_attribution(decisions)
-    assert failures.filter(pl.col("strategy") == "full-evidence")["primary_blocker"][0] == "missing_frame"
-    assert failures.filter(pl.col("strategy") == "body-frame")["primary_blocker"][0] == "below_threshold_frame"
+    assert (
+        failures.filter(pl.col("strategy") == "full-evidence")["primary_blocker"][0]
+        == "missing_frame"
+    )
+    assert (
+        failures.filter(pl.col("strategy") == "body-frame")["primary_blocker"][0]
+        == "below_threshold_frame"
+    )
 
 
 def test_repository_manifest_loads():
-    scenarios = load_manifest("/Users/jackt/projects/all-RiboSeq/annotation_policy_pilot/coverage_benchmark_manifest.json")
-    assert {scenario.layout for scenario in scenarios} == {"isolated", "same_frame_shared_stop", "different_frame_overlap"}
+    scenarios = load_manifest(
+        "/Users/jackt/projects/all-RiboSeq/annotation_policy_pilot/coverage_benchmark_manifest.json"
+    )
+    assert {scenario.layout for scenario in scenarios} == {
+        "isolated",
+        "same_frame_shared_stop",
+        "different_frame_overlap",
+    }
 
 
 def test_coverage_sim_export_normalizes_to_truth_free_inputs(tmp_path):

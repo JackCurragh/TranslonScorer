@@ -12,7 +12,13 @@ except ImportError:  # pragma: no cover - exercised only in minimal installs
     yaml = None
 
 
-REQUIRED_FILES = ("policy.yaml", "thresholds.yaml", "categories.yaml", "decision_tree.mmd", "rationale.md")
+REQUIRED_FILES = (
+    "policy.yaml",
+    "thresholds.yaml",
+    "categories.yaml",
+    "decision_tree.mmd",
+    "rationale.md",
+)
 
 
 def _read_yaml(path: Path) -> dict[str, Any]:
@@ -57,7 +63,9 @@ def load_policy(root: str | Path) -> AnnotationPolicy:
         raise FileNotFoundError(f"Annotation policy directory does not exist: {policy_root}")
     missing = [name for name in REQUIRED_FILES if not (policy_root / name).is_file()]
     if missing:
-        raise ValueError(f"Incomplete annotation policy {policy_root}; missing: {', '.join(missing)}")
+        raise ValueError(
+            f"Incomplete annotation policy {policy_root}; missing: {', '.join(missing)}"
+        )
     return AnnotationPolicy(
         root=policy_root,
         identity=_read_yaml(policy_root / "policy.yaml"),

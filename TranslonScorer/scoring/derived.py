@@ -291,6 +291,7 @@ def prior_adjusted_frame_composition(
         pl.lit(float(p[1])).alias("prior_frame1_fraction"),
         pl.lit(float(p[2])).alias("prior_frame2_fraction"),
     )
+
     # JS distance is easiest and clearest in a small row-wise function; this is
     # a derived review view, not the high-volume scoring loop.
     def js(row: dict) -> float | None:
@@ -299,15 +300,18 @@ def prior_adjusted_frame_composition(
             return None
         q = vals / vals.sum()
         m = 0.5 * (q + p)
-        return float(0.5 * np.sum(np.where(q > 0, q * np.log2(q / m), 0.0)) + 0.5 * np.sum(p * np.log2(p / m)))
+        return float(
+            0.5 * np.sum(np.where(q > 0, q * np.log2(q / m), 0.0))
+            + 0.5 * np.sum(p * np.log2(p / m))
+        )
 
     return out.with_columns(
-        pl.struct(["frame_0", "frame_1", "frame_2"]).map_elements(
-            js, return_dtype=pl.Float64
-        ).alias("frame_composition_js_distance"),
-        (pl.col("observed_frame0_fraction") / (p[0] + pseudocount)).log(2).alias(
-            "frame0_log2_enrichment_vs_prior"
-        ),
+        pl.struct(["frame_0", "frame_1", "frame_2"])
+        .map_elements(js, return_dtype=pl.Float64)
+        .alias("frame_composition_js_distance"),
+        (pl.col("observed_frame0_fraction") / (p[0] + pseudocount))
+        .log(2)
+        .alias("frame0_log2_enrichment_vs_prior"),
     )
 
 
@@ -343,9 +347,7 @@ def boundary_density_change(boundary_window: pl.DataFrame, *, alpha: float = 1.0
         return _ratio(pl.col(f"{tag}_frame_0"), pl.col(f"{tag}_n_codons")).fill_null(0.0)
 
     def cand_density_observable(tag: str) -> pl.Expr:
-        return _ratio(
-            pl.col(f"{tag}_frame_0"), pl.col(f"{tag}_n_codons_observable")
-        ).fill_null(0.0)
+        return _ratio(pl.col(f"{tag}_frame_0"), pl.col(f"{tag}_n_codons_observable")).fill_null(0.0)
 
     return (
         both.with_columns(

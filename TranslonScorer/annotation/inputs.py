@@ -82,7 +82,9 @@ def candidate_tables_from_evidence(
     """
     required_events = {"event_id", "chrom", "strand", "start", "end"}
     required_links = {"feature_id", "event_id", "role"}
-    missing = (required_events - set(events.columns)) | (required_links - set(feature_event.columns))
+    missing = (required_events - set(events.columns)) | (
+        required_links - set(feature_event.columns)
+    )
     if missing:
         raise ValueError(f"missing evidence columns: {', '.join(sorted(missing))}")
 

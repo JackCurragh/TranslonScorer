@@ -367,9 +367,7 @@ def codon_signal_fragment(signal: Sequence[float] | np.ndarray) -> dict:
         codons = values[offset : offset + 3 * n_codons].reshape(n_codons, 3)
         totals = codons.sum(axis=1)
         dominant = (totals > 0) & (codons[:, 0] / np.where(totals == 0, 1.0, totals) * 100 > 33.33)
-        summaries.append(
-            {"n_codons": n_codons, "dominant_codons": int(np.count_nonzero(dominant))}
-        )
+        summaries.append({"n_codons": n_codons, "dominant_codons": int(np.count_nonzero(dominant))})
     return {
         "length_nt": length,
         # Four values are needed when the first block begins one or two bases
@@ -380,6 +378,68 @@ def codon_signal_fragment(signal: Sequence[float] | np.ndarray) -> dict:
         "suffix": values[-2:].tolist(),
         "phase_summaries": summaries,
     }
+
+
+def zero_signal_fragment(length_nt: int, frame_offset: int) -> dict:
+    """Exact :func:`orf_signal_fragment` payload for a span with zero coverage."""
+    n = max(int(length_nt), 0)
+    if n == 0:
+        return {
+            "length_nt": 0,
+            "prefix": [],
+            "suffix": [],
+            "phase_summaries": [{"n_codons": 0, "dominant_codons": 0} for _ in range(3)],
+            "frame_offset": 0,
+        }
+    return {
+        "length_nt": n,
+        "prefix": [0.0] * min(n, 4),
+        "suffix": [0.0] * min(n, 2),
+        "phase_summaries": [
+            {"n_codons": max((n - offset) // 3, 0), "dominant_codons": 0} for offset in range(3)
+        ],
+        "frame_offset": int(frame_offset),
+    }
+
+
+def orf_signal_vector_and_fragment(
+    pos_sorted: np.ndarray,
+    cnt_sorted: np.ndarray,
+    start: int,
+    end: int,
+    expected_frame: int,
+    strand: int,
+    *,
+    lo: Optional[int] = None,
+    hi: Optional[int] = None,
+) -> Tuple[np.ndarray, dict]:
+    """Build both :func:`orf_signal_vector` and :func:`orf_signal_fragment` in one pass.
+
+    Reuses precomputed ``lo``/``hi`` searchsorted bounds when supplied and avoids
+    allocating dense zero arrays when the span has no coverage (``hi == lo``).
+    """
+    n = end - start
+    if n <= 0:
+        return np.zeros(0, dtype=float), zero_signal_fragment(0, 0)
+    if lo is None:
+        lo = int(np.searchsorted(pos_sorted, start, side="left"))
+    if hi is None:
+        hi = int(np.searchsorted(pos_sorted, end, side="left"))
+    if strand < 0:
+        frame_offset = (end - 1 - expected_frame) % 3
+    else:
+        frame_offset = (expected_frame - start) % 3
+    if hi <= lo:
+        vec_len = max(n - frame_offset, 0)
+        vec_len -= vec_len % 3
+        return np.zeros(vec_len, dtype=float), zero_signal_fragment(n, frame_offset)
+    values = np.zeros(n, dtype=float)
+    values[pos_sorted[lo:hi] - start] = cnt_sorted[lo:hi]
+    if strand < 0:
+        values = values[::-1]
+    trimmed = values[frame_offset:]
+    vec = trimmed[: len(trimmed) - (len(trimmed) % 3)]
+    return vec, {**codon_signal_fragment(values), "frame_offset": int(frame_offset)}
 
 
 def orf_signal_fragment(
@@ -437,9 +497,7 @@ def compose_cif_fragments(
         summaries = fragment["phase_summaries"]
         if fragment_index == 0:
             offset = int(
-                fragment.get("frame_offset", 0)
-                if initial_offset is None
-                else initial_offset
+                fragment.get("frame_offset", 0) if initial_offset is None else initial_offset
             )
             if offset not in (0, 1, 2):
                 raise ValueError("initial_offset must be 0, 1, or 2")

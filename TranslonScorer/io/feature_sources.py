@@ -61,11 +61,11 @@ def from_feature_set(feature_set_dir: str) -> Tuple[pl.DataFrame, pl.DataFrame]:
     root = Path(feature_set_dir)
     if not root.is_dir():
         raise ValueError(f"feature set is not a directory: {feature_set_dir}")
-    missing = [name for name in ("translons.parquet", "blocks.parquet") if not (root / name).is_file()]
+    missing = [
+        name for name in ("translons.parquet", "blocks.parquet") if not (root / name).is_file()
+    ]
     if missing:
-        raise ValueError(
-            f"feature set is missing required file(s): {', '.join(missing)}"
-        )
+        raise ValueError(f"feature set is missing required file(s): {', '.join(missing)}")
 
     translons = pl.read_parquet(root / "translons.parquet")
     blocks = pl.read_parquet(root / "blocks.parquet")
@@ -120,23 +120,18 @@ def from_feature_set(feature_set_dir: str) -> Tuple[pl.DataFrame, pl.DataFrame]:
         )
     )
     if not order_violations.is_empty():
-        raise ValueError(
-            "blocks.parquet blocks are not in non-overlapping transcription order"
-        )
+        raise ValueError("blocks.parquet blocks are not in non-overlapping transcription order")
 
     # A block list is transcription-ordered, but coordinates remain genomic.
     # Check its per-feature metadata agrees with the translon record and that
     # the span is exactly the block envelope.
-    summary = (
-        blocks.group_by("translon_id")
-        .agg(
-            pl.col("bed_chrom").n_unique().alias("n_chrom"),
-            pl.col("seq_region_strand").n_unique().alias("n_strand"),
-            pl.col("bed_start").min().alias("min_start"),
-            pl.col("bed_end").max().alias("max_end"),
-            pl.col("bed_chrom").first().alias("block_chrom"),
-            pl.col("seq_region_strand").first().alias("block_strand"),
-        )
+    summary = blocks.group_by("translon_id").agg(
+        pl.col("bed_chrom").n_unique().alias("n_chrom"),
+        pl.col("seq_region_strand").n_unique().alias("n_strand"),
+        pl.col("bed_start").min().alias("min_start"),
+        pl.col("bed_end").max().alias("max_end"),
+        pl.col("bed_chrom").first().alias("block_chrom"),
+        pl.col("seq_region_strand").first().alias("block_strand"),
     )
     checked = translons.join(summary, on="translon_id", how="left")
     bad = checked.filter(

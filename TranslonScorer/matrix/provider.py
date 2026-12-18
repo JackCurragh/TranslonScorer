@@ -260,6 +260,6 @@ class MatrixProvider:
         from TranslonScorer.coverage.bam import BamSetProvider
         from TranslonScorer.model import OffsetParams
 
-        return BamSetProvider(
-            bams, offsets=OffsetParams(method="global")
-        ).mappability_ledger(events)
+        return BamSetProvider(bams, offsets=OffsetParams(method="global")).mappability_ledger(
+            events
+        )

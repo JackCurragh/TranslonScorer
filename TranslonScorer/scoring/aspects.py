@@ -29,7 +29,6 @@ from TranslonScorer.scoring.evidence import elongation_evidence
 from TranslonScorer.scoring.primitives import (
     abs_frame,
     codon_bins,
-    codon_levels,
     orf_signal_fragment,
     orf_signal_vector,
     project_flank,
@@ -197,17 +196,34 @@ def _split_half_consistency(
     )
 
 
-def _boundary_axes_for_flank(
-    coverage: Dict[int, float],
-    body_pos: Sequence[int],
-    out_pos: Sequence[int],
+def _flank_spliced(positions: Sequence[int], *, anchor: int, body_side: bool, length: int) -> bool:
+    """Return True iff the sub-flank of ``length`` nt crossed an intron."""
+    if length <= 0 or not positions:
+        return False
+    if body_side:
+        sub = positions[:length]
+        for i in range(1, len(sub)):
+            if abs(sub[i] - sub[i - 1]) != 1:
+                return True
+        return False
+    sub = positions[-length:]
+    if abs(anchor - sub[-1]) != 1:
+        return True
+    for i in range(1, len(sub)):
+        if abs(sub[i] - sub[i - 1]) != 1:
+            return True
+    return False
+
+
+def _boundary_axes_from_bins(
+    body_total: _np.ndarray,
+    body_frame0: _np.ndarray,
+    out_total: _np.ndarray,
+    out_frame0: _np.ndarray,
     *,
     min_codons: int,
 ) -> dict:
-    """All new (periodicity/uniformity/breadth/significance) axes for one
-    flank length, both sides. Evidence only -- see _step_score."""
-    body_total, body_frame0 = codon_bins(coverage, body_pos)
-    out_total, out_frame0 = codon_bins(coverage, out_pos)
+    """All periodicity/uniformity/breadth/significance axes from pre-binned codon arrays."""
     peri_body = _periodicity(body_total, body_frame0)
     peri_outer = _periodicity(out_total, out_frame0)
     return {
@@ -220,12 +236,6 @@ def _boundary_axes_for_flank(
         "peakiness_outer": _peakiness(out_total),
         "gini_body": gini(body_total),
         "gini_outer": gini(out_total),
-        # docs/significance_testing_plan.md §1 "Uniformity" lens -- Gini of
-        # the FRAME-0-ONLY codon series, not the total-signal series above.
-        # A genuine start settles into steady, roughly uniform in-frame
-        # elongation downstream (low gini_body_inframe); a stray pileup
-        # tends to stay peaky/patchy even if its total-signal Gini looks
-        # unremarkable, because gini_body mixes in off-frame noise.
         "gini_body_inframe": gini(body_frame0),
         "gini_outer_inframe": gini(out_frame0),
         "breadth_body": _breadth(body_total),
@@ -233,11 +243,103 @@ def _boundary_axes_for_flank(
         "periodicity_p": _periodicity_significance(
             body_total, body_frame0, out_total, out_frame0, min_codons=min_codons
         ),
-        # Second, distinct "uniformity" reading -- see _split_half_consistency
-        # docstring for why this is not redundant with gini_body_inframe.
         "body_share_consistency_p": _split_half_consistency(
             body_total, body_frame0, min_codons=min_codons
         ),
+    }
+
+
+def _boundary_axes_for_flank(
+    coverage: Dict[int, float],
+    body_pos: Sequence[int],
+    out_pos: Sequence[int],
+    *,
+    min_codons: int,
+) -> dict:
+    """All new (periodicity/uniformity/breadth/significance) axes for one
+    flank length, both sides. Evidence only -- see _step_score."""
+    body_total, body_frame0 = codon_bins(coverage, body_pos)
+    out_total, out_frame0 = codon_bins(coverage, out_pos)
+    return _boundary_axes_from_bins(
+        body_total, body_frame0, out_total, out_frame0, min_codons=min_codons
+    )
+
+
+def _boundary_window_row_from_vals(
+    vals: _np.ndarray,
+    codon_sums: _np.ndarray,
+    codons_3: _np.ndarray,
+    side: str,
+    window_nt: int,
+    spliced: bool,
+) -> dict:
+    """Build one ``boundary_window`` row from pre-sampled signal and codon arrays."""
+    n_codons = int(codon_sums.size)
+    total = float(vals.sum()) if vals.size else 0.0
+    if n_codons == 0:
+        return {
+            "feature_family": "boundary_window",
+            "window_side": side,
+            "window_nt": window_nt,
+            "signal": total,
+            "median_codon_signal": total,
+            "n_codons": 0,
+            "n_codons_observable": 0,
+            "n_codons_covered": 0,
+            "n_codons_frame_testable": 0,
+            "frame_0": 0.0,
+            "frame_1": 0.0,
+            "frame_2": 0.0,
+            "n_codons_candidate_frame": 0,
+            "top_codon_signal": 0.0,
+            "top3_codon_signal": 0.0,
+            "longest_zero_signal_gap_codons": 0,
+            "codon_signal_sumsq": 0.0,
+            "spliced": bool(spliced),
+        }
+    if total == 0.0:
+        return {
+            "feature_family": "boundary_window",
+            "window_side": side,
+            "window_nt": window_nt,
+            "signal": 0.0,
+            "median_codon_signal": 0.0,
+            "n_codons": n_codons,
+            "n_codons_observable": 0,
+            "n_codons_covered": 0,
+            "n_codons_frame_testable": 0,
+            "frame_0": 0.0,
+            "frame_1": 0.0,
+            "frame_2": 0.0,
+            "n_codons_candidate_frame": 0,
+            "top_codon_signal": 0.0,
+            "top3_codon_signal": 0.0,
+            "longest_zero_signal_gap_codons": n_codons,
+            "codon_signal_sumsq": 0.0,
+            "spliced": bool(spliced),
+        }
+    median = float(_np.median(codon_sums))
+    ranked = _np.sort(codon_sums)[::-1]
+    n_signal = int(_np.count_nonzero(codon_sums > 0))
+    return {
+        "feature_family": "boundary_window",
+        "window_side": side,
+        "window_nt": window_nt,
+        "signal": total,
+        "median_codon_signal": median,
+        "n_codons": n_codons,
+        "n_codons_observable": n_signal,
+        "n_codons_covered": n_signal,
+        "n_codons_frame_testable": int(_np.count_nonzero(codon_sums >= 1.0)),
+        "frame_0": float(codons_3[:, 0].sum()),
+        "frame_1": float(codons_3[:, 1].sum()),
+        "frame_2": float(codons_3[:, 2].sum()),
+        "n_codons_candidate_frame": int(_np.count_nonzero(codons_3[:, 0] > 0)),
+        "top_codon_signal": float(ranked[0]),
+        "top3_codon_signal": float(ranked[:3].sum()),
+        "longest_zero_signal_gap_codons": _longest_run(codon_sums == 0),
+        "codon_signal_sumsq": float(_np.dot(codon_sums, codon_sums)),
+        "spliced": bool(spliced),
     }
 
 
@@ -251,37 +353,12 @@ def _boundary_window_row(
     """One ``boundary_window`` measurement (scoring/registry.py): signal, robust
     level, codon-position composition and profile shape of a codon-aligned
     window whose index 0 is codon position 1."""
-    n_codons = len(positions) // 3
-    vals = [coverage.get(p, 0.0) for p in list(positions)[: n_codons * 3]]
-    codon_sums = [sum(vals[i : i + 3]) for i in range(0, len(vals), 3)]
-    median, _, total = codon_levels(coverage, positions)
-    ranked = sorted(codon_sums, reverse=True)
-    n_signal = sum(1 for s in codon_sums if s > 0)
-    return {
-        "feature_family": "boundary_window",
-        "window_side": side,
-        "window_nt": window_nt,
-        "signal": float(total),
-        "median_codon_signal": float(median),
-        "n_codons": n_codons,
-        # For sparse coverage providers, a codon is conservatively observable
-        # only when the queried window contains signal. Keep this distinct from
-        # n_codons: zero-signal codons must not silently become evidence of a
-        # frame proportion. A future mappability-aware provider can replace
-        # this with a stronger denominator without changing downstream names.
-        "n_codons_observable": n_signal,
-        "n_codons_covered": n_signal,
-        "n_codons_frame_testable": sum(1 for s in codon_sums if s >= 1.0),
-        "frame_0": float(sum(vals[0::3])),
-        "frame_1": float(sum(vals[1::3])),
-        "frame_2": float(sum(vals[2::3])),
-        "n_codons_candidate_frame": sum(1 for v in vals[0::3] if v > 0),
-        "top_codon_signal": float(ranked[0]) if ranked else 0.0,
-        "top3_codon_signal": float(sum(ranked[:3])),
-        "longest_zero_signal_gap_codons": _longest_run(_np.array(codon_sums) == 0),
-        "codon_signal_sumsq": float(sum(s * s for s in codon_sums)),
-        "spliced": bool(spliced),
-    }
+    pos_list = list(positions)
+    vals = _np.fromiter((coverage.get(p, 0.0) for p in pos_list), dtype=float, count=len(pos_list))
+    n_codons = len(pos_list) // 3
+    codons_3 = vals[: n_codons * 3].reshape(n_codons, 3) if n_codons else _np.zeros((0, 3))
+    codon_sums = codons_3.sum(axis=1) if n_codons else _np.zeros(0, dtype=float)
+    return _boundary_window_row_from_vals(vals, codon_sums, codons_3, side, window_nt, spliced)
 
 
 def site_peak_rows(
@@ -304,26 +381,73 @@ def site_peak_rows(
     on initiation-enriched assays (LTM, HARR). Descriptive only: a peak is not
     an initiation or termination call.
     """
-    codon = project_flank(
-        first_base, strand, 3, body_side=True, chrom=chrom, splice_context=splice_context
-    )[0]
-    cand = [float(coverage.get(p, 0.0)) for p in codon]
-    c = sum(cand)
+    if not flanks:
+        return []
+    max_L = max(flanks)
+    up_full, sp_up_full = project_flank(
+        first_base, strand, max_L, body_side=False, chrom=chrom, splice_context=splice_context
+    )
+    down_all_full, sp_down_full = project_flank(
+        first_base, strand, 3 + max_L, body_side=True, chrom=chrom, splice_context=splice_context
+    )
+    cand_vals = [float(coverage.get(p, 0.0)) for p in down_all_full[:3]]
+    c = cand_vals[0] + cand_vals[1] + cand_vals[2]
+    up_vals = _np.fromiter((coverage.get(p, 0.0) for p in up_full), dtype=float, count=len(up_full))
+    down_vals = _np.fromiter(
+        (coverage.get(p, 0.0) for p in down_all_full[3:]),
+        dtype=float,
+        count=max(len(down_all_full) - 3, 0),
+    )
+    all_zero = c == 0.0 and not up_vals.any() and not down_vals.any()
+
     rows: List[dict] = []
     for L in flanks:
-        up, sp_up = project_flank(
-            first_base, strand, L, body_side=False, chrom=chrom, splice_context=splice_context
+        sp_up = (
+            _flank_spliced(up_full, anchor=first_base, body_side=False, length=L)
+            if sp_up_full
+            else False
         )
-        down_all, sp_down = project_flank(
-            first_base, strand, 3 + L, body_side=True, chrom=chrom, splice_context=splice_context
+        sp_down = (
+            _flank_spliced(down_all_full, anchor=first_base, body_side=True, length=3 + L)
+            if sp_down_full
+            else False
         )
-        up_codons = [
-            sum(coverage.get(p, 0.0) for p in up[i : i + 3]) for i in range(0, len(up) - 2, 3)
-        ]
-        down = down_all[3:]
-        down_codons = [
-            sum(coverage.get(p, 0.0) for p in down[i : i + 3]) for i in range(0, len(down) - 2, 3)
-        ]
+        n_up = min(L, len(up_full)) // 3
+        n_down = min(L, len(down_vals)) // 3
+        if all_zero:
+            rows.append(
+                {
+                    "feature_family": "site_peak",
+                    "window_side": "centred",
+                    "window_nt": L,
+                    "candidate_codon_signal": 0.0,
+                    "candidate_frame_0": 0.0,
+                    "candidate_frame_1": 0.0,
+                    "candidate_frame_2": 0.0,
+                    "n_background_codons": n_up + n_down,
+                    "background_median_codon_signal": 0.0,
+                    "background_mean_codon_signal": 0.0,
+                    "window_max_codon_signal": 0.0,
+                    "candidate_rank": 1,
+                    "max_codon_offset": None,
+                    "peak_width_codons": None,
+                    "spliced": bool(sp_up or sp_down),
+                }
+            )
+            continue
+
+        u_slice = up_vals[len(up_vals) - L :] if L <= len(up_vals) else up_vals
+        up_codons = (
+            u_slice[: (len(u_slice) // 3) * 3].reshape(-1, 3).sum(axis=1).tolist()
+            if len(u_slice) >= 3
+            else []
+        )
+        d_slice = down_vals[:L]
+        down_codons = (
+            d_slice[: (len(d_slice) // 3) * 3].reshape(-1, 3).sum(axis=1).tolist()
+            if len(d_slice) >= 3
+            else []
+        )
         window = up_codons + [c] + down_codons
         centre = len(up_codons)
         background = up_codons + down_codons
@@ -346,9 +470,9 @@ def site_peak_rows(
                 "window_side": "centred",
                 "window_nt": L,
                 "candidate_codon_signal": c,
-                "candidate_frame_0": cand[0],
-                "candidate_frame_1": cand[1],
-                "candidate_frame_2": cand[2],
+                "candidate_frame_0": cand_vals[0],
+                "candidate_frame_1": cand_vals[1],
+                "candidate_frame_2": cand_vals[2],
                 "n_background_codons": len(background),
                 "background_median_codon_signal": (
                     float(statistics.median(background)) if background else 0.0
@@ -404,51 +528,118 @@ def _step_score(
         ("downstream", "upstream") if forward_is_body else ("upstream", "downstream")
     )
     axes_by_flank: Dict[int, dict] = {}
+    max_L = max(flanks)
+    body_full_pos, sp_body_full = project_flank(
+        pos, strand, max_L, body_side=forward_is_body, chrom=chrom, splice_context=splice_context
+    )
+    out_full_pos, sp_out_full = project_flank(
+        pos,
+        strand,
+        max_L,
+        body_side=not forward_is_body,
+        chrom=chrom,
+        splice_context=splice_context,
+    )
+    body_full_vals = _np.fromiter(
+        (coverage.get(p, 0.0) for p in body_full_pos), dtype=float, count=len(body_full_pos)
+    )
+    out_full_vals = _np.fromiter(
+        (coverage.get(p, 0.0) for p in out_full_pos), dtype=float, count=len(out_full_pos)
+    )
+    both_zero = not body_full_vals.any() and not out_full_vals.any()
+    refL = sorted(flanks)[len(flanks) // 2]
+    minL = min(flanks)
+    ref_out_med = 0.0
+    ref_out_max = 0.0
+    min_body_total = 0.0
+
     for L in flanks:
-        body_pos, sp1 = project_flank(
-            pos, strand, L, body_side=forward_is_body, chrom=chrom, splice_context=splice_context
+        sp1 = (
+            _flank_spliced(body_full_pos, anchor=pos, body_side=forward_is_body, length=L)
+            if sp_body_full
+            else False
         )
-        out_pos, sp2 = project_flank(
-            pos,
-            strand,
-            L,
-            body_side=not forward_is_body,
-            chrom=chrom,
-            splice_context=splice_context,
+        sp2 = (
+            _flank_spliced(out_full_pos, anchor=pos, body_side=not forward_is_body, length=L)
+            if sp_out_full
+            else False
         )
         flank_spliced = flank_spliced or sp1 or sp2
-        body_med, _, _ = codon_levels(coverage, body_pos)
-        out_med, _, _ = codon_levels(coverage, out_pos)
-        measurements.append(_boundary_window_row(coverage, body_pos, body_side, L, sp1))
-        measurements.append(_boundary_window_row(coverage, out_pos, out_side, L, sp2))
+        b_vals = (
+            body_full_vals[:L] if forward_is_body else body_full_vals[len(body_full_vals) - L :]
+        )
+        o_vals = out_full_vals[len(out_full_vals) - L :] if forward_is_body else out_full_vals[:L]
+        if both_zero:
+            n_b = len(b_vals) // 3
+            n_o = len(o_vals) // 3
+            empty3 = _np.zeros((0, 3))
+            z_b = _np.zeros(n_b, dtype=float)
+            z_o = _np.zeros(n_o, dtype=float)
+            measurements.append(
+                _boundary_window_row_from_vals(b_vals, z_b, empty3, body_side, L, sp1)
+            )
+            measurements.append(
+                _boundary_window_row_from_vals(o_vals, z_o, empty3, out_side, L, sp2)
+            )
+            rises[L] = 0.0
+            axes_by_flank[L] = {
+                "periodicity_body": None,
+                "periodicity_outer": None,
+                "periodicity_delta": None,
+                "peakiness_body": 0.0,
+                "peakiness_outer": 0.0,
+                "gini_body": None,
+                "gini_outer": None,
+                "gini_body_inframe": None,
+                "gini_outer_inframe": None,
+                "breadth_body": 0.0,
+                "breadth_outer": 0.0,
+                "periodicity_p": None,
+                "body_share_consistency_p": None,
+            }
+            continue
+
+        n_b = len(b_vals) // 3
+        n_o = len(o_vals) // 3
+        b_codons = b_vals[: n_b * 3].reshape(n_b, 3) if n_b else _np.zeros((0, 3))
+        o_codons = o_vals[: n_o * 3].reshape(n_o, 3) if n_o else _np.zeros((0, 3))
+        b_sums = b_codons.sum(axis=1) if n_b else _np.zeros(0, dtype=float)
+        o_sums = o_codons.sum(axis=1) if n_o else _np.zeros(0, dtype=float)
+        b_total = float(b_vals.sum())
+        o_total = float(o_vals.sum())
+        body_med = float(_np.median(b_sums)) if n_b else b_total
+        out_med = float(_np.median(o_sums)) if n_o else o_total
+        out_max = float(o_sums.max()) if n_o else o_total
+        if L == refL:
+            ref_out_med = out_med
+            ref_out_max = out_max
+        if L == minL:
+            min_body_total = b_total
+
+        measurements.append(
+            _boundary_window_row_from_vals(b_vals, b_sums, b_codons, body_side, L, sp1)
+        )
+        measurements.append(
+            _boundary_window_row_from_vals(o_vals, o_sums, o_codons, out_side, L, sp2)
+        )
         rises[L] = math.log2((body_med + alpha) / (out_med + alpha))
-        axes_by_flank[L] = _boundary_axes_for_flank(
-            coverage, body_pos, out_pos, min_codons=min_codons
+        axes_by_flank[L] = _boundary_axes_from_bins(
+            b_sums, b_codons[:, 0], o_sums, o_codons[:, 0], min_codons=min_codons
         )
     vals = list(rises.values())
     consensus = statistics.median(vals)
     stability = (max(vals) - min(vals)) if len(vals) > 1 else 0.0
-    refL = sorted(flanks)[len(flanks) // 2]
-    out_pos_ref, _ = project_flank(
-        pos, strand, refL, body_side=not forward_is_body, chrom=chrom, splice_context=splice_context
+    flank_peakiness = (
+        (ref_out_max / ref_out_med)
+        if ref_out_med > 0
+        else (float("inf") if ref_out_max > 0 else 0.0)
     )
-    out_med, out_max, _ = codon_levels(coverage, out_pos_ref)
-    flank_peakiness = (out_max / out_med) if out_med > 0 else (float("inf") if out_max > 0 else 0.0)
-    body_pos_min, _ = project_flank(
-        pos,
-        strand,
-        min(flanks),
-        body_side=forward_is_body,
-        chrom=chrom,
-        splice_context=splice_context,
-    )
-    n_reads = codon_levels(coverage, body_pos_min)[2]
     return {
         "rise_by_flank": rises,
         "consensus_rise": consensus,
         "stability": stability,
         "flank_peakiness": flank_peakiness,
-        "n_reads": n_reads,
+        "n_reads": min_body_total,
         "flank_spliced": flank_spliced,
         "boundary_axes_by_flank": axes_by_flank,
         "measurements": measurements,
@@ -536,31 +727,64 @@ def score_termination_event(
     )
     s["metric"] = s["consensus_rise"]
     s["metric_name"] = "term_drop"
-    s["dropoff"] = _dropoff_at(
-        term_pos, strand, coverage, chrom=chrom, splice_context=splice_context
-    )
-    s["dropoff_significance_p"] = _dropoff_significance(
-        term_pos,
-        strand,
-        coverage,
-        chrom=chrom,
-        splice_context=splice_context,
-        min_codons=params.periodicity_min_codons,
-    )
-    s["dropoff_continuity_p"] = _dropoff_continuity(
-        term_pos,
-        strand,
-        coverage,
-        chrom=chrom,
-        splice_context=splice_context,
-        min_codons=params.periodicity_min_codons,
-    )
-    s["dropoff_after_share"] = _dropoff_after_share(
-        term_pos, strand, coverage, chrom=chrom, splice_context=splice_context
-    )
-    s["measurements"].append(
-        _dropoff_row(term_pos, strand, coverage, chrom=chrom, splice_context=splice_context)
-    )
+    window = _dropoff_window_positions(term_pos, strand, chrom=chrom, splice_context=splice_context)
+    if window is None:
+        s["dropoff"] = None
+        s["dropoff_significance_p"] = None
+        s["dropoff_continuity_p"] = None
+        s["dropoff_after_share"] = None
+        s["measurements"].append(
+            {
+                "feature_family": "dropoff_window",
+                "window_side": "stop",
+                "window_nt": DROPOFF_WINDOW_NT,
+                "measurable": False,
+                "testability_reason": "window_outside_sequence",
+            }
+        )
+    else:
+        win_vals = _np.fromiter(
+            (coverage.get(p, 0.0) for p in window), dtype=float, count=DROPOFF_WINDOW_NT
+        )
+        before_codons = win_vals[:18].reshape(6, 3)
+        after_codons = win_vals[18:].reshape(5, 3)
+        before_total = before_codons.sum(axis=1)
+        before_frame0 = before_codons[:, 0]
+        after_total = after_codons.sum(axis=1)
+        after_frame0 = after_codons[:, 0]
+        s["dropoff"] = dropoff(win_vals)
+        s["dropoff_significance_p"] = _periodicity_significance(
+            before_total,
+            before_frame0,
+            after_total,
+            after_frame0,
+            min_codons=params.periodicity_min_codons,
+        )
+        far_pos, _ = project_flank(
+            window[0], strand, 18, body_side=False, chrom=chrom, splice_context=splice_context
+        )
+        if len(far_pos) == 18:
+            far_vals = _np.fromiter((coverage.get(p, 0.0) for p in far_pos), dtype=float, count=18)
+            far_codons = far_vals.reshape(6, 3)
+            s["dropoff_continuity_p"] = _periodicity_significance(
+                before_total,
+                before_frame0,
+                far_codons.sum(axis=1),
+                far_codons[:, 0],
+                min_codons=params.periodicity_min_codons,
+            )
+        else:
+            s["dropoff_continuity_p"] = None
+        s["dropoff_after_share"] = _periodicity(after_total, after_frame0)
+        s["measurements"].append(
+            {
+                "feature_family": "dropoff_window",
+                "window_side": "stop",
+                "window_nt": DROPOFF_WINDOW_NT,
+                "before_in_frame": float(before_frame0.sum()),
+                "after_in_frame": float(after_frame0.sum()),
+            }
+        )
     stop_codon_first = project_flank(
         term_pos, strand, 2, body_side=False, chrom=chrom, splice_context=splice_context
     )[0][0]
@@ -814,24 +1038,35 @@ def _elong_body_uniformity(vec: _np.ndarray, *, min_codons: int = 5) -> Optional
 
 
 def _longest_run(mask: _np.ndarray) -> int:
-    best = cur = 0
-    for v in mask:
-        cur = cur + 1 if v else 0
-        best = max(best, cur)
-    return best
+    arr = _np.asarray(mask, dtype=bool)
+    if arr.size == 0 or not arr.any():
+        return 0
+    if arr.all():
+        return int(arr.size)
+    padded = _np.empty(arr.size + 2, dtype=_np.int8)
+    padded[0] = 0
+    padded[1:-1] = arr
+    padded[-1] = 0
+    diff = _np.diff(padded)
+    starts = _np.flatnonzero(diff == 1)
+    ends = _np.flatnonzero(diff == -1)
+    return int((ends - starts).max()) if starts.size else 0
 
 
 def _runs(mask: _np.ndarray) -> List[int]:
-    runs, cur = [], 0
-    for v in mask:
-        if v:
-            cur += 1
-        elif cur:
-            runs.append(cur)
-            cur = 0
-    if cur:
-        runs.append(cur)
-    return runs
+    arr = _np.asarray(mask, dtype=bool)
+    if arr.size == 0 or not arr.any():
+        return []
+    if arr.all():
+        return [int(arr.size)]
+    padded = _np.empty(arr.size + 2, dtype=_np.int8)
+    padded[0] = 0
+    padded[1:-1] = arr
+    padded[-1] = 0
+    diff = _np.diff(padded)
+    starts = _np.flatnonzero(diff == 1)
+    ends = _np.flatnonzero(diff == -1)
+    return (ends - starts).tolist()
 
 
 def codon_profile(vec: _np.ndarray, *, long_gap_codons: int = 10) -> dict:
@@ -962,6 +1197,82 @@ def elongation_measurements(
             }
         )
     return rows
+
+
+def zero_elongation_profile_stats(
+    n_codons: int, params: MeasurementParams, *, count_units: bool = True
+) -> dict:
+    """Exact :func:`elongation_profile_stats` for an all-zero codon vector."""
+    nc = max(int(n_codons), 0)
+    if nc == 0:
+        profile = {
+            "n_codons": 0,
+            "n_codons_any": 0,
+            "n_codons_candidate_frame": 0,
+            "top_codon_reads": 0.0,
+            "top3_codon_reads": 0.0,
+            "top5pct_codon_reads": 0.0,
+            "longest_zero_signal_gap_codons": 0,
+            "longest_no_candidate_frame_gap_codons": 0,
+            "n_codons_in_long_zero_gaps": 0,
+        }
+        return {
+            "cif_value": None,
+            "n_codons": None,
+            "cif_significance": None,
+            "cif_contiguity": None,
+            "body_uniformity_p": None,
+            "codon_profile": profile,
+            "count_statistics_unavailable": None if count_units else "non_count_units",
+        }
+    sig = (
+        {
+            "frac_significant": None,
+            "n_testable": 0,
+            "n_codons": nc,
+            "sig_mask": [False] * nc,
+        }
+        if count_units
+        else None
+    )
+    profile = {
+        "n_codons": nc,
+        "n_codons_any": 0,
+        "n_codons_candidate_frame": 0,
+        "top_codon_reads": 0.0,
+        "top3_codon_reads": 0.0,
+        "top5pct_codon_reads": 0.0,
+        "longest_zero_signal_gap_codons": nc,
+        "longest_no_candidate_frame_gap_codons": nc,
+        "n_codons_in_long_zero_gaps": nc if nc >= params.long_gap_codons else 0,
+    }
+    return {
+        "cif_value": 0.0,
+        "n_codons": nc,
+        "cif_significance": sig,
+        "cif_contiguity": cif_codon_contiguity(sig["sig_mask"]) if sig else None,
+        "body_uniformity_p": None,
+        "codon_profile": profile,
+        "count_statistics_unavailable": None if count_units else "non_count_units",
+    }
+
+
+def zero_frame_window_row(n_codons: int, window_codons: int) -> dict:
+    """Exact :func:`frame_window_row` for an all-zero codon vector."""
+    nc = max(int(n_codons), 0)
+    starts = range(0, nc, window_codons)
+    n_win = len(starts)
+    zeros = [0.0] * n_win
+    return {
+        "feature_family": "frame_windows",
+        "window_side": "whole",
+        "window_nt": 3 * window_codons,
+        "n_windows": n_win,
+        "window_n_codons": [int(min(window_codons, nc - i)) for i in starts],
+        "window_candidate_frame_reads": list(zeros),
+        "window_alt_frame_1_reads": list(zeros),
+        "window_alt_frame_2_reads": list(zeros),
+    }
 
 
 def elongation_profile_stats(

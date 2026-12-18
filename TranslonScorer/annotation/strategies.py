@@ -83,17 +83,19 @@ def _score_table(
             release_category = "translated_locus_model_resolved"
         else:
             release_category = "observed_signal_chain_unresolved"
-        scored.append({
-            "locus_id": row["locus_id"],
-            "candidate_id": row["candidate_id"],
-            "score": value,
-            "selected": selected,
-            "decision_reason": decision_reason,
-            "evidence_tested": list(evidence_tested),
-            "locus_support": locus_support,
-            "start_attribution": attribution_status,
-            "release_category": release_category,
-        })
+        scored.append(
+            {
+                "locus_id": row["locus_id"],
+                "candidate_id": row["candidate_id"],
+                "score": value,
+                "selected": selected,
+                "decision_reason": decision_reason,
+                "evidence_tested": list(evidence_tested),
+                "locus_support": locus_support,
+                "start_attribution": attribution_status,
+                "release_category": release_category,
+            }
+        )
     candidate_decisions = pl.DataFrame(scored)
     selected = candidate_decisions.filter(pl.col("selected"))["candidate_id"].to_list()
     inconclusive = candidate_decisions.filter(
@@ -112,12 +114,20 @@ def _score_table(
             "n_supported_starts": [len(selected)],
             "supported_starts": [selected],
             "release_category": [
-                "translated_locus_model_resolved"
-                if any(value == "translated_locus_model_resolved" for value in candidate_decisions["release_category"].to_list())
-                else (
-                    "observed_signal_chain_unresolved"
-                    if any(value == "observed_signal_chain_unresolved" for value in candidate_decisions["release_category"].to_list())
-                    else "residual_low_observability"
+                (
+                    "translated_locus_model_resolved"
+                    if any(
+                        value == "translated_locus_model_resolved"
+                        for value in candidate_decisions["release_category"].to_list()
+                    )
+                    else (
+                        "observed_signal_chain_unresolved"
+                        if any(
+                            value == "observed_signal_chain_unresolved"
+                            for value in candidate_decisions["release_category"].to_list()
+                        )
+                        else "residual_low_observability"
+                    )
                 )
             ],
         }
@@ -133,7 +143,13 @@ def _locus_support(row: dict) -> str:
     body_reads = row.get("body_reads")
     if body_reads is not None and float(body_reads or 0.0) > 0:
         return "OBSERVED"
-    for column in ("density_delta", "periodicity_delta", "body_frame_dominance", "body_uniformity", "stop_dropoff"):
+    for column in (
+        "density_delta",
+        "periodicity_delta",
+        "body_frame_dominance",
+        "body_uniformity",
+        "stop_dropoff",
+    ):
         if row.get(column) is not None:
             return "OBSERVED"
     return "INCONCLUSIVE"
@@ -206,7 +222,9 @@ def body_frame_dominance_strategy(
         profile,
         candidates,
         metrics,
-        gates=(("body_frame_dominance", threshold, "body_frame_dominance", "body_frame_dominance"),),
+        gates=(
+            ("body_frame_dominance", threshold, "body_frame_dominance", "body_frame_dominance"),
+        ),
         reason="body_frame_dominance",
     )
 
@@ -225,7 +243,12 @@ def body_frame_uniformity_strategy(
         candidates,
         metrics,
         gates=(
-            ("body_frame_dominance", frame_threshold, "body_frame_dominance", "body_frame_dominance"),
+            (
+                "body_frame_dominance",
+                frame_threshold,
+                "body_frame_dominance",
+                "body_frame_dominance",
+            ),
             ("body_uniformity", uniformity_threshold, "body_uniformity", "body_uniformity"),
         ),
         reason="body_frame_dominance_and_uniformity",
@@ -246,7 +269,12 @@ def body_frame_stop_dropoff_strategy(
         candidates,
         metrics,
         gates=(
-            ("body_frame_dominance", frame_threshold, "body_frame_dominance", "body_frame_dominance"),
+            (
+                "body_frame_dominance",
+                frame_threshold,
+                "body_frame_dominance",
+                "body_frame_dominance",
+            ),
             ("stop_dropoff", stop_threshold, "stop_dropoff", "stop_dropoff"),
         ),
         reason="body_frame_dominance_and_stop_dropoff",
@@ -340,7 +368,12 @@ def density_and_frame_strategy(
         metrics,
         gates=(
             ("density_delta", density_threshold, "density", "density_boundary"),
-            ("body_frame_dominance", frame_threshold, "body_frame_dominance", "body_frame_dominance"),
+            (
+                "body_frame_dominance",
+                frame_threshold,
+                "body_frame_dominance",
+                "body_frame_dominance",
+            ),
         ),
         reason="density_and_body_frame",
     )
@@ -362,7 +395,12 @@ def density_frame_uniformity_strategy(
         metrics,
         gates=(
             ("density_delta", density_threshold, "density", "density_boundary"),
-            ("body_frame_dominance", frame_threshold, "body_frame_dominance", "body_frame_dominance"),
+            (
+                "body_frame_dominance",
+                frame_threshold,
+                "body_frame_dominance",
+                "body_frame_dominance",
+            ),
             ("body_uniformity", uniformity_threshold, "body_uniformity", "body_uniformity"),
         ),
         reason="density_body_frame_and_uniformity",
@@ -385,7 +423,12 @@ def density_frame_stop_strategy(
         metrics,
         gates=(
             ("density_delta", density_threshold, "density", "density_boundary"),
-            ("body_frame_dominance", frame_threshold, "body_frame_dominance", "body_frame_dominance"),
+            (
+                "body_frame_dominance",
+                frame_threshold,
+                "body_frame_dominance",
+                "body_frame_dominance",
+            ),
             ("stop_dropoff", stop_threshold, "stop_dropoff", "stop_dropoff"),
         ),
         reason="density_body_frame_and_stop_dropoff",
@@ -406,7 +449,12 @@ def frame_and_periodicity_strategy(
         candidates,
         metrics,
         gates=(
-            ("body_frame_dominance", frame_threshold, "body_frame_dominance", "body_frame_dominance"),
+            (
+                "body_frame_dominance",
+                frame_threshold,
+                "body_frame_dominance",
+                "body_frame_dominance",
+            ),
             ("periodicity_delta", periodicity_threshold, "periodicity", "periodicity_boundary"),
         ),
         reason="body_frame_and_periodicity",
@@ -432,7 +480,12 @@ def full_evidence_strategy(
         gates=(
             ("density_delta", density_threshold, "density", "density_boundary"),
             ("periodicity_delta", periodicity_threshold, "periodicity", "periodicity_boundary"),
-            ("body_frame_dominance", frame_threshold, "body_frame_dominance", "body_frame_dominance"),
+            (
+                "body_frame_dominance",
+                frame_threshold,
+                "body_frame_dominance",
+                "body_frame_dominance",
+            ),
             ("body_uniformity", uniformity_threshold, "body_uniformity", "body_uniformity"),
             ("stop_dropoff", stop_threshold, "stop_dropoff", "stop_dropoff"),
         ),
@@ -456,7 +509,12 @@ def policy_global_cutoff_strategy(
         metrics,
         gates=(
             ("body_reads", body_reads_threshold, None, "body_reads"),
-            ("body_frame_dominance", frame_threshold, "body_frame_dominance", "body_frame_dominance"),
+            (
+                "body_frame_dominance",
+                frame_threshold,
+                "body_frame_dominance",
+                "body_frame_dominance",
+            ),
             ("stop_dropoff", stop_threshold, "stop_dropoff", "stop_dropoff"),
         ),
         reason="policy_global_cutoff",
@@ -480,7 +538,12 @@ def policy_depth_calibrated_strategy(
         metrics,
         gates=(
             ("body_reads", body_reads_threshold, None, "body_reads"),
-            ("body_frame_dominance", frame_threshold, "body_frame_dominance", "body_frame_dominance"),
+            (
+                "body_frame_dominance",
+                frame_threshold,
+                "body_frame_dominance",
+                "body_frame_dominance",
+            ),
             ("body_uniformity", uniformity_threshold, "body_uniformity", "body_uniformity"),
             ("stop_dropoff", stop_threshold, "stop_dropoff", "stop_dropoff"),
         ),
@@ -549,7 +612,12 @@ def policy_v1_fixed_strategy(
         gates=(
             ("body_reads", body_reads_threshold, None, "body_reads"),
             ("density_delta", density_threshold, "density", "density_boundary"),
-            ("body_frame_dominance", frame_threshold, "body_frame_dominance", "body_frame_dominance"),
+            (
+                "body_frame_dominance",
+                frame_threshold,
+                "body_frame_dominance",
+                "body_frame_dominance",
+            ),
             ("body_uniformity", uniformity_threshold, "body_uniformity", "body_uniformity"),
             ("stop_dropoff", stop_threshold, "stop_dropoff", "stop_dropoff"),
         ),
@@ -595,8 +663,7 @@ def winner_with_margin_strategy(
     rows = [
         row
         for row in rows
-        if row.get(f"{score_column.removesuffix('_delta')}_test_status")
-        in (None, "DETECTED")
+        if row.get(f"{score_column.removesuffix('_delta')}_test_status") in (None, "DETECTED")
     ]
     ordered = sorted(rows, key=lambda row: (-row[score_column], row["candidate_id"]))
     selected_id = None
@@ -616,7 +683,11 @@ def winner_with_margin_strategy(
                 "decision_reason": (
                     reason
                     if row["candidate_id"] == selected_id
-                    else ("winner_not_separated" if row[score_column] is not None else "metric_unavailable")
+                    else (
+                        "winner_not_separated"
+                        if row[score_column] is not None
+                        else "metric_unavailable"
+                    )
                 ),
             }
             for row in joined.iter_rows(named=True)

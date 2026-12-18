@@ -44,7 +44,9 @@ class AnnotationManifest:
     def write(self, path: str | Path) -> None:
         destination = Path(path)
         destination.parent.mkdir(parents=True, exist_ok=True)
-        destination.write_text(json.dumps(asdict(self), indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        destination.write_text(
+            json.dumps(asdict(self), indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )
 
 
 def build_manifest(
@@ -58,7 +60,13 @@ def build_manifest(
     """Build a manifest with checksums for policy and declared input files."""
     policy_files = {
         name: sha256_file(policy.root / name)
-        for name in ("policy.yaml", "thresholds.yaml", "categories.yaml", "decision_tree.mmd", "rationale.md")
+        for name in (
+            "policy.yaml",
+            "thresholds.yaml",
+            "categories.yaml",
+            "decision_tree.mmd",
+            "rationale.md",
+        )
     }
     paths = [Path(path).resolve() for path in input_paths]
     missing = [str(path) for path in paths if not path.is_file()]

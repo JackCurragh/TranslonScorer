@@ -34,9 +34,15 @@ def evaluate_strategy(
         "true_positive": true_positive,
         "false_positive": false_positive,
         "false_negative": false_negative,
-        "precision": true_positive / (true_positive + false_positive)
-        if true_positive + false_positive else None,
-        "recall": true_positive / (true_positive + false_negative)
-        if true_positive + false_negative else None,
+        "precision": (
+            true_positive / (true_positive + false_positive)
+            if true_positive + false_positive
+            else None
+        ),
+        "recall": (
+            true_positive / (true_positive + false_negative)
+            if true_positive + false_negative
+            else None
+        ),
         "exact_supported_set_rate": exact_sets / len(decisions) if decisions else None,
     }

@@ -33,7 +33,15 @@ from .ledger import (
 )
 from .manifest import AnnotationManifest, build_manifest
 from .policy import AnnotationPolicy, load_policy
-from .runner import StrategyRun, make_strategy, run_strategy_tables, write_strategy_run
+from .runner import (
+    DERIVED_EVIDENCE_VERSION,
+    StrategyRun,
+    cached_boundary_event_tests,
+    make_strategy,
+    policy_strategy_defaults,
+    run_strategy_tables,
+    write_strategy_run,
+)
 from .strategies import (
     apply_evidence_policy,
     body_frame_dominance_strategy,
@@ -107,8 +115,11 @@ __all__ = [
     "profile_to_metrics",
     "run_benchmark",
     "summarize_failure_attribution",
+    "DERIVED_EVIDENCE_VERSION",
     "StrategyRun",
+    "cached_boundary_event_tests",
     "make_strategy",
+    "policy_strategy_defaults",
     "run_strategy_tables",
     "write_strategy_run",
     "evaluate_boundary_measurements",

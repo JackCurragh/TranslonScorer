@@ -99,9 +99,7 @@ def test_bigwig_row_batching_preserves_score_keys(synthetic_dataset, events_dir,
     track = [{k: str(v) for k, v in ds.bigwigs["correct"].items()}]
     whole = tmp_path / "whole"
     batched = tmp_path / "batched"
-    score_bigwigs_workflow(
-        str(events_dir), track, str(whole), data_version="v", stranded=True
-    )
+    score_bigwigs_workflow(str(events_dir), track, str(whole), data_version="v", stranded=True)
     score_bigwigs_workflow(
         str(events_dir),
         track,
@@ -179,12 +177,18 @@ def test_initiation_bigwig_batching_preserves_scores_and_site_peak(
         "window_side",
         "window_nt",
     ]
-    whole_peak = read_measurements(
-        str(whole), data_version="v", family="site_peak"
-    ).filter(pl.col("assay") == "initiation_ltm").sort(measurement_key).drop("run_id")
-    batched_peak = read_measurements(
-        str(batched), data_version="v", family="site_peak"
-    ).filter(pl.col("assay") == "initiation_ltm").sort(measurement_key).drop("run_id")
+    whole_peak = (
+        read_measurements(str(whole), data_version="v", family="site_peak")
+        .filter(pl.col("assay") == "initiation_ltm")
+        .sort(measurement_key)
+        .drop("run_id")
+    )
+    batched_peak = (
+        read_measurements(str(batched), data_version="v", family="site_peak")
+        .filter(pl.col("assay") == "initiation_ltm")
+        .sort(measurement_key)
+        .drop("run_id")
+    )
     assert batched_peak.to_dicts() == whole_peak.to_dicts()
 
 
@@ -525,7 +529,12 @@ def test_matrix_workflow_uses_real_psite_index_and_preserves_batching(
     batched = tmp_path / "matrix-batched-real"
     progress = []
     score_matrix_workflow(
-        str(events_dir), [], str(whole), data_version="v", psite_index_dir=str(index), registration="skip"
+        str(events_dir),
+        [],
+        str(whole),
+        data_version="v",
+        psite_index_dir=str(index),
+        registration="skip",
     )
     score_matrix_workflow(
         str(events_dir),

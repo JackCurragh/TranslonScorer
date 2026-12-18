@@ -188,17 +188,21 @@ def persist_measurements(
     Each shard keeps the common columns plus its own family's columns."""
     if not rows:
         return []
-    # event ids are 64-bit hashes: left to inference, ids past 2**63 become Int128
-    df = pl.from_dicts(
-        rows, infer_schema_length=None, schema_overrides={"event_id": pl.UInt64}
-    ).with_columns(
-        pl.lit(data_version).alias("data_version"),
-        pl.lit(run_id, dtype=pl.Utf8).alias("run_id"),
-    )
+    by_family: dict[str, list[dict]] = {}
+    for row in rows:
+        by_family.setdefault(str(row["feature_family"]), []).append(row)
     name = shard or f"part-{uuid.uuid4().hex[:12]}"
     written = []
-    for family in sorted(df["feature_family"].unique().to_list()):
-        part = df.filter(pl.col("feature_family") == family)
+    for family in sorted(by_family):
+        # event ids are 64-bit hashes: left to inference, ids past 2**63 become Int128
+        part = pl.from_dicts(
+            by_family[family],
+            infer_schema_length=None,
+            schema_overrides={"event_id": pl.UInt64},
+        ).with_columns(
+            pl.lit(data_version).alias("data_version"),
+            pl.lit(run_id, dtype=pl.Utf8).alias("run_id"),
+        )
         keep = [
             c
             for c in part.columns
@@ -280,8 +284,7 @@ def validate_store(
             errors.append("store contains no data_version=... directory")
         else:
             errors.append(
-                "store contains multiple data versions; pass --data-version: "
-                + ", ".join(versions)
+                "store contains multiple data versions; pass --data-version: " + ", ".join(versions)
             )
     elif data_version not in versions:
         errors.append(f"data_version={data_version!r} is not present in the store")
@@ -302,24 +305,40 @@ def validate_store(
         if path.name.startswith(".") and ".tmp-" in path.name:
             errors.append(f"temporary partial artifact remains: {path}")
 
-    score_keys: set[tuple] = set()
     observed_run_ids: set[str] = set()
-    measurement_event_ids: set[int] = set()
-    score_event_ids: set[int] = set()
+    valid_score_paths: list[Path] = []
     for path in score_paths:
         expected_tier = path.parent.name.removeprefix("tier=")
         try:
-            frame = pl.read_parquet(path)
+            schema = pl.read_parquet_schema(path)
+        except Exception as exc:  # pragma: no cover - backend-specific error text
+            errors.append(f"cannot read score shard {path}: {exc}")
+            continue
+        required = {"event_id", "group", "tier", "data_version", "run_id"}
+        missing = sorted(required - set(schema.keys()))
+        if missing:
+            errors.append(f"score shard {path} is missing columns: {', '.join(missing)}")
+            continue
+        read_cols = [
+            c
+            for c in (
+                "event_id",
+                "group",
+                "tier",
+                "data_version",
+                "run_id",
+                "unavailable_reason",
+                "metric",
+            )
+            if c in schema
+        ]
+        try:
+            frame = pl.read_parquet(path, columns=read_cols)
         except Exception as exc:  # pragma: no cover - backend-specific error text
             errors.append(f"cannot read score shard {path}: {exc}")
             continue
         if frame.is_empty():
             errors.append(f"score shard {path} is empty")
-            continue
-        required = {"event_id", "group", "tier", "data_version", "run_id"}
-        missing = sorted(required - set(frame.columns))
-        if missing:
-            errors.append(f"score shard {path} is missing columns: {', '.join(missing)}")
             continue
         result["score_rows"] += frame.height
         if frame["tier"].n_unique() != 1 or str(frame["tier"][0]) != expected_tier:
@@ -328,7 +347,9 @@ def validate_store(
             errors.append(f"score shard {path} contains a data_version inconsistent with its path")
         if frame["run_id"].null_count():
             errors.append(f"score shard {path} contains rows without run_id provenance")
-        observed_run_ids.update(str(value) for value in frame["run_id"].drop_nulls().unique().to_list())
+        observed_run_ids.update(
+            str(value) for value in frame["run_id"].drop_nulls().unique().to_list()
+        )
         if "unavailable_reason" in frame.columns:
             unavailable = frame.filter(pl.col("unavailable_reason").is_not_null())
             result["unavailable_score_rows"] += unavailable.height
@@ -346,22 +367,38 @@ def validate_store(
                     errors.append(
                         f"score shard {path} has {bad_reason.height} unavailable row(s) without a reason"
                     )
-        for row in frame.select(["event_id", "group", "tier"]).iter_rows():
-            key = (int(row[0]), str(row[1]), str(row[2]))
-            if key in score_keys:
-                errors.append(f"duplicate score key (event_id, group, tier): {key}")
-            score_keys.add(key)
-            score_event_ids.add(key[0])
+        valid_score_paths.append(path)
 
-    measurement_keys: set[tuple] = set()
+    if valid_score_paths:
+        score_keys_lf = pl.concat(
+            [
+                pl.scan_parquet(p).select(
+                    pl.col("event_id").cast(pl.UInt64),
+                    pl.col("group").cast(pl.Utf8),
+                    pl.col("tier").cast(pl.Utf8),
+                )
+                for p in valid_score_paths
+            ],
+            how="vertical",
+        )
+        dup_scores = (
+            score_keys_lf.group_by(["event_id", "group", "tier"])
+            .len()
+            .filter(pl.col("len") > 1)
+            .head(20)
+            .collect()
+        )
+        for row in dup_scores.iter_rows():
+            errors.append(
+                f"duplicate score key (event_id, group, tier): ({int(row[0])}, {row[1]!r}, {row[2]!r})"
+            )
+
+    valid_measurement_by_family: dict[str, list[Path]] = {}
     for path in measurement_paths:
         try:
-            frame = pl.read_parquet(path)
+            schema = pl.read_parquet_schema(path)
         except Exception as exc:  # pragma: no cover - backend-specific error text
             errors.append(f"cannot read measurement shard {path}: {exc}")
-            continue
-        if frame.is_empty():
-            errors.append(f"measurement shard {path} is empty")
             continue
         required = {
             "event_id",
@@ -371,32 +408,100 @@ def validate_store(
             "data_version",
             "run_id",
         }
-        missing = sorted(required - set(frame.columns))
+        missing = sorted(required - set(schema.keys()))
         if missing:
             errors.append(f"measurement shard {path} is missing columns: {', '.join(missing)}")
+            continue
+        read_cols = [
+            c
+            for c in (
+                "event_id",
+                "group",
+                "tier",
+                "feature_family",
+                "data_version",
+                "run_id",
+                "measurable",
+                "testability_reason",
+            )
+            if c in schema
+        ]
+        try:
+            frame = pl.read_parquet(path, columns=read_cols)
+        except Exception as exc:  # pragma: no cover - backend-specific error text
+            errors.append(f"cannot read measurement shard {path}: {exc}")
+            continue
+        if frame.is_empty():
+            errors.append(f"measurement shard {path} is empty")
             continue
         result["measurement_rows"] += frame.height
         if "measurable" in frame.columns:
             result["unmeasurable_rows"] += int((frame["measurable"] == False).sum())
         if frame["data_version"].n_unique() != 1 or str(frame["data_version"][0]) != data_version:
-            errors.append(f"measurement shard {path} contains a data_version inconsistent with its path")
+            errors.append(
+                f"measurement shard {path} contains a data_version inconsistent with its path"
+            )
         if frame["run_id"].null_count():
             errors.append(f"measurement shard {path} contains rows without run_id provenance")
-        observed_run_ids.update(str(value) for value in frame["run_id"].drop_nulls().unique().to_list())
-        key_columns = ["event_id", "group", "tier", "feature_family"]
-        key_columns += [c for c in ("window_side", "window_nt", "site") if c in frame.columns]
-        for row in frame.select(key_columns).iter_rows():
-            measurement_key = tuple(int(v) if i == 0 else v for i, v in enumerate(row))
-            if measurement_key in measurement_keys:
-                errors.append(f"duplicate measurement key: {measurement_key}")
-            measurement_keys.add(measurement_key)
-            measurement_event_ids.add(int(row[0]))
+        observed_run_ids.update(
+            str(value) for value in frame["run_id"].drop_nulls().unique().to_list()
+        )
         if "measurable" in frame.columns and "testability_reason" in frame.columns:
-            bad = frame.filter((pl.col("measurable") == False) & pl.col("testability_reason").is_null())
+            bad = frame.filter(
+                (pl.col("measurable") == False) & pl.col("testability_reason").is_null()
+            )
             if bad.height:
                 errors.append(
                     f"measurement shard {path} has {bad.height} unmeasurable row(s) without testability_reason"
                 )
+        fam_name = path.parent.name
+        valid_measurement_by_family.setdefault(fam_name, []).append(path)
+
+    for _fam_name, fam_paths in sorted(valid_measurement_by_family.items()):
+        fam_scans = []
+        for p in fam_paths:
+            schema = pl.read_parquet_schema(p)
+            exprs = [
+                pl.col("event_id").cast(pl.UInt64),
+                pl.col("group").cast(pl.Utf8),
+                pl.col("tier").cast(pl.Utf8),
+                pl.col("feature_family").cast(pl.Utf8),
+                (
+                    pl.col("window_side").cast(pl.Utf8)
+                    if "window_side" in schema
+                    else pl.lit(None, dtype=pl.Utf8).alias("window_side")
+                ),
+                (
+                    pl.col("window_nt").cast(pl.Int64)
+                    if "window_nt" in schema
+                    else pl.lit(None, dtype=pl.Int64).alias("window_nt")
+                ),
+                (
+                    pl.col("site").cast(pl.Utf8)
+                    if "site" in schema
+                    else pl.lit(None, dtype=pl.Utf8).alias("site")
+                ),
+            ]
+            fam_scans.append(pl.scan_parquet(p).select(exprs))
+        key_cols = [
+            "event_id",
+            "group",
+            "tier",
+            "feature_family",
+            "window_side",
+            "window_nt",
+            "site",
+        ]
+        dup_meas = (
+            pl.concat(fam_scans, how="vertical")
+            .group_by(key_cols)
+            .len()
+            .filter(pl.col("len") > 1)
+            .head(20)
+            .collect()
+        )
+        for row in dup_meas.iter_rows():
+            errors.append(f"duplicate measurement key: {row[:-1]}")
 
     provenance_dir = version_root / "provenance"
     if not provenance_dir.is_dir():
@@ -424,93 +529,197 @@ def validate_store(
         event_paths = sorted((event_root / "events").glob("*.parquet"))
         if not event_paths:
             errors.append(f"events directory contains no events/*.parquet: {events_dir}")
-        event_ids: set[int] = set()
-        feature_event_ids: set[int] = set()
-        feature_ids: set[str] = set()
+        valid_event_paths: list[Path] = []
         for path in event_paths:
             try:
-                frame = pl.read_parquet(path)
-                if "event_id" not in frame.columns:
+                schema = pl.read_parquet_schema(path)
+                if "event_id" not in schema:
                     errors.append(f"event shard {path} is missing event_id")
                     continue
-                for event_id in frame["event_id"].cast(pl.UInt64).to_list():
-                    value = int(event_id)
-                    if value in event_ids:
-                        errors.append(f"duplicate event_id across event shards: {value}")
-                    event_ids.add(value)
+                valid_event_paths.append(path)
                 sibling = event_root / "feature_event" / path.name
                 if not sibling.is_file():
                     errors.append(f"missing feature_event shard for {path.name}")
             except Exception as exc:  # pragma: no cover - backend-specific error text
                 errors.append(f"cannot read event shard {path}: {exc}")
-        for path in sorted((event_root / "feature_event").glob("*.parquet")):
+
+        if valid_event_paths:
+            events_id_lf = pl.concat(
+                [
+                    pl.scan_parquet(
+                        p, use_statistics=pl.read_parquet_schema(p).get("event_id") != pl.Int128
+                    ).select(pl.col("event_id").cast(pl.UInt64).alias("event_id"))
+                    for p in valid_event_paths
+                ],
+                how="vertical",
+            )
+            dup_events = (
+                events_id_lf.group_by("event_id").len().filter(pl.col("len") > 1).head(20).collect()
+            )
+            for row in dup_events.iter_rows():
+                errors.append(f"duplicate event_id across event shards: {int(row[0])}")
+            unique_events_lf = events_id_lf.unique()
+        else:
+            unique_events_lf = pl.DataFrame(schema={"event_id": pl.UInt64}).lazy()
+
+        fe_paths = sorted((event_root / "feature_event").glob("*.parquet"))
+        valid_fe_paths: list[Path] = []
+        for path in fe_paths:
             try:
-                frame = pl.read_parquet(path, columns=["event_id", "feature_id"])
-                feature_event_ids.update(int(v) for v in frame["event_id"].cast(pl.UInt64).to_list())
-                feature_ids.update(str(v) for v in frame["feature_id"].drop_nulls().to_list())
+                schema = pl.read_parquet_schema(path)
+                if not {"event_id", "feature_id"}.issubset(schema.keys()):
+                    errors.append(f"cannot read feature_event shard {path}: missing columns")
+                    continue
+                valid_fe_paths.append(path)
             except Exception as exc:  # pragma: no cover
                 errors.append(f"cannot read feature_event shard {path}: {exc}")
+
+        if valid_fe_paths:
+            fe_lf = pl.concat(
+                [
+                    pl.scan_parquet(
+                        p, use_statistics=pl.read_parquet_schema(p).get("event_id") != pl.Int128
+                    ).select(
+                        pl.col("event_id").cast(pl.UInt64).alias("event_id"),
+                        pl.col("feature_id").cast(pl.Utf8).alias("feature_id"),
+                    )
+                    for p in valid_fe_paths
+                ],
+                how="vertical",
+            )
+            unique_fe_events_lf = fe_lf.select("event_id").unique()
+            unique_features_lf = (
+                fe_lf.select("feature_id").filter(pl.col("feature_id").is_not_null()).unique()
+            )
+        else:
+            unique_fe_events_lf = pl.DataFrame(schema={"event_id": pl.UInt64}).lazy()
+            unique_features_lf = pl.DataFrame(schema={"feature_id": pl.Utf8}).lazy()
 
         relationship_specs: dict[str, Any] = {
             "event_overlap": (
                 {"event_id", "other_event_id", "overlap_start", "overlap_end"},
                 ("event_id", "other_event_id"),
-                event_ids,
+                unique_events_lf,
+                "event_id",
+                pl.UInt64,
                 "event",
             ),
             "candidate_relationships": (
                 {"feature_id", "other_feature_id", "relation"},
                 ("feature_id", "other_feature_id"),
-                feature_ids,
+                unique_features_lf,
+                "feature_id",
+                pl.Utf8,
                 "feature",
             ),
             "feature_contention": (
                 {"feature_id"},
                 ("feature_id",),
-                feature_ids,
+                unique_features_lf,
+                "feature_id",
+                pl.Utf8,
                 "feature",
             ),
         }
-        for subdir, (required, key_columns, valid_ids, kind) in relationship_specs.items():
+        for subdir, (
+            required,
+            key_columns,
+            valid_lf,
+            valid_col,
+            key_dtype,
+            kind,
+        ) in relationship_specs.items():
             relationship_paths = sorted((event_root / subdir).glob("*.parquet"))
             if not relationship_paths:
                 warnings.append(f"{subdir} directory is missing or empty")
                 continue
-            valid_id_strings = {str(valid_id) for valid_id in valid_ids}
             for path in relationship_paths:
                 try:
-                    frame = pl.read_parquet(path)
-                    missing = sorted(required - set(frame.columns))
+                    schema = pl.read_parquet_schema(path)
+                    missing = sorted(required - set(schema.keys()))
                     if missing:
                         errors.append(
                             f"{subdir} shard {path} is missing columns: {', '.join(missing)}"
                         )
                         continue
-                    for row in frame.select(list(key_columns)).iter_rows():
-                        for value in row:
-                            if value is not None and str(value) not in valid_id_strings:
-                                errors.append(
-                                    f"{subdir} {kind}_id reference is absent from its source: {value}"
-                                )
+                    use_stats = all(schema.get(c) != pl.Int128 for c in key_columns)
+                    rel_lf = pl.scan_parquet(path, use_statistics=use_stats)
+                    for key_col in key_columns:
+                        dangling = (
+                            rel_lf.select(pl.col(key_col).cast(key_dtype).alias(valid_col))
+                            .filter(pl.col(valid_col).is_not_null())
+                            .unique()
+                            .join(valid_lf, on=valid_col, how="anti")
+                            .head(20)
+                            .collect()
+                        )
+                        for val in dangling[valid_col].to_list():
+                            errors.append(
+                                f"{subdir} {kind}_id reference is absent from its source: {val}"
+                            )
                 except Exception as exc:  # pragma: no cover - backend-specific error text
                     errors.append(f"cannot read {subdir} shard {path}: {exc}")
-        dangling_scores = sorted(score_event_ids - event_ids)
-        dangling_measurements = sorted(measurement_event_ids - event_ids)
-        dangling_memberships = sorted(feature_event_ids - event_ids)
-        missing_scores = sorted(event_ids - score_event_ids)
-        if dangling_scores:
-            errors.append(f"{len(dangling_scores)} score event_id reference(s) are absent from events")
-        if missing_scores:
+
+        if valid_score_paths:
+            unique_score_events_lf = pl.concat(
+                [
+                    pl.scan_parquet(p).select(pl.col("event_id").cast(pl.UInt64).alias("event_id"))
+                    for p in valid_score_paths
+                ],
+                how="vertical",
+            ).unique()
+        else:
+            unique_score_events_lf = pl.DataFrame(schema={"event_id": pl.UInt64}).lazy()
+
+        all_meas_paths = [p for paths in valid_measurement_by_family.values() for p in paths]
+        if all_meas_paths:
+            unique_meas_events_lf = pl.concat(
+                [
+                    pl.scan_parquet(p).select(pl.col("event_id").cast(pl.UInt64).alias("event_id"))
+                    for p in all_meas_paths
+                ],
+                how="vertical",
+            ).unique()
+        else:
+            unique_meas_events_lf = pl.DataFrame(schema={"event_id": pl.UInt64}).lazy()
+
+        n_dangling_scores = int(
+            unique_score_events_lf.join(unique_events_lf, on="event_id", how="anti")
+            .select(pl.len())
+            .collect()
+            .item()
+        )
+        n_missing_scores = int(
+            unique_events_lf.join(unique_score_events_lf, on="event_id", how="anti")
+            .select(pl.len())
+            .collect()
+            .item()
+        )
+        n_dangling_measurements = int(
+            unique_meas_events_lf.join(unique_events_lf, on="event_id", how="anti")
+            .select(pl.len())
+            .collect()
+            .item()
+        )
+        n_dangling_memberships = int(
+            unique_fe_events_lf.join(unique_events_lf, on="event_id", how="anti")
+            .select(pl.len())
+            .collect()
+            .item()
+        )
+        if n_dangling_scores:
+            errors.append(f"{n_dangling_scores} score event_id reference(s) are absent from events")
+        if n_missing_scores:
             errors.append(
-                f"{len(missing_scores)} event_id(s) have no score row in data_version={data_version}"
+                f"{n_missing_scores} event_id(s) have no score row in data_version={data_version}"
             )
-        if dangling_measurements:
+        if n_dangling_measurements:
             errors.append(
-                f"{len(dangling_measurements)} measurement event_id reference(s) are absent from events"
+                f"{n_dangling_measurements} measurement event_id reference(s) are absent from events"
             )
-        if dangling_memberships:
+        if n_dangling_memberships:
             errors.append(
-                f"{len(dangling_memberships)} feature_event event_id reference(s) are absent from events"
+                f"{n_dangling_memberships} feature_event event_id reference(s) are absent from events"
             )
 
     result["ok"] = not errors
@@ -596,9 +805,7 @@ def read_events(events_dir: str) -> pl.DataFrame:
     return _read_event_subdir(events_dir, "events")
 
 
-def iter_event_partitions(
-    base: str, subdir: str = "events"
-) -> Iterator[Tuple[str, pl.DataFrame]]:
+def iter_event_partitions(base: str, subdir: str = "events") -> Iterator[Tuple[str, pl.DataFrame]]:
     """Yield one Parquet partition at a time from an event-store subtree.
 
     This is intentionally a small iterator rather than a lazy Polars frame:

@@ -21,8 +21,8 @@ decide              — one raw evidence dict → {eligibility, call, call_reaso
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import json
+from dataclasses import dataclass
 
 import polars as pl
 
@@ -181,9 +181,7 @@ def apply_aspect_calls(
             pl.when(pl.col("aspect").is_in(["init", "term"]))
             .then(
                 pl.col("evidence").map_elements(
-                    lambda value: summarize_boundary_evidence(
-                        json.loads(value) if value else {}
-                    ),
+                    lambda value: summarize_boundary_evidence(json.loads(value) if value else {}),
                     return_dtype=pl.Struct(
                         [
                             pl.Field("boundary_evidence_state", pl.Utf8),

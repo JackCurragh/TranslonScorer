@@ -232,7 +232,13 @@ def load_manifest(path: str | Path) -> list[Scenario]:
             raise ValueError(f"scenario is missing fields: {', '.join(sorted(missing))}")
         candidates = _as_tuple(raw["candidates"], "candidates")
         for candidate in candidates:
-            if not isinstance(candidate, dict) or not {"candidate_id", "start", "end", "frame", "active"} <= set(candidate):
+            if not isinstance(candidate, dict) or not {
+                "candidate_id",
+                "start",
+                "end",
+                "frame",
+                "active",
+            } <= set(candidate):
                 raise ValueError("each candidate needs candidate_id, start, end, frame, and active")
             if int(candidate["end"]) <= int(candidate["start"]):
                 raise ValueError("candidate end must be greater than start")
@@ -272,7 +278,9 @@ def _normalise_profile(profile: pl.DataFrame) -> pl.DataFrame:
     )
 
 
-def profile_to_metrics(profile: pl.DataFrame, candidates: pl.DataFrame, *, test_alpha: float = 0.05) -> pl.DataFrame:
+def profile_to_metrics(
+    profile: pl.DataFrame, candidates: pl.DataFrame, *, test_alpha: float = 0.05
+) -> pl.DataFrame:
     """Derive density and frame-periodicity metrics from observed profiles.
 
     Candidate truth columns are intentionally rejected. Candidate-specific
@@ -307,10 +315,15 @@ def profile_to_metrics(profile: pl.DataFrame, candidates: pl.DataFrame, *, test_
         if overlapping.is_empty():
             specific = in_span
         else:
-            other_intervals = [(int(row["start"]), int(row["end"])) for row in overlapping.iter_rows(named=True)]
+            other_intervals = [
+                (int(row["start"]), int(row["end"])) for row in overlapping.iter_rows(named=True)
+            ]
             specific = in_span.filter(
                 ~pl.any_horizontal(
-                    [(pl.col("position") >= other_start) & (pl.col("position") < other_end) for other_start, other_end in other_intervals]
+                    [
+                        (pl.col("position") >= other_start) & (pl.col("position") < other_end)
+                        for other_start, other_end in other_intervals
+                    ]
                 )
             )
         outer = locus_profile.filter(
@@ -320,12 +333,18 @@ def profile_to_metrics(profile: pl.DataFrame, candidates: pl.DataFrame, *, test_
         body_count = float(in_span["count"].sum() or 0.0)
         unique_body_count = float(specific["count"].sum() or 0.0)
         outer_count = float(outer["count"].sum() or 0.0)
-        body_frame = float(in_span.filter(pl.col("frame") == int(candidate["frame"]))["count"].sum() or 0.0)
-        outer_frame = float(outer.filter(pl.col("frame") == int(candidate["frame"]))["count"].sum() or 0.0)
+        body_frame = float(
+            in_span.filter(pl.col("frame") == int(candidate["frame"]))["count"].sum() or 0.0
+        )
+        outer_frame = float(
+            outer.filter(pl.col("frame") == int(candidate["frame"]))["count"].sum() or 0.0
+        )
 
         def body_shape_metrics(measured: pl.DataFrame, measured_count: float) -> dict[str, Any]:
             """Calculate frame dominance and uniformity for one scope."""
-            frame = float(measured.filter(pl.col("frame") == int(candidate["frame"]))["count"].sum() or 0.0)
+            frame = float(
+                measured.filter(pl.col("frame") == int(candidate["frame"]))["count"].sum() or 0.0
+            )
             counts = [
                 float(measured.filter(pl.col("frame") == frame_id)["count"].sum() or 0.0)
                 for frame_id in range(3)
@@ -336,9 +355,14 @@ def profile_to_metrics(profile: pl.DataFrame, candidates: pl.DataFrame, *, test_
             uniformity_status = "INCONCLUSIVE"
             if measured.height >= 3 and measured_count >= 5:
                 share = frame / measured_count
-                other_share = max(
-                    value for frame_id, value in enumerate(counts) if frame_id != int(candidate["frame"])
-                ) / measured_count
+                other_share = (
+                    max(
+                        value
+                        for frame_id, value in enumerate(counts)
+                        if frame_id != int(candidate["frame"])
+                    )
+                    / measured_count
+                )
                 dominance = share - other_share
                 status = "DETECTED"
                 values = [float(value) for value in measured["count"].to_list()]
@@ -372,16 +396,28 @@ def profile_to_metrics(profile: pl.DataFrame, candidates: pl.DataFrame, *, test_
             signal_unit="raw_count",
         )
         density = evaluate_density_change(
-            body_count, outer_count, in_span.height, outer.height,
-            test_alpha=test_alpha, signal_unit="raw_count",
+            body_count,
+            outer_count,
+            in_span.height,
+            outer.height,
+            test_alpha=test_alpha,
+            signal_unit="raw_count",
         )
         attribution_density = evaluate_density_change(
-            unique_body_count, outer_count, specific.height, outer.height,
-            test_alpha=test_alpha, signal_unit="raw_count",
+            unique_body_count,
+            outer_count,
+            specific.height,
+            outer.height,
+            test_alpha=test_alpha,
+            signal_unit="raw_count",
         )
         periodicity = evaluate_periodicity_change(
-            body_frame, body_count, outer_frame, outer_count,
-            test_alpha=test_alpha, signal_unit="raw_count",
+            body_frame,
+            body_count,
+            outer_frame,
+            outer_count,
+            test_alpha=test_alpha,
+            signal_unit="raw_count",
         )
         if not overlapping.is_empty() and specific.height == 0:
             attribution_status = "SHARED_ONLY"
@@ -454,23 +490,33 @@ def load_coverage_sim_inputs(
     )
     if "sample_id" in profile.columns:
         profile = profile.with_columns(
-            pl.concat_str([pl.col("transcript_id"), pl.col("sample_id")], separator=":").alias("locus_id")
+            pl.concat_str([pl.col("transcript_id"), pl.col("sample_id")], separator=":").alias(
+                "locus_id"
+            )
         )
     else:
         profile = profile.with_columns(pl.col("transcript_id").alias("locus_id"))
     profile = profile.select("locus_id", "position", "count", "frame")
     layout = pl.read_csv(candidate_layout_path, separator="\t").rename(
-        {"candidate_start_tx_1based": "start", "candidate_end_tx_1based": "end", "candidate_frame": "frame"}
+        {
+            "candidate_start_tx_1based": "start",
+            "candidate_end_tx_1based": "end",
+            "candidate_frame": "frame",
+        }
     )
     if "sample_id" in raw_profile.columns:
         sample_map = raw_profile.select("transcript_id", "sample_id").unique()
         layout = layout.join(sample_map, on="transcript_id", how="inner").with_columns(
-            pl.concat_str([pl.col("transcript_id"), pl.col("sample_id")], separator=":").alias("locus_id")
+            pl.concat_str([pl.col("transcript_id"), pl.col("sample_id")], separator=":").alias(
+                "locus_id"
+            )
         )
     else:
         layout = layout.with_columns(pl.col("transcript_id").alias("locus_id"))
     layout = layout.select("locus_id", "candidate_id", "start", "end", "frame")
-    truth = pl.read_csv(truth_labels_path, separator="\t") if truth_labels_path is not None else None
+    truth = (
+        pl.read_csv(truth_labels_path, separator="\t") if truth_labels_path is not None else None
+    )
     return profile, layout, truth
 
 
@@ -528,7 +574,9 @@ def build_external_cases(
                 "metrics": metrics.filter(pl.col("locus_id") == locus_id),
             }
         )
-    if not any(case["split"] == "calibration" for case in cases) or not any(case["split"] == "heldout" for case in cases):
+    if not any(case["split"] == "calibration" for case in cases) or not any(
+        case["split"] == "heldout" for case in cases
+    ):
         raise ValueError("external profile split must contain both calibration and held-out loci")
     return cases
 
@@ -566,7 +614,9 @@ def _poisson(rng: Any, mean: float) -> int:
     return int(rng.poisson(max(float(mean), 0.0)))
 
 
-def generate_smoke_case(scenario: Scenario, *, seed: int, read_depth: int, loading: float, split: str) -> tuple[pl.DataFrame, pl.DataFrame, pl.DataFrame]:
+def generate_smoke_case(
+    scenario: Scenario, *, seed: int, read_depth: int, loading: float, split: str
+) -> tuple[pl.DataFrame, pl.DataFrame, pl.DataFrame]:
     """Generate a compact count profile for a manifest scenario.
 
     This smoke source preserves the same observed profile contract expected of
@@ -593,7 +643,18 @@ def generate_smoke_case(scenario: Scenario, *, seed: int, read_depth: int, loadi
                 "frame": int(raw["frame"]),
             }
             candidate_rows.append(row)
-            truth_rows.append({"locus_id": locus_id, "candidate_id": candidate_id, "active": bool(raw["active"]), "scenario_id": scenario.scenario_id, "layout": scenario.layout, "read_depth": read_depth, "loading": loading, "split": split})
+            truth_rows.append(
+                {
+                    "locus_id": locus_id,
+                    "candidate_id": candidate_id,
+                    "active": bool(raw["active"]),
+                    "scenario_id": scenario.scenario_id,
+                    "layout": scenario.layout,
+                    "read_depth": read_depth,
+                    "loading": loading,
+                    "split": split,
+                }
+            )
             locus_candidates.append((row, bool(raw["active"])))
         total_span = max_end + 60
         active_signal = sum(loading for _, active in locus_candidates if active)
@@ -603,19 +664,38 @@ def generate_smoke_case(scenario: Scenario, *, seed: int, read_depth: int, loadi
             for candidate, active in locus_candidates:
                 if not active or not (candidate["start"] <= position < candidate["end"]):
                     continue
-                mean += read_depth * loading / max(active_signal, 1e-9) * 1.4 / max(candidate["end"] - candidate["start"], 1)
+                mean += (
+                    read_depth
+                    * loading
+                    / max(active_signal, 1e-9)
+                    * 1.4
+                    / max(candidate["end"] - candidate["start"], 1)
+                )
             active_here = [
                 candidate
                 for candidate, active in locus_candidates
                 if active and candidate["start"] <= position < candidate["end"]
             ]
-            if active_here and rng.random() < scenario.frame_preference and rng.random() >= scenario.frame_noise:
+            if (
+                active_here
+                and rng.random() < scenario.frame_preference
+                and rng.random() >= scenario.frame_noise
+            ):
                 weights = np.asarray([loading for _ in active_here], dtype=float)
                 weights = weights / weights.sum()
-                genomic_frame = int(rng.choice([candidate["frame"] for candidate in active_here], p=weights))
+                genomic_frame = int(
+                    rng.choice([candidate["frame"] for candidate in active_here], p=weights)
+                )
             else:
                 genomic_frame = int(rng.integers(0, 3))
-            profile_rows.append({"locus_id": locus_id, "position": position, "count": _poisson(rng, mean), "frame": genomic_frame})
+            profile_rows.append(
+                {
+                    "locus_id": locus_id,
+                    "position": position,
+                    "count": _poisson(rng, mean),
+                    "frame": genomic_frame,
+                }
+            )
     return pl.DataFrame(profile_rows), pl.DataFrame(candidate_rows), pl.DataFrame(truth_rows)
 
 
@@ -624,7 +704,9 @@ def _selected(result: Any) -> set[str]:
     return set(values) if isinstance(values, list) else set(values or [])
 
 
-def _decision_rows(strategy_name: str, cases: Iterable[Mapping[str, Any]], params: Mapping[str, float]) -> tuple[list[dict[str, Any]], list[Any]]:
+def _decision_rows(
+    strategy_name: str, cases: Iterable[Mapping[str, Any]], params: Mapping[str, float]
+) -> tuple[list[dict[str, Any]], list[Any]]:
     strategy = make_strategy(strategy_name, **params)
     rows: list[dict[str, Any]] = []
     results = []
@@ -636,7 +718,9 @@ def _decision_rows(strategy_name: str, cases: Iterable[Mapping[str, Any]], param
             locus_truth = case["truth"].filter(pl.col("locus_id") == locus_id)
             result = strategy(locus_profile, locus_candidates, locus_metrics)
             selected = _selected(result)
-            truth = {row["candidate_id"] for row in locus_truth.iter_rows(named=True) if row["active"]}
+            truth = {
+                row["candidate_id"] for row in locus_truth.iter_rows(named=True) if row["active"]
+            }
             metric_by_candidate = {
                 row["candidate_id"]: row for row in locus_metrics.iter_rows(named=True)
             }
@@ -648,47 +732,65 @@ def _decision_rows(strategy_name: str, cases: Iterable[Mapping[str, Any]], param
                 reason = str(row["decision_reason"])
                 candidate_geometry = candidate_by_id.get(candidate_id, {})
                 candidate_metrics = metric_by_candidate.get(candidate_id, {})
-                rows.append({
-                    "scenario_id": case["scenario_id"], "layout": case["layout"], "locus_id": row["locus_id"], "candidate_id": candidate_id,
-                    "strategy": strategy_name, "selected": candidate_id in selected, "truth_active": candidate_id in truth,
-                    "unresolved": "inconclusive" in reason or "unavailable" in reason,
-                    "decision_reason": reason, "split": case["split"], "read_depth": case["read_depth"], "loading": case["loading"],
-                    "candidate_start": candidate_geometry.get("start"), "candidate_end": candidate_geometry.get("end"),
-                    "candidate_frame": candidate_geometry.get("frame"),
-                    "density_delta": candidate_metrics.get("density_delta"),
-                    "density_test_status": candidate_metrics.get("density_test_status"),
-                    "periodicity_delta": candidate_metrics.get("periodicity_delta"),
-                    "periodicity_test_status": candidate_metrics.get("periodicity_test_status"),
-                    "body_frame_dominance": candidate_metrics.get("body_frame_dominance"),
-                    "body_frame_dominance_test_status": candidate_metrics.get("body_frame_dominance_test_status"),
-                    "body_uniformity": candidate_metrics.get("body_uniformity"),
-                    "body_uniformity_test_status": candidate_metrics.get("body_uniformity_test_status"),
-                    "stop_dropoff": candidate_metrics.get("stop_dropoff"),
-                    "stop_dropoff_test_status": candidate_metrics.get("stop_dropoff_test_status"),
-                    "body_reads": candidate_metrics.get("body_reads"),
-                    "body_positions": candidate_metrics.get("body_positions"),
-                    "unique_body_reads": candidate_metrics.get("unique_body_reads"),
-                    "unique_body_positions": candidate_metrics.get("unique_body_positions"),
-                    "shared_body_fraction": candidate_metrics.get("shared_body_fraction"),
-                    "attribution_status": candidate_metrics.get("attribution_status"),
-                    "attribution_observable": candidate_metrics.get("attribution_observable"),
-                    "locus_support": row.get("locus_support"),
-                    "start_attribution": row.get("start_attribution"),
-                    "release_category": row.get("release_category"),
-                    "evidence_tested": ";".join(row.get("evidence_tested") or []),
-                    "stop_before_reads": candidate_metrics.get("stop_before_reads"),
-                    "stop_after_reads": candidate_metrics.get("stop_after_reads"),
-                    **{f"parameter_{key}": value for key, value in params.items()},
-                })
+                rows.append(
+                    {
+                        "scenario_id": case["scenario_id"],
+                        "layout": case["layout"],
+                        "locus_id": row["locus_id"],
+                        "candidate_id": candidate_id,
+                        "strategy": strategy_name,
+                        "selected": candidate_id in selected,
+                        "truth_active": candidate_id in truth,
+                        "unresolved": "inconclusive" in reason or "unavailable" in reason,
+                        "decision_reason": reason,
+                        "split": case["split"],
+                        "read_depth": case["read_depth"],
+                        "loading": case["loading"],
+                        "candidate_start": candidate_geometry.get("start"),
+                        "candidate_end": candidate_geometry.get("end"),
+                        "candidate_frame": candidate_geometry.get("frame"),
+                        "density_delta": candidate_metrics.get("density_delta"),
+                        "density_test_status": candidate_metrics.get("density_test_status"),
+                        "periodicity_delta": candidate_metrics.get("periodicity_delta"),
+                        "periodicity_test_status": candidate_metrics.get("periodicity_test_status"),
+                        "body_frame_dominance": candidate_metrics.get("body_frame_dominance"),
+                        "body_frame_dominance_test_status": candidate_metrics.get(
+                            "body_frame_dominance_test_status"
+                        ),
+                        "body_uniformity": candidate_metrics.get("body_uniformity"),
+                        "body_uniformity_test_status": candidate_metrics.get(
+                            "body_uniformity_test_status"
+                        ),
+                        "stop_dropoff": candidate_metrics.get("stop_dropoff"),
+                        "stop_dropoff_test_status": candidate_metrics.get(
+                            "stop_dropoff_test_status"
+                        ),
+                        "body_reads": candidate_metrics.get("body_reads"),
+                        "body_positions": candidate_metrics.get("body_positions"),
+                        "unique_body_reads": candidate_metrics.get("unique_body_reads"),
+                        "unique_body_positions": candidate_metrics.get("unique_body_positions"),
+                        "shared_body_fraction": candidate_metrics.get("shared_body_fraction"),
+                        "attribution_status": candidate_metrics.get("attribution_status"),
+                        "attribution_observable": candidate_metrics.get("attribution_observable"),
+                        "locus_support": row.get("locus_support"),
+                        "start_attribution": row.get("start_attribution"),
+                        "release_category": row.get("release_category"),
+                        "evidence_tested": ";".join(row.get("evidence_tested") or []),
+                        "stop_before_reads": candidate_metrics.get("stop_before_reads"),
+                        "stop_after_reads": candidate_metrics.get("stop_after_reads"),
+                        **{f"parameter_{key}": value for key, value in params.items()},
+                    }
+                )
             results.append(result)
     return rows, results
 
 
-def _summary(rows: list[dict[str, Any]], strategy: str, target: float, split: str) -> dict[str, Any]:
+def _summary(
+    rows: list[dict[str, Any]], strategy: str, target: float, split: str
+) -> dict[str, Any]:
     selected = [row for row in rows if row["selected"]]
     resolved = [
-        row for row in selected
-        if row.get("release_category") == "translated_locus_model_resolved"
+        row for row in selected if row.get("release_category") == "translated_locus_model_resolved"
     ]
     tp = sum(row["truth_active"] for row in selected)
     fp = len(selected) - tp
@@ -704,21 +806,33 @@ def _summary(rows: list[dict[str, Any]], strategy: str, target: float, split: st
     by_locus: dict[str, list[dict[str, Any]]] = {}
     for row in rows:
         by_locus.setdefault(str(row.get("locus_id")), []).append(row)
-    active_loci = [group for group in by_locus.values() if any(row["truth_active"] for row in group)]
+    active_loci = [
+        group for group in by_locus.values() if any(row["truth_active"] for row in group)
+    ]
     observed_loci = [
-        group for group in by_locus.values()
+        group
+        for group in by_locus.values()
         if any(row.get("locus_support") == "OBSERVED" for row in group)
     ]
     observed_active_loci = sum(any(row["truth_active"] for row in group) for group in observed_loci)
-    observed_inactive_loci = sum(not any(row["truth_active"] for row in group) for group in observed_loci)
+    observed_inactive_loci = sum(
+        not any(row["truth_active"] for row in group) for group in observed_loci
+    )
     return {
-        "strategy": strategy, "target_fdr": target, "split": split, "candidate_rows": len(rows),
-        "calls": len(selected), "true_positive": tp, "false_positive": fp,
+        "strategy": strategy,
+        "target_fdr": target,
+        "split": split,
+        "candidate_rows": len(rows),
+        "calls": len(selected),
+        "true_positive": tp,
+        "false_positive": fp,
         "precision": tp / len(selected) if selected else None,
         "recall": tp / active if active else None,
         "empirical_fdr": fp / len(selected) if selected else None,
         "unresolved_active_rate": unresolved_active / active if active else None,
-        "unresolved_inactive_rate": unresolved_inactive / (len(rows) - active) if len(rows) > active else None,
+        "unresolved_inactive_rate": (
+            unresolved_inactive / (len(rows) - active) if len(rows) > active else None
+        ),
         "resolved_calls": len(resolved),
         "resolved_true_positive": resolved_tp,
         "resolved_false_positive": resolved_fp,
@@ -730,7 +844,9 @@ def _summary(rows: list[dict[str, Any]], strategy: str, target: float, split: st
         "observed_active_loci": observed_active_loci,
         "observed_inactive_loci": observed_inactive_loci,
         "observed_locus_recall": observed_active_loci / len(active_loci) if active_loci else None,
-        "observed_locus_fdr": observed_inactive_loci / len(observed_loci) if observed_loci else None,
+        "observed_locus_fdr": (
+            observed_inactive_loci / len(observed_loci) if observed_loci else None
+        ),
     }
 
 
@@ -749,7 +865,11 @@ def build_failure_attribution(decisions: pl.DataFrame) -> pl.DataFrame:
         for column, parameter, event_prefix, label in FAILURE_GATES.get(strategy, ()):
             value = row.get(column)
             if value is None:
-                if row.get("unique_body_positions") is not None and row["unique_body_positions"] < 3 and label in {"attribution", "start"}:
+                if (
+                    row.get("unique_body_positions") is not None
+                    and row["unique_body_positions"] < 3
+                    and label in {"attribution", "start"}
+                ):
                     blockers.append("too_few_body_positions")
                 elif row.get("body_reads") is not None and row["body_reads"] < 5:
                     blockers.append("too_few_body_reads")
@@ -759,7 +879,8 @@ def build_failure_attribution(decisions: pl.DataFrame) -> pl.DataFrame:
             status = row.get(f"{event_prefix}_test_status") if event_prefix else None
             if status == "INCONCLUSIVE":
                 if label == "stop" and (
-                    (row.get("stop_before_reads") or 0) < 5 or (row.get("stop_after_reads") or 0) < 2
+                    (row.get("stop_before_reads") or 0) < 5
+                    or (row.get("stop_after_reads") or 0) < 2
                 ):
                     blockers.append("low_information_stop")
                 elif row.get("body_reads") is not None and row["body_reads"] < 5:
@@ -792,7 +913,10 @@ def build_failure_attribution(decisions: pl.DataFrame) -> pl.DataFrame:
             "unselected_after_policy",
         )
         primary = next(
-            blocker for prefix in priority for blocker in blockers if blocker.startswith(prefix) or blocker == prefix
+            blocker
+            for prefix in priority
+            for blocker in blockers
+            if blocker.startswith(prefix) or blocker == prefix
         )
         if primary in {"shared_body_no_unique_body", "start_attribution_shared"}:
             failure_class = "structural_shared_body"
@@ -809,7 +933,9 @@ def build_failure_attribution(decisions: pl.DataFrame) -> pl.DataFrame:
             }
         )
     if not failures:
-        return pl.DataFrame(schema={"strategy": pl.Utf8, "failure_class": pl.Utf8, "primary_blocker": pl.Utf8})
+        return pl.DataFrame(
+            schema={"strategy": pl.Utf8, "failure_class": pl.Utf8, "primary_blocker": pl.Utf8}
+        )
     return pl.DataFrame(failures)
 
 
@@ -829,16 +955,29 @@ def summarize_failure_attribution(failures: pl.DataFrame) -> pl.DataFrame:
         )
     group_columns = [
         column
-        for column in ("strategy", "target_fdr", "scenario_id", "layout", "failure_class", "primary_blocker")
+        for column in (
+            "strategy",
+            "target_fdr",
+            "scenario_id",
+            "layout",
+            "failure_class",
+            "primary_blocker",
+        )
         if column in failures.columns
     ]
-    return failures.group_by(group_columns, maintain_order=True).len().rename({"len": "false_negatives"})
+    return (
+        failures.group_by(group_columns, maintain_order=True)
+        .len()
+        .rename({"len": "false_negatives"})
+    )
 
 
 def _calibration_rows(calibration_cases: list[Mapping[str, Any]]) -> list[dict[str, Any]]:
     rows = []
     for case in calibration_cases:
-        truth = {row["candidate_id"] for row in case["truth"].iter_rows(named=True) if row["active"]}
+        truth = {
+            row["candidate_id"] for row in case["truth"].iter_rows(named=True) if row["active"]
+        }
         for row in case["metrics"].iter_rows(named=True):
             rows.append({**row, "truth_active": row["candidate_id"] in truth})
     return rows
@@ -852,7 +991,9 @@ def _gate_candidates(rows: list[dict[str, Any]], column: str) -> list[float]:
     return [0.0, *values[:32], float("inf")]
 
 
-def _gate_selection(rows: list[dict[str, Any]], gates: tuple[tuple[str, str], ...], params: Mapping[str, float]) -> list[dict[str, Any]]:
+def _gate_selection(
+    rows: list[dict[str, Any]], gates: tuple[tuple[str, str], ...], params: Mapping[str, float]
+) -> list[dict[str, Any]]:
     return [
         row
         for row in rows
@@ -890,7 +1031,9 @@ def _calibrate_gates(
     return params
 
 
-def calibrate_strategy(strategy: str, calibration_cases: list[Mapping[str, Any]], target_fdr: float) -> dict[str, float]:
+def calibrate_strategy(
+    strategy: str, calibration_cases: list[Mapping[str, Any]], target_fdr: float
+) -> dict[str, float]:
     """Choose thresholds using calibration truth only, maximizing TP at target FDR."""
     if strategy in FIXED_STRATEGY_PARAMS:
         return dict(FIXED_STRATEGY_PARAMS[strategy])
@@ -927,11 +1070,34 @@ def run_benchmark(manifest_path: str | Path, out_dir: str | Path) -> dict[str, A
                 for read_depth in scenario.read_depths:
                     for loading in scenario.loadings:
                         profile, candidates, truth = generate_smoke_case(
-                            scenario, seed=seed + seed_offset, read_depth=read_depth, loading=loading, split=split
+                            scenario,
+                            seed=seed + seed_offset,
+                            read_depth=read_depth,
+                            loading=loading,
+                            split=split,
                         )
                         metrics = profile_to_metrics(profile, candidates)
-                        all_cases.append({"scenario_id": scenario.scenario_id, "layout": scenario.layout, "split": split, "read_depth": read_depth, "loading": loading, "profile": profile, "candidates": candidates, "truth": truth, "metrics": metrics})
-                        profile_rows.append(profile.with_columns(pl.lit(scenario.scenario_id).alias("scenario_id"), pl.lit(split).alias("split"), pl.lit(read_depth).alias("read_depth"), pl.lit(loading).alias("loading")))
+                        all_cases.append(
+                            {
+                                "scenario_id": scenario.scenario_id,
+                                "layout": scenario.layout,
+                                "split": split,
+                                "read_depth": read_depth,
+                                "loading": loading,
+                                "profile": profile,
+                                "candidates": candidates,
+                                "truth": truth,
+                                "metrics": metrics,
+                            }
+                        )
+                        profile_rows.append(
+                            profile.with_columns(
+                                pl.lit(scenario.scenario_id).alias("scenario_id"),
+                                pl.lit(split).alias("split"),
+                                pl.lit(read_depth).alias("read_depth"),
+                                pl.lit(loading).alias("loading"),
+                            )
+                        )
                         truth_rows.append(truth)
                         event_rows.append(
                             metrics.with_columns(
@@ -954,18 +1120,29 @@ def run_benchmark(manifest_path: str | Path, out_dir: str | Path) -> dict[str, A
                 case_rows, _ = _decision_rows(strategy_name, [case], params)
                 rows.extend(case_rows)
             rows = [{**row, "target_fdr": target} for row in rows]
-            summaries.append({**_summary(rows, strategy_name, target, "heldout"), **{f"calibrated_{key}": value for key, value in params.items()}})
+            summaries.append(
+                {
+                    **_summary(rows, strategy_name, target, "heldout"),
+                    **{f"calibrated_{key}": value for key, value in params.items()},
+                }
+            )
             decision_rows.extend(rows)
     decisions_frame = pl.DataFrame(decision_rows)
     decisions_frame.write_csv(destination / "candidate_decisions.tsv", separator="\t")
     failures = build_failure_attribution(decisions_frame)
     failures.write_csv(destination / "failure_attribution.tsv", separator="\t")
-    summarize_failure_attribution(failures).write_csv(destination / "failure_summary.tsv", separator="\t")
+    summarize_failure_attribution(failures).write_csv(
+        destination / "failure_summary.tsv", separator="\t"
+    )
     pl.DataFrame(summaries).write_csv(destination / "operating_points.tsv", separator="\t")
     if profile_rows:
-        pl.concat(profile_rows, how="diagonal_relaxed").write_csv(destination / "profiles.tsv", separator="\t")
+        pl.concat(profile_rows, how="diagonal_relaxed").write_csv(
+            destination / "profiles.tsv", separator="\t"
+        )
     if truth_rows:
-        pl.concat(truth_rows, how="diagonal_relaxed").write_csv(destination / "truth.tsv", separator="\t")
+        pl.concat(truth_rows, how="diagonal_relaxed").write_csv(
+            destination / "truth.tsv", separator="\t"
+        )
     if event_rows:
         event_frame = pl.concat(event_rows, how="diagonal_relaxed")
         event_frame.write_csv(destination / "event_metrics.tsv", separator="\t")
@@ -977,7 +1154,9 @@ def run_benchmark(manifest_path: str | Path, out_dir: str | Path) -> dict[str, A
             "body_uniformity": "body_uniformity_test_status",
             "stop_dropoff": "stop_dropoff_test_status",
         }
-        for keys, group in event_frame.group_by(["scenario_id", "layout", "split"], maintain_order=True):
+        for keys, group in event_frame.group_by(
+            ["scenario_id", "layout", "split"], maintain_order=True
+        ):
             for metric, status_column in event_metrics.items():
                 values = group[metric].drop_nulls()
                 statuses = group[status_column]
@@ -996,26 +1175,67 @@ def run_benchmark(manifest_path: str | Path, out_dir: str | Path) -> dict[str, A
                         "median_effect": float(values.median()) if values.len() else None,
                     }
                 )
-        pl.DataFrame(event_summary_rows).write_csv(destination / "event_summary.tsv", separator="\t")
+        pl.DataFrame(event_summary_rows).write_csv(
+            destination / "event_summary.tsv", separator="\t"
+        )
         if "attribution_status" in event_frame.columns:
-            event_frame.group_by(["scenario_id", "layout", "split", "attribution_status"], maintain_order=True).len().rename(
-                {"len": "candidate_events"}
-            ).write_csv(destination / "attribution_summary.tsv", separator="\t")
+            event_frame.group_by(
+                ["scenario_id", "layout", "split", "attribution_status"], maintain_order=True
+            ).len().rename({"len": "candidate_events"}).write_csv(
+                destination / "attribution_summary.tsv", separator="\t"
+            )
     decision_frame = pl.DataFrame(decision_rows)
     locus_rows: list[dict[str, Any]] = []
     if not decision_frame.is_empty():
-        for keys, group in decision_frame.group_by(["strategy", "target_fdr", "split", "scenario_id", "layout", "locus_id"], maintain_order=True):
+        for keys, group in decision_frame.group_by(
+            ["strategy", "target_fdr", "split", "scenario_id", "layout", "locus_id"],
+            maintain_order=True,
+        ):
             selected = group.filter(pl.col("selected"))
             active = group.filter(pl.col("truth_active"))
-            locus_rows.append({
-                "strategy": keys[0], "target_fdr": keys[1], "split": keys[2], "scenario_id": keys[3], "layout": keys[4], "locus_id": keys[5],
-                "n_calls": selected.height, "n_active": active.height, "n_true_positive": selected.filter(pl.col("truth_active")).height,
-                "n_false_positive": selected.filter(~pl.col("truth_active")).height,
-                "n_unresolved_active": active.filter(pl.col("unresolved")).height,
-                "exact_active_set": set(selected["candidate_id"].to_list()) == set(active["candidate_id"].to_list()),
-            })
+            locus_rows.append(
+                {
+                    "strategy": keys[0],
+                    "target_fdr": keys[1],
+                    "split": keys[2],
+                    "scenario_id": keys[3],
+                    "layout": keys[4],
+                    "locus_id": keys[5],
+                    "n_calls": selected.height,
+                    "n_active": active.height,
+                    "n_true_positive": selected.filter(pl.col("truth_active")).height,
+                    "n_false_positive": selected.filter(~pl.col("truth_active")).height,
+                    "n_unresolved_active": active.filter(pl.col("unresolved")).height,
+                    "exact_active_set": set(selected["candidate_id"].to_list())
+                    == set(active["candidate_id"].to_list()),
+                }
+            )
     pl.DataFrame(locus_rows).write_csv(destination / "locus_decisions.tsv", separator="\t")
-    manifest = {"benchmark": "standalone_translon_annotation_smoke", "manifest": str(Path(manifest_path).resolve()), "fdr_targets": list(FDR_TARGETS), "strategies": list(STRATEGIES), "scenarios": [asdict(scenario) for scenario in scenarios], "profile_source": "deterministic Python smoke generator; replace with CoverageSim profile export using the same contract", "outputs": ["profiles.tsv", "truth.tsv", "event_metrics.tsv", "event_summary.tsv", "attribution_summary.tsv", "candidate_decisions.tsv", "failure_attribution.tsv", "failure_summary.tsv", "locus_decisions.tsv", "operating_points.tsv"]}
-    (destination / "run_manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    return {"out_dir": str(destination), "operating_points": pl.DataFrame(summaries), "candidate_decisions": pl.DataFrame(decision_rows)}
-
+    manifest = {
+        "benchmark": "standalone_translon_annotation_smoke",
+        "manifest": str(Path(manifest_path).resolve()),
+        "fdr_targets": list(FDR_TARGETS),
+        "strategies": list(STRATEGIES),
+        "scenarios": [asdict(scenario) for scenario in scenarios],
+        "profile_source": "deterministic Python smoke generator; replace with CoverageSim profile export using the same contract",
+        "outputs": [
+            "profiles.tsv",
+            "truth.tsv",
+            "event_metrics.tsv",
+            "event_summary.tsv",
+            "attribution_summary.tsv",
+            "candidate_decisions.tsv",
+            "failure_attribution.tsv",
+            "failure_summary.tsv",
+            "locus_decisions.tsv",
+            "operating_points.tsv",
+        ],
+    }
+    (destination / "run_manifest.json").write_text(
+        json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    return {
+        "out_dir": str(destination),
+        "operating_points": pl.DataFrame(summaries),
+        "candidate_decisions": pl.DataFrame(decision_rows),
+    }

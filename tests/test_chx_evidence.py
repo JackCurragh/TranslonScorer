@@ -82,9 +82,11 @@ def test_observable_codon_breadth_is_reported_separately():
     start = 3000
     cov = {start + 3 * k: 6.0 for k in range(0, 20, 2)}
     rows = _measure([(1, "init", start, start + 1, 1, None)], cov)
-    w = derived.boundary_profile(_family(rows, "boundary_window")).filter(
-        (pl.col("window_side") == "downstream") & (pl.col("window_nt") == 60)
-    ).row(0, named=True)
+    w = (
+        derived.boundary_profile(_family(rows, "boundary_window"))
+        .filter((pl.col("window_side") == "downstream") & (pl.col("window_nt") == 60))
+        .row(0, named=True)
+    )
     assert w["n_codons"] == 20
     assert w["n_codons_observable"] == 10
     assert w["codon_breadth_candidate_frame"] == pytest.approx(10 / 20)

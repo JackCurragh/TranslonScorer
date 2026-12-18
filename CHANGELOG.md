@@ -6,6 +6,63 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-18
+
+### Streaming scoring, chromosome sharding, sequence candidates, and performance
+
+**Added**
+
+- **Sequence-derived candidate & chunked event stores (`TranslonScorer/candidates/`):**
+  `index-transcript-models`, `build-splice-context`, `generate-candidates`, and
+  `extract-events --candidates-dir` (plus `--splice-context-json`) enumerate
+  profile-independent complete start-to-stop transcript ORFs from a GTF and
+  indexed genome FASTA, write partitioned Parquet candidate tables (with
+  optional BED12 export and reference-CDS membership metadata), and build
+  chromosome-complete event, overlap (`_contention`), and relationship stores
+  without materialising genome-scale BED12 files in memory.
+- **Chromosome sharding & store assembly (`TranslonScorer/shards.py`):**
+  `list-event-partitions`, `shard-events` (symlink-only partition views), and
+  `assemble-score-store` (streaming SHA-256 provenance + `validate-store` gate),
+  alongside DSL2 orchestration modules under `nextflow/`.
+- **Streaming & resumable event scoring:** `--batch-rows`, `--batch-chrom`,
+  `--resume` checkpointing, and structured progress reporting
+  (`--progress`, `--progress-file`).
+- **Experimental annotation layer (`TranslonScorer/annotation/`, `translonscorer annotate`):**
+  versioned policy bundle loading (`--policy-dir`), event-level derived
+  boundary-test caching (`--derived-cache-dir`) with independent measurement /
+  derivation / policy versioning, and exploratory benchmark strategies (marked
+  experimental in `docs/RELEASE.md`).
+
+**Fixed**
+
+- Cross-batch overlap resolution: `_overlaps_for_event_batch` now resolves
+  competitor phases against the full chromosome partition rather than only the
+  active batch, establishing measurement-level invariance across `--batch-rows`
+  sizes and chromosome sharding.
+- Cross-batch splice-context coverage fetching: `_event_coverage_regions`
+  extends coverage windows across introns longer than the default flank pad
+  when `--context-gtf` is supplied.
+- Batch-dependent measurement schema drift: `persist_measurements` buckets rows
+  by `feature_family` so family schemas stay identical regardless of batching.
+- Minus-strand coordinates, HMM zero-codon bridging, and BAM alignment
+  deduplication across overlapping fetch windows.
+- Pinned `requires-python = ">=3.11,<3.13"` in `pyproject.toml` (avoiding
+  Python 3.13 C-ABI incompatibility with `pysam==0.22.1` / `numpy<2`) and added
+  `PyYAML>=6.0,<7` to `requirements.txt`.
+
+**Performance**
+
+- Bounded-memory columnar `validate_store` (replacing Python `set[tuple]`
+  accumulators; ~14–17× faster on representative chromosome partitions).
+- Streaming 1 MiB chunked SHA-256 hashing and file comparison in `shards.py`.
+- Zero-coverage fast paths and single-pass vector/fragment extraction in
+  `score_elongation_batch`, plus vectorised gap-run calculations.
+- Single-pass max-flank projection and shared coverage sampling across
+  `_step_score`, `site_peak_rows`, and termination `dropoff` (with all
+  statistical tests and measurement definitions preserved identically).
+- Sparse `bw.intervals` reads, cached contig headers, and removal of redundant
+  `group_by().sort()` passes in `BigwigSetProvider` / `_score_events_over_provider`.
+
 ### Trusted inputs and explicit missing evidence
 
 No scoring metric changes: what changes is which inputs are trusted (P-site

@@ -68,7 +68,11 @@ def summarize_boundary_evidence(
 
         lens = int(
             (_finite(rise) and float(rise) > 0)
-            + (periodicity_observed and float(periodicity_p) < periodicity_alpha and float(periodicity_delta) > 0)
+            + (
+                periodicity_observed
+                and float(periodicity_p) < periodicity_alpha
+                and float(periodicity_delta) > 0
+            )
             + (_finite(consistency_p) and float(consistency_p) >= consistency_alpha)
         )
         if lens >= 2 or (

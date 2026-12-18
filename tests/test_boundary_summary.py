@@ -14,8 +14,10 @@ def _axes(*p_values):
 
 def test_short_scale_support_is_retained_when_long_scales_are_unavailable():
     out = summarize_boundary_evidence(
-        {"rise_by_flank": {9: 0.4, 18: 0.2, 30: None, 60: None},
-         "boundary_axes_by_flank": _axes(0.01, 0.02, None, None)}
+        {
+            "rise_by_flank": {9: 0.4, 18: 0.2, 30: None, 60: None},
+            "boundary_axes_by_flank": _axes(0.01, 0.02, None, None),
+        }
     )
     assert out["boundary_evidence_state"] == "strong"
     assert out["n_flanks_available"] == 4

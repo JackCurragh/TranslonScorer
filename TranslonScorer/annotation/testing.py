@@ -74,10 +74,9 @@ def _pvalue_welch_from_summary(
         return 1.0 if body_mean == outer_mean else 0.0
     t_value = (body_mean - outer_mean) / math.sqrt(variance)
     numerator = variance**2
-    denominator = (
-        (body_var / body_codons) ** 2 / (body_codons - 1)
-        + (outer_var / outer_codons) ** 2 / (outer_codons - 1)
-    )
+    denominator = (body_var / body_codons) ** 2 / (body_codons - 1) + (
+        outer_var / outer_codons
+    ) ** 2 / (outer_codons - 1)
     degrees_freedom = numerator / denominator if denominator else float("inf")
     try:
         from scipy.stats import t
@@ -126,9 +125,7 @@ def evaluate_density_change(
     effect = math.log2((body_rate + alpha) / (outer_rate + alpha))
     total = int(round(body + outer))
     expected_body_fraction = (
-        body_codons / (body_codons + outer_codons)
-        if body_codons + outer_codons
-        else 0.5
+        body_codons / (body_codons + outer_codons) if body_codons + outer_codons else 0.5
     )
     if signal_unit == "raw_count":
         p_value = (
@@ -282,16 +279,17 @@ def evaluate_boundary_measurements(
         pairs = (
             event_rows.group_by("window_nt")
             .agg(pl.col("window_side").unique().alias("sides"))
-            .filter(pl.col("sides").list.contains("upstream") & pl.col("sides").list.contains("downstream"))
+            .filter(
+                pl.col("sides").list.contains("upstream")
+                & pl.col("sides").list.contains("downstream")
+            )
             .sort("window_nt", descending=True)
         )
         if pairs.is_empty():
             continue
         window_nt = int(pairs["window_nt"][0])
         window = event_rows.filter(pl.col("window_nt") == window_nt)
-        by_side = {
-            str(row["window_side"]): row for row in window.iter_rows(named=True)
-        }
+        by_side = {str(row["window_side"]): row for row in window.iter_rows(named=True)}
         body_side, outer_side = (
             ("downstream", "upstream") if aspect == "init" else ("upstream", "downstream")
         )

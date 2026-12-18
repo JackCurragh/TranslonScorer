@@ -8,8 +8,8 @@ version = "0.3.1"
 description = "A CLI for scoring translational events from Ribo-seq data"
 readme = "README.md"
 # zarr>=3.1 (a core dep, for the zarr v3 matrix store) requires Python >=3.11,
-# so the package requires 3.11+ despite being alpha.
-requires-python = ">=3.11"
+# while numpy<2 and pysam==0.22.1 target Python 3.11–3.12 (3.13 breaks pysam C ABI).
+requires-python = ">=3.11,<3.13"
 license = { text = "MIT" }
 authors = [ { name = "Jack Tierney", email = "jackcurragh@gmail.com" } ]
 keywords = ["Ribo-seq", "translation", "ORF", "bioinformatics"]

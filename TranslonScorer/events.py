@@ -393,13 +393,17 @@ def extract_events(
         events = events.with_columns(pl.lit(annotation_version).alias("annotation_version"))
     feature_event = pl.concat([fe_elong, fe_junc, fe_init, fe_term])
 
-    overlap = _contention(elong_events) if compute_overlap else pl.DataFrame(
-        schema={
-            "event_id": pl.UInt64,
-            "other_event_id": pl.UInt64,
-            "overlap_start": pl.Int64,
-            "overlap_end": pl.Int64,
-        }
+    overlap = (
+        _contention(elong_events)
+        if compute_overlap
+        else pl.DataFrame(
+            schema={
+                "event_id": pl.UInt64,
+                "other_event_id": pl.UInt64,
+                "overlap_start": pl.Int64,
+                "overlap_end": pl.Int64,
+            }
+        )
     )
     return events, feature_event, overlap
 

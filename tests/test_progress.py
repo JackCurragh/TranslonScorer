@@ -11,9 +11,7 @@ from TranslonScorer.utils.progress import ProgressReporter
 def test_human_progress_is_throttled_and_uses_supplied_stream():
     now = [0.0]
     stream = io.StringIO()
-    reporter = ProgressReporter(
-        stream=stream, heartbeat_seconds=60, clock=lambda: now[0]
-    )
+    reporter = ProgressReporter(stream=stream, heartbeat_seconds=60, clock=lambda: now[0])
 
     reporter.phase_started("score_evidence")
     reporter.progress("score_evidence", 1, 10, unit="chromosome")
@@ -91,10 +89,15 @@ def test_completed_phase_reports_elapsed_time_to_human_stream():
 
 def test_extract_events_progress_off_keeps_stdout_machine_clean(tmp_path):
     gtf = tmp_path / "minimal.gtf"
-    gtf.write_text(
-        'chr1\ttest\tCDS\t101\t130\t.\t+\t0\tgene_id "G"; transcript_id "TX";\n'
+    gtf.write_text('chr1\ttest\tCDS\t101\t130\t.\t+\t0\tgene_id "G"; transcript_id "TX";\n')
+    import inspect
+
+    runner_kwargs = (
+        {"mix_stderr": False}
+        if "mix_stderr" in inspect.signature(CliRunner.__init__).parameters
+        else {}
     )
-    result = CliRunner().invoke(
+    result = CliRunner(**runner_kwargs).invoke(
         cli,
         [
             "extract-events",

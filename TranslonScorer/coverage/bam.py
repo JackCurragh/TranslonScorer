@@ -685,7 +685,10 @@ class BamSetProvider:
                         for rec in bam.fetch(ref, query_start, query_end):
                             if rec.is_unmapped or rec.is_secondary or rec.is_supplementary:
                                 continue
-                            if rec.reference_end is None or rec.reference_end <= rec.reference_start:
+                            if (
+                                rec.reference_end is None
+                                or rec.reference_end <= rec.reference_start
+                            ):
                                 continue
                             while (
                                 event_cursor < n_ref_events
@@ -711,7 +714,10 @@ class BamSetProvider:
                                 event = ref_events[idx]
                                 if event["start"] >= rec.reference_end:
                                     break
-                                if event["end"] <= rec.reference_start or event["strand"] != rec_strand:
+                                if (
+                                    event["end"] <= rec.reference_start
+                                    or event["strand"] != rec_strand
+                                ):
                                     continue
                                 overlaps = any(
                                     block_start < event["end"] and event["start"] < block_end
@@ -719,7 +725,9 @@ class BamSetProvider:
                                 )
                                 if overlaps:
                                     previous = reads_by_event[event["event_id"]].get(observation, 0)
-                                    reads_by_event[event["event_id"]][observation] = max(previous, loci)
+                                    reads_by_event[event["event_id"]][observation] = max(
+                                        previous, loci
+                                    )
             except (OSError, ValueError) as exc:
                 raise ProviderReadError(f"failed reading BAM {bam_path}: {exc}") from exc
 

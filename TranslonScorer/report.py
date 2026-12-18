@@ -130,9 +130,9 @@ def compose_exact_cif(
         return pl.DataFrame(schema=result_schema)
 
     fragments: dict[int, dict] = {}
-    for row in cif_fragments.filter(
-        pl.col("feature_family") == "cif_block_fragment"
-    ).iter_rows(named=True):
+    for row in cif_fragments.filter(pl.col("feature_family") == "cif_block_fragment").iter_rows(
+        named=True
+    ):
         event_id = int(row["event_id"])
         if event_id not in elongation_ids or event_id in fragments:
             continue

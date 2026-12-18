@@ -101,9 +101,19 @@ def test_metric_combinations_and_policy_proxies_are_explicit():
     assert density_and_frame_strategy(
         profile, candidates, metrics, density_threshold=0.5, frame_threshold=0.5
     ).locus["supported_starts"][0].to_list() == ["A"]
-    assert density_frame_uniformity_strategy(
-        profile, candidates, metrics, density_threshold=0.5, frame_threshold=0.5, uniformity_threshold=0.85
-    ).locus["supported_starts"][0].to_list() == []
+    assert (
+        density_frame_uniformity_strategy(
+            profile,
+            candidates,
+            metrics,
+            density_threshold=0.5,
+            frame_threshold=0.5,
+            uniformity_threshold=0.85,
+        )
+        .locus["supported_starts"][0]
+        .to_list()
+        == []
+    )
     assert density_frame_stop_strategy(
         profile, candidates, metrics, density_threshold=0.5, frame_threshold=0.5, stop_threshold=1.0
     ).locus["supported_starts"][0].to_list() == ["A"]
@@ -121,7 +131,12 @@ def test_metric_combinations_and_policy_proxies_are_explicit():
         stop_threshold=1.0,
     ).locus["supported_starts"][0].to_list() == ["A"]
     assert policy_global_cutoff_strategy(
-        profile, candidates, metrics, body_reads_threshold=10.0, frame_threshold=0.5, stop_threshold=1.0
+        profile,
+        candidates,
+        metrics,
+        body_reads_threshold=10.0,
+        frame_threshold=0.5,
+        stop_threshold=1.0,
     ).locus["supported_starts"][0].to_list() == ["A"]
     assert policy_depth_calibrated_strategy(
         profile,
@@ -170,7 +185,14 @@ def test_evaluation_keeps_truth_outside_strategy():
     profile, candidates, metrics = inputs()
     result = evaluate_strategy(
         density_boundary_strategy,
-        [{"profile": profile, "candidates": candidates, "metrics": metrics, "truth_supported_starts": {"A"}}],
+        [
+            {
+                "profile": profile,
+                "candidates": candidates,
+                "metrics": metrics,
+                "truth_supported_starts": {"A"},
+            }
+        ],
     )
     assert result["true_positive"] == 1
     assert result["false_positive"] == 1

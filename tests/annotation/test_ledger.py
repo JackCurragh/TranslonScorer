@@ -114,7 +114,13 @@ def test_partitioned_builder_writes_three_resumable_aspect_ledgers(tmp_path):
 
     counts = build_partitioned_ledgers([fe_path], [ev_path], [ms_path], output)
     assert counts["rows"] == 4
-    assert all((output / aspect / "links" / fe_path.name).is_file() for aspect in ("stop", "block", "start"))
-    assert all(list((output / aspect / "evidence").glob("*.parquet")) for aspect in ("stop", "block", "start"))
+    assert all(
+        (output / aspect / "links" / fe_path.name).is_file()
+        for aspect in ("stop", "block", "start")
+    )
+    assert all(
+        list((output / aspect / "evidence").glob("*.parquet"))
+        for aspect in ("stop", "block", "start")
+    )
     second = build_partitioned_ledgers([fe_path], [ev_path], [ms_path], output)
     assert second["rows"] == 0

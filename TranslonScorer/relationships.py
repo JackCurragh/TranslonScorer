@@ -402,7 +402,11 @@ def explain_attribution(
         ]
         rels = rel_by_feature.get(feature_id, [])
         competitor_ids = sorted(
-            {str(row["other_feature_id"]) for row in rels if row.get("other_feature_id") is not None}
+            {
+                str(row["other_feature_id"])
+                for row in rels
+                if row.get("other_feature_id") is not None
+            }
         )
         relation_names = sorted({str(row["relation"]) for row in rels})
         cont = contention_by_feature.get(feature_id, {})

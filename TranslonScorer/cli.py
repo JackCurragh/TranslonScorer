@@ -286,7 +286,9 @@ def validate_annotation_policy_cmd(policy_dir: str) -> None:
     default=None,
     help="Version to validate; required when the store contains several versions.",
 )
-def validate_store_cmd(store_dir: str, events_dir: Optional[str], data_version: Optional[str]) -> None:
+def validate_store_cmd(
+    store_dir: str, events_dir: Optional[str], data_version: Optional[str]
+) -> None:
     """Audit score/measurement shards and report broken or incomplete joins."""
     from .io.store import validate_store
 
@@ -294,6 +296,80 @@ def validate_store_cmd(store_dir: str, events_dir: Optional[str], data_version: 
     click.echo(json.dumps(result, indent=2, sort_keys=True))
     if not result["ok"]:
         raise click.exceptions.Exit(1)
+
+
+@cli.command("shard-events")
+@click.option(
+    "--events-dir",
+    required=True,
+    type=click.Path(exists=True, file_okay=False, path_type=str),
+    help="Complete event-store directory produced by extract-events.",
+)
+@click.option("--partition", required=True, help="One event-store partition/chromosome name.")
+@click.option(
+    "--out-dir",
+    required=True,
+    type=click.Path(file_okay=False, path_type=str),
+    help="Fresh output directory for the symlink-only partition view.",
+)
+def shard_events_cmd(events_dir: str, partition: str, out_dir: str) -> None:
+    """Create a one-partition event-store view for independent scoring."""
+    from .shards import write_event_shard_view
+
+    click.echo(
+        json.dumps(write_event_shard_view(events_dir, partition, out_dir), indent=2, sort_keys=True)
+    )
+
+
+@cli.command("list-event-partitions")
+@click.option(
+    "--events-dir",
+    required=True,
+    type=click.Path(exists=True, file_okay=False, path_type=str),
+)
+def list_event_partitions_cmd(events_dir: str) -> None:
+    """List event-store partitions as a small tab-separated manifest."""
+    from .shards import event_partition_inventory
+
+    click.echo("partition\trows")
+    for item in event_partition_inventory(events_dir):
+        click.echo(f"{item['partition']}\t{item['rows']}")
+
+
+@cli.command("assemble-score-store")
+@click.option(
+    "--shard-store",
+    multiple=True,
+    required=True,
+    type=click.Path(exists=True, file_okay=False, path_type=str),
+    help="One isolated chromosome score store; repeat once per shard.",
+)
+@click.option(
+    "--out-dir",
+    required=True,
+    type=click.Path(file_okay=False, path_type=str),
+    help="Fresh canonical score-store output directory.",
+)
+@click.option("--data-version", required=True)
+@click.option(
+    "--events-dir",
+    default=None,
+    type=click.Path(exists=True, file_okay=False, path_type=str),
+    help="Complete event store used for final referential validation.",
+)
+def assemble_score_store_cmd(
+    shard_store: tuple[str, ...], out_dir: str, data_version: str, events_dir: Optional[str]
+) -> None:
+    """Assemble isolated score stores and validate the canonical result."""
+    from .shards import assemble_score_stores
+
+    result = assemble_score_stores(
+        shard_store,
+        out_dir,
+        data_version=data_version,
+        events_dir=events_dir,
+    )
+    click.echo(json.dumps(result, indent=2, sort_keys=True))
 
 
 @cli.command("explain-competition")
@@ -429,11 +505,33 @@ def explain_competition_cmd(
     required=True,
 )
 @click.option("--out-dir", required=True, type=click.Path(file_okay=False, path_type=str))
+@click.option(
+    "--policy-dir",
+    default=None,
+    type=click.Path(exists=True, file_okay=False, path_type=str),
+    help="Optional versioned annotation policy bundle directory (policy.yaml, thresholds.yaml, etc.).",
+)
+@click.option(
+    "--derived-cache-dir",
+    default=None,
+    type=click.Path(file_okay=False, path_type=str),
+    help="Optional directory for caching deduplicated event-level boundary tests across policy runs.",
+)
 @click.option("--threshold", type=float, default=0.0, show_default=True)
-@click.option("--density-threshold", type=float, default=0.0, show_default=True)
+@click.option(
+    "--density-threshold",
+    type=float,
+    default=None,
+    help="Override density threshold (defaults to policy bundle or 0.0).",
+)
 @click.option("--periodicity-threshold", type=float, default=0.0, show_default=True)
 @click.option("--score-column", default="density_delta", show_default=True)
-@click.option("--margin", type=float, default=0.0, show_default=True)
+@click.option(
+    "--margin",
+    type=float,
+    default=None,
+    help="Override winner margin (defaults to policy bundle or 0.0).",
+)
 def run_strategy_cmd(
     profile_path: str,
     candidates_path: str,
@@ -446,11 +544,13 @@ def run_strategy_cmd(
     score_tier: str,
     strategy: str,
     out_dir: str,
+    policy_dir: Optional[str],
+    derived_cache_dir: Optional[str],
     threshold: float,
-    density_threshold: float,
+    density_threshold: Optional[float],
     periodicity_threshold: float,
     score_column: str,
-    margin: float,
+    margin: Optional[float],
 ) -> None:
     """Apply one annotation strategy to precomputed evidence.
 
@@ -460,8 +560,11 @@ def run_strategy_cmd(
     outside the strategy function.
     """
     from .annotation import (
-        evaluate_boundary_measurements,
+        build_manifest,
+        cached_boundary_event_tests,
+        load_policy,
         make_strategy,
+        policy_strategy_defaults,
         run_strategy_tables,
         write_strategy_run,
     )
@@ -481,9 +584,20 @@ def run_strategy_cmd(
             else pl.read_csv(path, separator="\t")
         )
 
+    loaded_policy = load_policy(policy_dir) if policy_dir is not None else None
+    policy_defaults = policy_strategy_defaults(loaded_policy) if loaded_policy is not None else {}
+    effective_density_threshold = (
+        density_threshold
+        if density_threshold is not None
+        else float(policy_defaults.get("density_threshold", 0.0))
+    )
+    effective_margin = margin if margin is not None else float(policy_defaults.get("margin", 0.0))
+
     table_mode = candidates_path is not None
     evidence_mode = events_dir is not None or store_dir is not None
     event_tests = pl.DataFrame()
+    derivation_info: Optional[dict] = None
+    measurement_version_used: Optional[str] = data_version
     if table_mode == evidence_mode:
         raise click.UsageError(
             "choose either --candidates (with --profile) or --events-dir together with --store-dir"
@@ -517,6 +631,7 @@ def run_strategy_cmd(
                     "store contains several data versions; pass --data-version "
                     + ", ".join(versions)
                 )
+        measurement_version_used = measurement_version
         measurements = read_measurements(
             store_dir,
             data_version=measurement_version or "",
@@ -526,9 +641,13 @@ def run_strategy_cmd(
             measurements = measurements.filter(pl.col("group") == score_group)
         if score_tier and "tier" in measurements.columns:
             measurements = measurements.filter(pl.col("tier") == score_tier)
-        event_tests = evaluate_boundary_measurements(
+        event_tests, derivation_info = cached_boundary_event_tests(
             measurements,
-            scores=scores,
+            scores,
+            cache_dir=derived_cache_dir,
+            measurement_version=measurement_version or "",
+            group=score_group,
+            tier=score_tier,
             test_alpha=test_alpha,
         )
         candidates, metrics = candidate_tables_from_evidence(
@@ -539,18 +658,46 @@ def run_strategy_cmd(
             group=score_group,
             tier=score_tier,
         )
-        profile = read_table(profile_path) if profile_path else pl.DataFrame(schema={"locus_id": pl.Utf8})
+        profile = (
+            read_table(profile_path) if profile_path else pl.DataFrame(schema={"locus_id": pl.Utf8})
+        )
 
     fn = make_strategy(
         strategy,
         threshold=threshold,
-        density_threshold=density_threshold,
+        density_threshold=effective_density_threshold,
         periodicity_threshold=periodicity_threshold,
         score_column=score_column,
-        margin=margin,
+        margin=effective_margin,
     )
     run = run_strategy_tables(fn, profile, candidates, metrics)
-    write_strategy_run(run, out_dir, event_tests=event_tests)
+    provenance = {
+        "schema_version": 1,
+        "measurement_version": measurement_version_used,
+        "derivation": derivation_info,
+        "policy": (
+            {
+                "name": loaded_policy.name,
+                "architecture_version": loaded_policy.architecture_version,
+                "policy_dir": str(loaded_policy.root),
+            }
+            if loaded_policy is not None
+            else None
+        ),
+        "strategy": strategy,
+        "effective_parameters": {
+            "threshold": threshold,
+            "density_threshold": effective_density_threshold,
+            "periodicity_threshold": periodicity_threshold,
+            "score_column": score_column,
+            "margin": effective_margin,
+        },
+    }
+    write_strategy_run(run, out_dir, event_tests=event_tests, provenance=provenance)
+    if loaded_policy is not None:
+        manifest_inputs = [p for p in (profile_path, candidates_path, metrics_path) if p]
+        manifest = build_manifest(loaded_policy, manifest_inputs)
+        manifest.write(os.path.join(out_dir, "manifest.json"))
     click.echo(f"wrote annotation results to {out_dir}")
 
 
@@ -720,7 +867,8 @@ def build_cache(
         else:
             reporter.phase_skipped("build_alignments", reason="--skip-alignments")
             logging.info(
-                "Skipping alignments (--skip-alignments set); expecting shards in %s", alignment_path
+                "Skipping alignments (--skip-alignments set); expecting shards in %s",
+                alignment_path,
             )
 
         if not skip_counts:
@@ -1035,7 +1183,9 @@ def profiles(**kwargs):
     # Sparse Parquet lane: global unique-read BAM + sparse per-run count matrix
     if config.sparse_matrix_manifest:
         if config.bam is None:
-            raise click.BadParameter("Sparse Parquet profiles require --bam for read-to-genome mapping")
+            raise click.BadParameter(
+                "Sparse Parquet profiles require --bam for read-to-genome mapping"
+            )
         prof, offsets, _genomic_counts = profiles_from_sparse_parquet_matrix(
             bam_path=config.bam,
             manifest_path=config.sparse_matrix_manifest,
@@ -1736,7 +1886,7 @@ def features(
     assert out_dir is not None  # guarded by the BadParameter check above
     report_mode = cast(ProgressMode, progress_mode or ("human" if progress else "off"))
     try:
-            reporter = ProgressReporter(
+        reporter = ProgressReporter(
             report_mode,
             progress_file=progress_file,
             heartbeat_seconds=heartbeat_seconds,
@@ -1859,6 +2009,151 @@ def inspect_cmd(parquet_path: str, limit: int, expand: bool, out_csv: Optional[s
 # ===========================================================================
 
 
+@cli.command("index-transcript-models")
+@click.option(
+    "--gtf",
+    "gtf_path",
+    required=True,
+    type=click.Path(exists=True, dir_okay=False, path_type=str),
+    help="Transcript-model GTF (plain or .gz).",
+)
+@click.option(
+    "--out-dir",
+    required=True,
+    type=click.Path(file_okay=False, path_type=str),
+    help="Output directory for per-chromosome chrom=<c>.parquet model indexes.",
+)
+def index_transcript_models_cmd(gtf_path: str, out_dir: str) -> None:
+    """Build a reusable per-chromosome Parquet transcript-model index from a GTF."""
+    from .candidates import build_transcript_model_index
+
+    summary = build_transcript_model_index(gtf_path, out_dir)
+    click.echo(json.dumps(summary, indent=2, sort_keys=True))
+
+
+@cli.command("build-splice-context")
+@click.option(
+    "--gtf",
+    "gtf_path",
+    required=True,
+    type=click.Path(exists=True, dir_okay=False, path_type=str),
+    help="Transcript-model GTF (plain or .gz).",
+)
+@click.option(
+    "--out",
+    "out_path",
+    required=True,
+    type=click.Path(dir_okay=False, path_type=str),
+    help="Output JSON path for the prebuilt splice-context index.",
+)
+def build_splice_context_cmd(gtf_path: str, out_path: str) -> None:
+    """Materialise the GTF splice-context index once for reuse across chromosome jobs."""
+    from .candidates import build_splice_context_index
+
+    summary = build_splice_context_index(gtf_path, out_path)
+    click.echo(json.dumps(summary, indent=2, sort_keys=True))
+
+
+@cli.command("generate-candidates")
+@click.option(
+    "--gtf",
+    "gtf_path",
+    required=True,
+    type=click.Path(exists=True, dir_okay=False, path_type=str),
+    help="Transcript-model GTF (plain or .gz).",
+)
+@click.option(
+    "--genome-fasta",
+    required=True,
+    type=click.Path(exists=True, dir_okay=False, path_type=str),
+    help="Indexed reference genome FASTA (requires existing .fai).",
+)
+@click.option(
+    "--out-dir",
+    required=True,
+    type=click.Path(file_okay=False, path_type=str),
+    help="Output directory for chromosome-partitioned candidate Parquet files.",
+)
+@click.option(
+    "--annotation-version",
+    required=True,
+    help="Immutable version string stamped into candidate IDs and manifests.",
+)
+@click.option(
+    "--model-index",
+    default=None,
+    type=click.Path(exists=True, file_okay=False, path_type=str),
+    help="Optional prebuilt transcript-model index directory from index-transcript-models.",
+)
+@click.option(
+    "--start-codons",
+    default="ATG,CTG,GTG,TTG,ACG",
+    show_default=True,
+    help="Comma-separated initiation codons.",
+)
+@click.option(
+    "--stop-codons",
+    default="TAA,TAG,TGA",
+    show_default=True,
+    help="Comma-separated termination codons.",
+)
+@click.option(
+    "--chrom",
+    "chroms",
+    multiple=True,
+    help="Restrict generation to these chromosome(s) (repeatable; default: all).",
+)
+@click.option(
+    "--part-size",
+    type=int,
+    default=100_000,
+    show_default=True,
+    help="Candidate rows per output Parquet part.",
+)
+@click.option(
+    "--write-bed12",
+    is_flag=True,
+    default=False,
+    help="Also export compressed genomic BED12 files alongside Parquet parts.",
+)
+@click.option(
+    "--summary-only",
+    is_flag=True,
+    default=False,
+    help="Enumerate and record counts without writing candidate files.",
+)
+def generate_candidates_cmd(
+    gtf_path: str,
+    genome_fasta: str,
+    out_dir: str,
+    annotation_version: str,
+    model_index: Optional[str],
+    start_codons: str,
+    stop_codons: str,
+    chroms: tuple[str, ...],
+    part_size: int,
+    write_bed12: bool,
+    summary_only: bool,
+) -> None:
+    """Enumerate profile-independent sequence-derived candidate ORFs from GTF + FASTA."""
+    from .candidates import generate_sequence_candidates
+
+    summary = generate_sequence_candidates(
+        gtf_path,
+        genome_fasta,
+        out_dir,
+        annotation_version=annotation_version,
+        model_index=model_index,
+        start_codons=[c.strip() for c in start_codons.split(",") if c.strip()],
+        stop_codons=[c.strip() for c in stop_codons.split(",") if c.strip()],
+        chroms=list(chroms) or None,
+        part_size=part_size,
+        write_bed12=write_bed12,
+        summary_only=summary_only,
+    )
+    click.echo(json.dumps(summary, indent=2, sort_keys=True))
+
+
 @cli.command("extract-events")
 @click.option(
     "--out-dir",
@@ -1885,6 +2180,12 @@ def inspect_cmd(parquet_path: str, limit: int, expand: bool, out_csv: Optional[s
     "--feature-set",
     "feature_set_dir",
     help="Canonical feature-set directory containing translons.parquet and blocks.parquet.",
+)
+@click.option(
+    "--candidates-dir",
+    "candidates_dir",
+    type=click.Path(exists=True, file_okay=False, path_type=str),
+    help="Sequence-derived candidate store directory from generate-candidates (chunked extraction).",
 )
 # --- de-novo ORF options (with --fasta) ---
 @click.option(
@@ -1935,6 +2236,13 @@ def inspect_cmd(parquet_path: str, limit: int, expand: bool, out_csv: Optional[s
     ),
 )
 @click.option(
+    "--splice-context-json",
+    "splice_context_json",
+    default=None,
+    type=click.Path(exists=True, dir_okay=False, path_type=str),
+    help="Optional prebuilt splice-context JSON index from build-splice-context (--candidates-dir).",
+)
+@click.option(
     "--context-flank",
     "context_flank",
     type=int,
@@ -1958,6 +2266,7 @@ def extract_events_cmd(
     fasta_path,
     sqlite_path,
     feature_set_dir,
+    candidates_dir,
     start_codons,
     stop_codons,
     min_len,
@@ -1965,6 +2274,7 @@ def extract_events_cmd(
     annotation_version,
     chroms,
     context_gtf,
+    splice_context_json,
     context_flank,
     scoring_only,
     progress,
@@ -1973,20 +2283,29 @@ def extract_events_cmd(
 ):
     """Extract deduplicated genomic events from a feature source.
 
-    Exactly one of --gtf / --bed12 / --bigbed / --fasta / --sqlite / --feature-set. No annotation
-    database is required: score annotated CDSs from a GTF, your own ORFs from a
-    BED12/bigBed, or find ORFs de-novo in a FASTA.
+    Exactly one of --gtf / --bed12 / --bigbed / --fasta / --sqlite / --feature-set / --candidates-dir.
+    No annotation database is required: score annotated CDSs from a GTF, your own ORFs from a
+    BED12/bigBed, find ORFs de-novo in a FASTA, or build chunked chromosome-complete event stores
+    from generate-candidates.
     """
     setup_logging()
     from .workflows import extract_events_workflow
 
     n_src = sum(
         bool(x)
-        for x in (gtf_path, bed12_path, bigbed_path, fasta_path, sqlite_path, feature_set_dir)
+        for x in (
+            gtf_path,
+            bed12_path,
+            bigbed_path,
+            fasta_path,
+            sqlite_path,
+            feature_set_dir,
+            candidates_dir,
+        )
     )
     if n_src != 1:
         raise click.BadParameter(
-            "provide exactly one source: --gtf | --bed12 | --bigbed | --fasta | --sqlite | --feature-set"
+            "provide exactly one source: --gtf | --bed12 | --bigbed | --fasta | --sqlite | --feature-set | --candidates-dir"
         )
     try:
         reporter = ProgressReporter(
@@ -2007,6 +2326,7 @@ def extract_events_cmd(
             bigbed_path=bigbed_path or None,
             fasta_path=fasta_path or None,
             feature_set_dir=feature_set_dir or None,
+            candidates_dir=candidates_dir or None,
             start_codons=[c.strip() for c in start_codons.split(",") if c.strip()],
             stop_codons=[c.strip() for c in stop_codons.split(",") if c.strip()],
             min_len=min_len,
@@ -2014,13 +2334,12 @@ def extract_events_cmd(
             annotation_version=annotation_version,
             chroms=list(chroms) or None,
             context_gtf=context_gtf or None,
+            splice_context_json=splice_context_json or None,
             context_flank=context_flank,
             scoring_only=scoring_only,
         )
         reporter.counter("extract_events", "events", summary["events"], force=True)
-        reporter.counter(
-            "extract_events", "feature_links", summary["feature_event"], force=True
-        )
+        reporter.counter("extract_events", "feature_links", summary["feature_event"], force=True)
         reporter.phase_completed("extract_events")
     log_info(
         f"Extracted events: {summary['events']} events, "
@@ -2186,9 +2505,7 @@ def build_psite_index_cmd(
 @click.option("--matrix-dir", required=True, help="Matrix ROOT directory (all partitions).")
 @click.option("--n-workers", type=int, default=None, help="Worker processes (default: all cores).")
 @progress_options
-def build_matrix_cache_cmd(
-    matrix_dir, n_workers, progress, progress_file, heartbeat_seconds
-):
+def build_matrix_cache_cmd(matrix_dir, n_workers, progress, progress_file, heartbeat_seconds):
     """Pre-build the per-partition (read_id, total_count) cache (one-time).
 
     After this, aggregate score-matrix reads compact per-read totals instead of
@@ -2920,16 +3237,26 @@ def report_cmd(
 
 
 @cli.command("annotation-report")
-@click.option("--events-dir", required=True, type=click.Path(exists=True, file_okay=False, path_type=str))
-@click.option("--store-dir", required=True, type=click.Path(exists=True, file_okay=False, path_type=str))
-@click.option("--annotation-dir", required=True, type=click.Path(exists=True, file_okay=False, path_type=str))
+@click.option(
+    "--events-dir", required=True, type=click.Path(exists=True, file_okay=False, path_type=str)
+)
+@click.option(
+    "--store-dir", required=True, type=click.Path(exists=True, file_okay=False, path_type=str)
+)
+@click.option(
+    "--annotation-dir", required=True, type=click.Path(exists=True, file_okay=False, path_type=str)
+)
 @click.option("--data-version", required=True)
 @click.option("--gtf", required=True, type=click.Path(exists=True, dir_okay=False, path_type=str))
 @click.option("--fasta", required=True, type=click.Path(exists=True, dir_okay=False, path_type=str))
 @click.option("--out-dir", required=True, type=click.Path(file_okay=False, path_type=str))
 @click.option("--tier", default=None, help="Score tier; defaults to the only tier or aggregate.")
-@click.option("--forward-bigwig", default=None, type=click.Path(exists=True, dir_okay=False, path_type=str))
-@click.option("--reverse-bigwig", default=None, type=click.Path(exists=True, dir_okay=False, path_type=str))
+@click.option(
+    "--forward-bigwig", default=None, type=click.Path(exists=True, dir_okay=False, path_type=str)
+)
+@click.option(
+    "--reverse-bigwig", default=None, type=click.Path(exists=True, dir_okay=False, path_type=str)
+)
 @click.option("--metagene-window", default=60, show_default=True, type=click.IntRange(min=1))
 def annotation_report_cmd(
     events_dir,

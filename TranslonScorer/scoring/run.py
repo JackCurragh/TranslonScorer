@@ -30,6 +30,8 @@ from TranslonScorer.scoring.aspects import (
     score_junction_event,
     score_termination_event,
     site_peak_rows,
+    zero_elongation_profile_stats,
+    zero_frame_window_row,
 )
 from TranslonScorer.scoring.evidence import (
     _RECORD_SCHEMA,
@@ -37,10 +39,10 @@ from TranslonScorer.scoring.evidence import (
     event_record,
 )
 from TranslonScorer.scoring.primitives import (
-    orf_signal_fragment,
-    orf_signal_vector,
+    orf_signal_vector_and_fragment,
     prefix_sums,
     range_sums,
+    zero_signal_fragment,
 )
 from TranslonScorer.scoring.registry import FAMILIES
 
@@ -156,9 +158,13 @@ def score_elongation_batch(
     strand = elong["strand"].to_numpy().astype(_np.int64)
     expected_frame = _np.where(strand > 0, _np.mod(-phase, 3), _np.mod(phase, 3))
 
-    total_reads, frame_reads, covered_positions = range_sums(
-        pos_sorted, cum_total, cum_by_frame, starts, ends
+    lo_idx = _np.searchsorted(pos_sorted, starts, side="left")
+    hi_idx = _np.searchsorted(pos_sorted, ends, side="left")
+    total_reads = cum_total[hi_idx] - cum_total[lo_idx]
+    frame_reads = _np.stack(
+        [cum_by_frame[f][hi_idx] - cum_by_frame[f][lo_idx] for f in range(3)], axis=-1
     )
+    covered_positions = hi_idx - lo_idx
     row_of_event = {int(e): i for i, e in enumerate(event_ids)}
 
     (
@@ -179,25 +185,62 @@ def score_elongation_batch(
 
     out: Dict[int, dict] = {}
     for row, event_id in enumerate(event_ids):
+        s_i = int(starts[row])
+        e_i = int(ends[row])
+        ef_i = int(expected_frame[row])
+        st_i = int(strand[row])
+        lo_i = int(lo_idx[row])
+        hi_i = int(hi_idx[row])
+        span_nt = e_i - s_i
         clean_total = float(total_reads[row] - contended_total[row])
-        clean_in_frame = float(
-            frame_reads[row][expected_frame[row]] - contended_frame[row][expected_frame[row]]
-        )
-        vec = orf_signal_vector(
+        clean_in_frame = float(frame_reads[row][ef_i] - contended_frame[row][ef_i])
+        if hi_i <= lo_i:
+            frame_offset = (e_i - 1 - ef_i) % 3 if st_i < 0 else (ef_i - s_i) % 3
+            n_cod = max(span_nt - frame_offset, 0) // 3 if span_nt > 0 else 0
+            fragment = zero_signal_fragment(span_nt, frame_offset)
+            profile_stats = zero_elongation_profile_stats(n_cod, params, count_units=count_units)
+            ev = elongation_evidence(
+                float(total_reads[row]),
+                int(covered_positions[row]),
+                clean_total,
+                clean_in_frame,
+                float(contended_total[row]),
+                list(map(float, contended_frame[row])),
+                ef_i,
+                competitor_frames.get(row, {}),
+                int(contended_nt[row]),
+                span_nt,
+                **profile_stats,
+            )
+            meas = elongation_measurements(
+                frame_reads[row].tolist(),
+                list(map(float, contended_frame[row])),
+                ef_i,
+                st_i,
+                covered=int(covered_positions[row]),
+                span_nt=span_nt,
+                contended_nt=int(contended_nt[row]),
+                profile=ev["codon_profile"],
+                competitor_frames=competitor_frames.get(row, {}),
+                vec=None,
+                fragment=fragment,
+                window_codons=params.frame_window_codons,
+            )
+            # Insert exact frame_windows row right before cif_block_fragment to match vec!=None order
+            meas.insert(-1, zero_frame_window_row(n_cod, params.frame_window_codons))
+            ev["measurements"] = meas
+            out[int(event_id)] = ev
+            continue
+
+        vec, fragment = orf_signal_vector_and_fragment(
             pos_sorted,
             cnt_sorted,
-            int(starts[row]),
-            int(ends[row]),
-            int(expected_frame[row]),
-            int(strand[row]),
-        )
-        fragment = orf_signal_fragment(
-            pos_sorted,
-            cnt_sorted,
-            int(starts[row]),
-            int(ends[row]),
-            int(expected_frame[row]),
-            int(strand[row]),
+            s_i,
+            e_i,
+            ef_i,
+            st_i,
+            lo=lo_i,
+            hi=hi_i,
         )
         ev = elongation_evidence(
             float(total_reads[row]),
@@ -206,19 +249,19 @@ def score_elongation_batch(
             clean_in_frame,
             float(contended_total[row]),
             list(map(float, contended_frame[row])),
-            int(expected_frame[row]),
+            ef_i,
             competitor_frames.get(row, {}),
             int(contended_nt[row]),
-            int(ends[row] - starts[row]),
+            span_nt,
             **elongation_profile_stats(vec, params, count_units=count_units),
         )
         ev["measurements"] = elongation_measurements(
             frame_reads[row].tolist(),
             list(map(float, contended_frame[row])),
-            int(expected_frame[row]),
-            int(strand[row]),
+            ef_i,
+            st_i,
             covered=int(covered_positions[row]),
-            span_nt=int(ends[row] - starts[row]),
+            span_nt=span_nt,
             contended_nt=int(contended_nt[row]),
             profile=ev["codon_profile"],
             competitor_frames=competitor_frames.get(row, {}),

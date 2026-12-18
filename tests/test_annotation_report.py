@@ -8,11 +8,12 @@ from TranslonScorer.annotation_report import _load_codon_map_gzip, _require_fast
 
 def _write_test_gtf(path: Path) -> pl.DataFrame:
     rows = [
-        ('chr1', 'test', 'CDS', 1, 9, '.', '+', '.', 'gene_id "g1"; transcript_id "tx1";'),
-        ('chr1', 'test', 'CDS', 20, 28, '.', '-', '.', 'gene_id "g2"; transcript_id "tx2";'),
+        ("chr1", "test", "CDS", 1, 9, ".", "+", ".", 'gene_id "g1"; transcript_id "tx1";'),
+        ("chr1", "test", "CDS", 20, 28, ".", "-", ".", 'gene_id "g2"; transcript_id "tx2";'),
     ]
     path.write_text("\n".join("\t".join(map(str, row)) for row in rows) + "\n")
     from TranslonScorer.io.annotation import build_cds_blocks
+
     return build_cds_blocks(str(path))
 
 

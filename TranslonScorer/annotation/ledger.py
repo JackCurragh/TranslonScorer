@@ -68,8 +68,15 @@ def _measurement_id(row: dict[str, Any]) -> str:
     return ":".join(
         str(row.get(key, ""))
         for key in (
-            "event_id", "aspect", "measurement_aspect", "group", "method_version", "feature_family",
-            "family_version", "window_side", "window_nt",
+            "event_id",
+            "aspect",
+            "measurement_aspect",
+            "group",
+            "method_version",
+            "feature_family",
+            "family_version",
+            "window_side",
+            "window_nt",
         )
     )
 
@@ -122,7 +129,9 @@ def build_evidence_ledger(
         pl.col("event_id").cast(pl.UInt64),
         pl.col("rank", "phase") if "rank" in feature_event.columns else pl.lit(None),
     )
-    links = links.with_columns(pl.col("role").map_elements(_aspects, return_dtype=pl.Utf8).alias("aspect"))
+    links = links.with_columns(
+        pl.col("role").map_elements(_aspects, return_dtype=pl.Utf8).alias("aspect")
+    )
     links = links.filter(pl.col("aspect").is_not_null())
     ev = events.select(
         "event_id",
@@ -137,12 +146,20 @@ def build_evidence_ledger(
 
     if measurements.is_empty():
         scored = base.with_columns(
-            [pl.lit(None, dtype=typ).alias(name) for name, typ in {
-                "metric_name": pl.Utf8, "metric": pl.Float64, "n_reads": pl.Float64,
-                "signal_unit": pl.Utf8, "measurable": pl.Boolean,
-                "testability_reason": pl.Utf8, "data_version": pl.Utf8, "run_id": pl.Utf8,
-                "_measurement_present": pl.Boolean,
-            }.items()]
+            [
+                pl.lit(None, dtype=typ).alias(name)
+                for name, typ in {
+                    "metric_name": pl.Utf8,
+                    "metric": pl.Float64,
+                    "n_reads": pl.Float64,
+                    "signal_unit": pl.Utf8,
+                    "measurable": pl.Boolean,
+                    "testability_reason": pl.Utf8,
+                    "data_version": pl.Utf8,
+                    "run_id": pl.Utf8,
+                    "_measurement_present": pl.Boolean,
+                }.items()
+            ]
         )
     else:
         keep = [c for c in measurements.columns if c != "event_id"]
@@ -183,11 +200,26 @@ def build_evidence_ledger(
             scored = scored.with_columns(pl.lit(None, dtype=typ).alias(name))
 
     raw_columns = [
-        c for c in scored.columns
-        if c not in {
-            "feature_id", "event_id", "role", "block_rank", "phase", "aspect", "event_type",
-            "chrom", "strand", "event_start", "event_end", "event_phase", "n_feature_links",
-            "shared_event", "alternative_feature_ids", "source_event_id",
+        c
+        for c in scored.columns
+        if c
+        not in {
+            "feature_id",
+            "event_id",
+            "role",
+            "block_rank",
+            "phase",
+            "aspect",
+            "event_type",
+            "chrom",
+            "strand",
+            "event_start",
+            "event_end",
+            "event_phase",
+            "n_feature_links",
+            "shared_event",
+            "alternative_feature_ids",
+            "source_event_id",
         }
     ]
     scored = scored.with_columns(
@@ -199,34 +231,61 @@ def build_evidence_ledger(
     link_counts = feature_event.group_by("event_id").agg(pl.len().alias("n_feature_links"))
     scored = scored.join(link_counts, on="event_id", how="left").with_columns(
         (pl.col("n_feature_links") > 1).fill_null(False).alias("shared_event"),
-        pl.when(pl.col("measurable") == True).then(pl.lit("MEASURABLE"))
-        .when(pl.col("measurable") == False).then(pl.lit("UNMEASURABLE"))
-        .otherwise(pl.lit("UNKNOWN")).alias("measurability"),
-        pl.when(pl.col("measurable") == False).then(pl.lit("MISSING"))
-        .when(pl.col("metric").is_null()).then(pl.lit("MISSING"))
-        .otherwise(pl.lit("ADEQUATE")).alias("information"),
-        pl.when(pl.col("measurable") != True).then(pl.lit("UNKNOWN"))
-        .when(pl.col("n_reads").is_null()).then(pl.lit("UNKNOWN"))
-        .when(pl.col("n_reads") > 0).then(pl.lit("PRESENT"))
-        .when(pl.col("n_reads") == 0).then(pl.lit("ABSENT"))
-        .otherwise(pl.lit("MIXED")).alias("observation"),
-        pl.when(pl.col("n_feature_links") > 1).then(pl.lit("SHARED"))
-        .otherwise(pl.lit("DISCRIMINATING")).alias("attribution"),
+        pl.when(pl.col("measurable") == True)
+        .then(pl.lit("MEASURABLE"))
+        .when(pl.col("measurable") == False)
+        .then(pl.lit("UNMEASURABLE"))
+        .otherwise(pl.lit("UNKNOWN"))
+        .alias("measurability"),
+        pl.when(pl.col("measurable") == False)
+        .then(pl.lit("MISSING"))
+        .when(pl.col("metric").is_null())
+        .then(pl.lit("MISSING"))
+        .otherwise(pl.lit("ADEQUATE"))
+        .alias("information"),
+        pl.when(pl.col("measurable") != True)
+        .then(pl.lit("UNKNOWN"))
+        .when(pl.col("n_reads").is_null())
+        .then(pl.lit("UNKNOWN"))
+        .when(pl.col("n_reads") > 0)
+        .then(pl.lit("PRESENT"))
+        .when(pl.col("n_reads") == 0)
+        .then(pl.lit("ABSENT"))
+        .otherwise(pl.lit("MIXED"))
+        .alias("observation"),
+        pl.when(pl.col("n_feature_links") > 1)
+        .then(pl.lit("SHARED"))
+        .otherwise(pl.lit("DISCRIMINATING"))
+        .alias("attribution"),
         pl.col("event_id").alias("source_event_id"),
     )
     if alternatives is None:
-        scored = scored.with_columns(pl.lit([], dtype=pl.List(pl.Utf8)).alias("alternative_feature_ids"))
+        scored = scored.with_columns(
+            pl.lit([], dtype=pl.List(pl.Utf8)).alias("alternative_feature_ids")
+        )
     else:
         alt = alternatives.group_by("feature_id").agg(
-            pl.col("other_feature_id").cast(pl.Utf8).unique().sort().alias("alternative_feature_ids")
+            pl.col("other_feature_id")
+            .cast(pl.Utf8)
+            .unique()
+            .sort()
+            .alias("alternative_feature_ids")
         )
         scored = scored.join(alt, on="feature_id", how="left").with_columns(
             pl.col("alternative_feature_ids").fill_null(pl.lit([], dtype=pl.List(pl.Utf8)))
         )
     id_columns = [
-        c for c in (
-            "event_id", "aspect", "measurement_aspect", "group", "method_version", "feature_family",
-            "family_version", "window_side", "window_nt",
+        c
+        for c in (
+            "event_id",
+            "aspect",
+            "measurement_aspect",
+            "group",
+            "method_version",
+            "feature_family",
+            "family_version",
+            "window_side",
+            "window_nt",
         )
         if c in scored.columns
     ]
@@ -248,9 +307,11 @@ def validate_evidence_ledger(
 ) -> tuple[str, ...]:
     """Validate source-key reconciliation for one ledger partition."""
     errors: list[str] = []
-    expected = feature_event.filter(
-        pl.col("role").is_in(["term", "elongation", "init"])
-    ).select("feature_id", "event_id").unique()
+    expected = (
+        feature_event.filter(pl.col("role").is_in(["term", "elongation", "init"]))
+        .select("feature_id", "event_id")
+        .unique()
+    )
     actual = ledger.select("feature_id", "event_id").unique()
     if expected.height != actual.height:
         errors.append(f"feature-event key count {actual.height} != {expected.height}")
@@ -263,7 +324,9 @@ def validate_evidence_ledger(
     event_ids = set(events["event_id"].cast(pl.UInt64).to_list())
     ledger_event_ids = set(ledger["event_id"].to_list())
     if not ledger_event_ids <= event_ids:
-        errors.append(f"ledger event IDs absent from event source: {len(ledger_event_ids - event_ids)}")
+        errors.append(
+            f"ledger event IDs absent from event source: {len(ledger_event_ids - event_ids)}"
+        )
     if ledger.filter(~pl.col("aspect").is_in(ASPECTS)).height:
         errors.append("unexpected ledger aspect")
     if ledger.filter(pl.col("signal_unit").is_null()).height:
@@ -309,6 +372,7 @@ def build_partitioned_ledgers(
         if any("-" in path.stem for path in measurement_paths):
             return []
         return measurement_paths
+
     counts = {aspect: 0 for aspect in ASPECTS}
     counts["rows"] = 0
     for fe_path in sorted(Path(p) for p in feature_event_shards):
@@ -324,9 +388,20 @@ def build_partitioned_ledgers(
             if not link_destinations[aspect].exists():
                 links_written = True
                 link_ledger.filter(pl.col("aspect") == aspect).select(
-                    "feature_id", "event_id", "aspect", "role", "block_rank", "event_type",
-                    "chrom", "strand", "event_start", "event_end", "event_phase",
-                    "shared_event", "n_feature_links", "alternative_feature_ids",
+                    "feature_id",
+                    "event_id",
+                    "aspect",
+                    "role",
+                    "block_rank",
+                    "event_type",
+                    "chrom",
+                    "strand",
+                    "event_start",
+                    "event_end",
+                    "event_phase",
+                    "shared_event",
+                    "n_feature_links",
+                    "alternative_feature_ids",
                     "source_event_id",
                 ).unique().write_parquet(link_destinations[aspect])
         if links_written:
@@ -355,7 +430,9 @@ def build_partitioned_ledgers(
                 for path in destinations.values():
                     covered_ids.update(
                         int(value)
-                        for value in pl.read_parquet(path, columns=["event_id"])["event_id"].unique()
+                        for value in pl.read_parquet(path, columns=["event_id"])[
+                            "event_id"
+                        ].unique()
                     )
                 continue
             measurements = pl.read_parquet(measurement_path).filter(
@@ -381,11 +458,11 @@ def build_partitioned_ledgers(
         missing_ids = event_ids.filter(~event_ids.is_in(list(covered_ids)))
         if missing_ids.len():
             missing_name = f"{fe_path.stem}--missing.parquet"
-            destinations = {
-                aspect: out / aspect / "evidence" / missing_name for aspect in ASPECTS
-            }
+            destinations = {aspect: out / aspect / "evidence" / missing_name for aspect in ASPECTS}
             if not all(path.exists() for path in destinations.values()):
-                missing_links = evidence_links.filter(pl.col("event_id").is_in(missing_ids.implode()))
+                missing_links = evidence_links.filter(
+                    pl.col("event_id").is_in(missing_ids.implode())
+                )
                 missing_evidence = build_evidence_ledger(missing_links, ev, pl.DataFrame())
                 missing_evidence = (
                     missing_evidence.drop("feature_id")

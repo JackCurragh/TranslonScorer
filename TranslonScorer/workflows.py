@@ -80,6 +80,7 @@ def extract_events_workflow(
     bigbed_path: Optional[str] = None,
     fasta_path: Optional[str] = None,
     feature_set_dir: Optional[str] = None,
+    candidates_dir: Optional[str] = None,
     start_codons: Optional[List[str]] = None,
     stop_codons: Optional[List[str]] = None,
     min_len: int = 0,
@@ -87,25 +88,51 @@ def extract_events_workflow(
     annotation_version: str = "",
     chroms: Optional[List[str]] = None,
     context_gtf: Optional[str] = None,
+    splice_context_json: Optional[str] = None,
     context_flank: int = 200,
     scoring_only: bool = False,
+    include_overlap: bool = True,
 ) -> dict:
     """Extract deduplicated genomic events from any feature source.
 
     Exactly one source must be given: ``sqlite_path`` (annotation DB),
     ``gtf_path`` (GTF/GFF, scoring ``feature_type``), ``bed12_path``,
-    ``bigbed_path``, ``fasta_path`` (de-novo ORF finding), or ``feature_set_dir``
-    (canonical ``translons.parquet`` + ``blocks.parquet``). Writes events/,
-    feature_event/, event_overlap/ Parquet trees under ``out_dir``.
+    ``bigbed_path``, ``fasta_path`` (de-novo ORF finding), ``feature_set_dir``
+    (canonical ``translons.parquet`` + ``blocks.parquet``), or
+    ``candidates_dir`` (chunked sequence-derived candidate store from
+    ``generate-candidates``). Writes events/, feature_event/, event_overlap/
+    Parquet trees under ``out_dir``.
     """
     from TranslonScorer.events import write_events
     from TranslonScorer.io import feature_sources as fs
 
-    sources = [sqlite_path, gtf_path, bed12_path, bigbed_path, fasta_path, feature_set_dir]
+    sources = [
+        sqlite_path,
+        gtf_path,
+        bed12_path,
+        bigbed_path,
+        fasta_path,
+        feature_set_dir,
+        candidates_dir,
+    ]
     if sum(s is not None for s in sources) != 1:
         raise ValueError(
             "provide exactly one feature source: sqlite_path | gtf_path | "
-            "bed12_path | bigbed_path | fasta_path | feature_set_dir"
+            "bed12_path | bigbed_path | fasta_path | feature_set_dir | candidates_dir"
+        )
+
+    if candidates_dir is not None:
+        from TranslonScorer.candidates.events import extract_events_from_candidates
+
+        return extract_events_from_candidates(
+            candidates_dir,
+            out_dir,
+            annotation_version=annotation_version,
+            context_gtf=context_gtf,
+            splice_context_json=splice_context_json,
+            chroms=chroms,
+            context_flank=context_flank,
+            include_overlap=include_overlap and not scoring_only,
         )
 
     # sqlite keeps its streaming per-chrom reader (the 8.85M-translon scale).
@@ -176,6 +203,73 @@ def _merge_event_regions(
         else:
             merged.append(Region(chrom, s, e))
     return merged
+
+
+def _event_coverage_regions(
+    chrom: str,
+    ev_chrom: pl.DataFrame,
+    *,
+    pad: int = _EVENT_FLANK_PAD,
+    splice_context: Optional[SpliceContext] = None,
+    params: Optional[MeasurementParams] = None,
+) -> List[Region]:
+    """Padded, merged genomic intervals covering every event's scoring window.
+
+    When ``splice_context`` is supplied, ``init`` and ``term`` flanks can jump
+    across introns longer than ``pad`` nt.  Adding the projected flank spans
+    keeps coverage fetches invariant to ``batch_rows`` and ensures spliced
+    leader/UTR exons are fetched even when no event sits on the flanking exon.
+    """
+    starts = ev_chrom["start"].to_list()
+    ends = ev_chrom["end"].to_list()
+    if splice_context and "type" in ev_chrom.columns and "strand" in ev_chrom.columns:
+        has_introns = bool(splice_context.get((chrom, "+")) or splice_context.get((chrom, "-")))
+        if has_introns:
+            from TranslonScorer.scoring.primitives import project_flank
+
+            flank_len = (
+                max(
+                    (params.boundary_flanks_nt if params else DEFAULT_PARAMS.boundary_flanks_nt),
+                    default=60,
+                )
+                + 3
+            )
+            boundary_ev = ev_chrom.filter(pl.col("type").is_in(["init", "term"]))
+            for pos, strand_val in zip(
+                boundary_ev["start"].to_list(), boundary_ev["strand"].to_list()
+            ):
+                if not splice_context.get((chrom, "+" if strand_val > 0 else "-")):
+                    continue
+                for body_side in (True, False):
+                    positions, spliced = project_flank(
+                        int(pos),
+                        int(strand_val),
+                        flank_len,
+                        body_side=body_side,
+                        chrom=chrom,
+                        splice_context=splice_context,
+                    )
+                    if spliced and positions:
+                        # Group contiguous/near-contiguous projected segments (pad by 4 nt for P<->A shift)
+                        lo_p = min(positions)
+                        hi_p = max(positions)
+                        if hi_p - lo_p <= 2 * pad:
+                            starts.append(max(0, lo_p - 4))
+                            ends.append(hi_p + 5)
+                        else:
+                            # Emit separate intervals for each exonic run across the intron
+                            sorted_p = sorted(positions)
+                            seg_s = seg_e = sorted_p[0]
+                            for p in sorted_p[1:]:
+                                if p <= seg_e + 8:
+                                    seg_e = p
+                                else:
+                                    starts.append(max(0, seg_s - 4))
+                                    ends.append(seg_e + 5)
+                                    seg_s = seg_e = p
+                            starts.append(max(0, seg_s - 4))
+                            ends.append(seg_e + 5)
+    return _merge_event_regions(chrom, starts, ends, pad=pad)
 
 
 def _junction_support_for_chrom(provider, ev_chrom: pl.DataFrame) -> Optional[Dict[int, dict]]:
@@ -537,9 +631,7 @@ def _run_manifest(
     competition = competition_status or {"status": "not_checked"}
     competition_state = competition.get("status")
     scientific_status = (
-        "complete_with_warnings"
-        if competition_state in {"unavailable", "invalid"}
-        else "complete"
+        "complete_with_warnings" if competition_state in {"unavailable", "invalid"} else "complete"
     )
     run_id = key.fingerprint()
     manifest = {
@@ -893,9 +985,9 @@ def _measure_initiation_assay(
             ev_s = ev_chrom.filter(pl.col("strand") == strand_val)
             if ev_s.is_empty():
                 continue
-            cov_s = (cov_df.filter(pl.col("strand") == strand_val) if has_strand else cov_df).select(
-                ["pos", "count"]
-            )
+            cov_s = (
+                cov_df.filter(pl.col("strand") == strand_val) if has_strand else cov_df
+            ).select(["pos", "count"])
             cov_s = cov_s.group_by("pos").agg(pl.col("count").sum()).sort("pos")
             rows += measure_initiation_sites(
                 ev_s,
@@ -920,7 +1012,9 @@ def _measure_initiation_assay(
     return rows
 
 
-def _initiation_provenance(providers: Dict[str, object], site: str, store_dir: str, data_version: str):
+def _initiation_provenance(
+    providers: Dict[str, object], site: str, store_dir: str, data_version: str
+):
     """Record every initiation-assay input as provenance and return the
     sources for the run manifest. Frame registration does not apply: these
     assays enrich start codons and carry little elongation periodicity."""
@@ -1003,6 +1097,7 @@ def _score_events_over_provider(
     # are recorded as chromosome_not_found; a contig that is present but has
     # no reads near the events is scored (zero reads is a measurement).
     available = _provider_chromosomes(provider)
+    available_by_strand: Dict[int, Optional[set]] = {}
     parts: List[pl.DataFrame] = []
     if chrom_filter is not None:
         events = events.filter(pl.col("chrom") == chrom_filter)
@@ -1028,10 +1123,8 @@ def _score_events_over_provider(
             if progress_callback is not None:
                 progress_callback(completed, len(chroms))
             continue
-        regions = _merge_event_regions(
-            str(chrom),
-            ev_chrom["start"].to_list(),
-            ev_chrom["end"].to_list(),
+        regions = _event_coverage_regions(
+            str(chrom), ev_chrom, splice_context=splice_context, params=params
         )
         cov_df = provider.coverage(regions, site=site)
         junction_support = _junction_support_for_chrom(provider, ev_chrom)
@@ -1045,9 +1138,12 @@ def _score_events_over_provider(
             ev_s = ev_chrom.filter(pl.col("strand") == strand_val)
             if ev_s.is_empty():
                 continue
-            available_for_strand = (
-                _provider_chromosomes(provider, strand_val) if has_strand else available
-            )
+            if has_strand:
+                if strand_val not in available_by_strand:
+                    available_by_strand[strand_val] = _provider_chromosomes(provider, strand_val)
+                available_for_strand = available_by_strand[strand_val]
+            else:
+                available_for_strand = available
             if (
                 available_for_strand is not None
                 and resolve_chrom(str(chrom), available_for_strand) is None
@@ -1072,8 +1168,10 @@ def _score_events_over_provider(
             cov_s = (
                 cov_df.filter(pl.col("strand") == strand_val) if has_strand else cov_df
             ).select(["pos", "count"])
-            # collapse any duplicate positions deterministically
-            cov_s = cov_s.group_by("pos").agg(pl.col("count").sum()).sort("pos")
+            # collapse any duplicate positions deterministically, skipping the
+            # expensive group_by+sort when already strictly sorted and unique
+            if cov_s.height > 1 and not bool((cov_s["pos"].diff().drop_nulls() > 0).all()):
+                cov_s = cov_s.group_by("pos").agg(pl.col("count").sum()).sort("pos")
             scored = score_events(
                 ev_s,
                 cov_s,
@@ -1394,10 +1492,7 @@ def score_bams_workflow(
     site = "P"  # offsets place P-sites; each aspect derives its own site
     if batch_rows is not None and batch_rows <= 0:
         raise ValueError("batch_rows must be a positive integer")
-    use_streaming = (
-        streaming
-        and any((Path(events_dir) / "events").glob("*.parquet"))
-    )
+    use_streaming = streaming and any((Path(events_dir) / "events").glob("*.parquet"))
     if use_streaming:
         event_set, n_events, _n_junctions, reference_blocks = _event_store_stream_metadata(
             events_dir
@@ -1598,9 +1693,8 @@ def _event_store_stream_metadata(
             if not candidate.is_empty():
                 reference_parts.append(candidate)
     references = (
-        pl.concat(reference_parts).with_columns(
-            (pl.col("end") - pl.col("start")).alias("_len")
-        )
+        pl.concat(reference_parts)
+        .with_columns((pl.col("end") - pl.col("start")).alias("_len"))
         .sort("_len", descending=True)
         .head(2000)
         .drop("_len")
@@ -1649,11 +1743,7 @@ def _event_store_partition_filtered(
             .filter(pl.col("event_id").is_in(list(event_ids)))
             .collect()
         )
-    return (
-        pl.scan_parquet(root)
-        .filter(pl.col("event_id").is_in(list(event_ids)))
-        .collect()
-    )
+    return pl.scan_parquet(root).filter(pl.col("event_id").is_in(list(event_ids))).collect()
 
 
 def _overlaps_for_event_partition(
@@ -1666,10 +1756,34 @@ def _overlaps_for_event_partition(
     return overlap.join(phase_map, left_on="other_event_id", right_on="event_id", how="inner")
 
 
+def _partition_phase_map(events_dir: str, partition_name: str) -> Optional[pl.DataFrame]:
+    """Read (event_id, phase) for one event partition so cross-batch overlaps resolve."""
+    path = Path(events_dir) / "events" / f"{partition_name}.parquet"
+    if not path.is_file():
+        return None
+    schema = pl.read_parquet_schema(path)
+    if "event_id" not in schema or "phase" not in schema:
+        return None
+    lf = pl.scan_parquet(path, use_statistics=schema.get("event_id") != pl.Int128)
+    return lf.select(
+        pl.col("event_id").cast(pl.UInt64).alias("event_id"),
+        pl.col("phase").alias("comp_phase"),
+    ).collect()
+
+
 def _overlaps_for_event_batch(
-    events_dir: str, events: pl.DataFrame, partition_name: str
+    events_dir: str,
+    events: pl.DataFrame,
+    partition_name: str,
+    *,
+    partition_phase_map: Optional[pl.DataFrame] = None,
 ) -> Optional[pl.DataFrame]:
-    """Load only overlap rows whose primary event is in the active batch."""
+    """Load only overlap rows whose primary event is in the active batch.
+
+    Competitor phases are resolved against the full chromosome partition rather
+    than only the active batch so overlapping events split across ``batch_rows``
+    boundaries produce identical contention measurements to unbatched runs.
+    """
     if events.is_empty():
         return None
     overlap = _event_store_partition_filtered(
@@ -1677,7 +1791,18 @@ def _overlaps_for_event_batch(
     )
     if overlap.is_empty():
         return None
-    phase_map = events.select(["event_id", "phase"]).rename({"phase": "comp_phase"})
+    overlap = overlap.with_columns(
+        pl.col("event_id").cast(pl.UInt64),
+        pl.col("other_event_id").cast(pl.UInt64),
+    )
+    phase_map = partition_phase_map
+    if phase_map is None:
+        phase_map = _partition_phase_map(events_dir, partition_name)
+    if phase_map is None:
+        phase_map = events.select(
+            pl.col("event_id").cast(pl.UInt64).alias("event_id"),
+            pl.col("phase").alias("comp_phase"),
+        )
     return overlap.join(phase_map, left_on="other_event_id", right_on="event_id", how="inner")
 
 
@@ -1794,9 +1919,14 @@ def _score_event_store_streaming(
     splice_context = build_splice_context(context_gtf) if context_gtf else None
     written: List[str] = []
     completed = 0
+    cached_phase_partition: Optional[str] = None
+    cached_phase_map: Optional[pl.DataFrame] = None
     for partition_name, event_batch in iter_event_batches(
         events_dir, "events", batch_rows=batch_rows
     ):
+        if batch_rows is not None and cached_phase_partition != partition_name:
+            cached_phase_map = _partition_phase_map(events_dir, partition_name)
+            cached_phase_partition = partition_name
         batch_groups: List[dict] = []
         batch_measurements: List[dict] = []
         feature_batch = (
@@ -1818,7 +1948,12 @@ def _score_event_store_streaming(
             params=params,
             splice_context=splice_context,
             map_provider=map_provider,
-            overlaps_df=_overlaps_for_event_batch(events_dir, event_batch, partition_name),
+            overlaps_df=_overlaps_for_event_batch(
+                events_dir,
+                event_batch,
+                partition_name,
+                partition_phase_map=cached_phase_map if batch_rows is not None else None,
+            ),
             cluster_profiles=cluster_profiles,
             feature_event=feature_batch,
             group_sink=batch_groups,
@@ -1868,9 +2003,7 @@ def _score_event_store_streaming(
             # keeps the callback out of the per-chromosome/per-event scoring
             # loop and makes the count describe committed work.
             progress_callback(completed, total_batches)
-    persist_provenance(
-        store_dir, data_version=data_version, name=f"run-{run_id}", payload=manifest
-    )
+    persist_provenance(store_dir, data_version=data_version, name=f"run-{run_id}", payload=manifest)
     return ";".join(written)
 
 
@@ -1938,10 +2071,7 @@ def score_bigwigs_workflow(
     # Keep the legacy in-memory path available for callers that supply an
     # abstract/monkeypatched event reader rather than a partitioned store.
     event_root = Path(events_dir) / "events"
-    use_streaming = (
-        streaming
-        and any(event_root.glob("*.parquet"))
-    )
+    use_streaming = streaming and any(event_root.glob("*.parquet"))
     if resume and not use_streaming:
         raise ValueError("resume is supported only for partitioned BigWig scoring")
     if use_streaming:
@@ -2021,7 +2151,9 @@ def score_bigwigs_workflow(
             )
             for name, height in partition_info
             for index in range(
-                1, ((height + batch_rows - 1) // batch_rows if batch_rows else (1 if height else 0)) + 1
+                1,
+                ((height + batch_rows - 1) // batch_rows if batch_rows else (1 if height else 0))
+                + 1,
             )
         ]
         version_root = Path(store_dir) / f"data_version={data_version}"
@@ -2039,7 +2171,9 @@ def score_bigwigs_workflow(
                 try:
                     checkpoint = json.loads(checkpoint_path.read_text())
                 except Exception as exc:
-                    raise ValueError(f"cannot read BigWig resume checkpoint {checkpoint_path}: {exc}") from exc
+                    raise ValueError(
+                        f"cannot read BigWig resume checkpoint {checkpoint_path}: {exc}"
+                    ) from exc
                 expected = {
                     "run_id": run_id,
                     "event_set": event_set,
@@ -2100,6 +2234,8 @@ def score_bigwigs_workflow(
         written_parts: List[str] = []
         completed = 0
         batch_numbers: Dict[str, int] = {}
+        cached_phase_partition: Optional[str] = None
+        cached_phase_map: Optional[pl.DataFrame] = None
         for partition_name, event_batch in iter_event_batches(
             events_dir, "events", batch_rows=batch_rows
         ):
@@ -2116,6 +2252,9 @@ def score_bigwigs_workflow(
                 continue
             if resume:
                 _discard_uncommitted_shard(store_dir, data_version, shard_name)
+            if batch_rows is not None and cached_phase_partition != partition_name:
+                cached_phase_map = _partition_phase_map(events_dir, partition_name)
+                cached_phase_partition = partition_name
             batch_groups: List[dict] = []
             batch_measurements: List[dict] = []
             batch_feature = (
@@ -2129,7 +2268,10 @@ def score_bigwigs_workflow(
                 else None
             )
             overlap_partition = _overlaps_for_event_batch(
-                events_dir, event_batch, partition_name
+                events_dir,
+                event_batch,
+                partition_name,
+                partition_phase_map=cached_phase_map if batch_rows is not None else None,
             )
             scored_batch = _score_events_over_provider(
                 event_batch,

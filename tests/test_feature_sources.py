@@ -72,10 +72,7 @@ def test_from_gff3_parent_attributes_match_gtf(tmp_path):
 
 def test_from_gff3_multiple_parents_preserve_both_transcripts(tmp_path):
     gff = tmp_path / "shared.gff3"
-    gff.write_text(
-        "chr1\ts\tCDS\t101\t130\t.\t+\t0\t"
-        "ID=cds:shared;Parent=T1,T2;gene_id=G1\n"
-    )
+    gff.write_text("chr1\ts\tCDS\t101\t130\t.\t+\t0\t" "ID=cds:shared;Parent=T1,T2;gene_id=G1\n")
     blocks, translons = fs.from_gtf(str(gff), feature_type="CDS")
     assert set(blocks["translon_id"].to_list()) == {"T1", "T2"}
     assert set(translons["translon_id"].to_list()) == {"T1", "T2"}
@@ -210,9 +207,7 @@ def test_workflow_accepts_feature_set(tmp_path):
     feature_set.mkdir()
     translons.write_parquet(feature_set / "translons.parquet")
     blocks.write_parquet(feature_set / "blocks.parquet")
-    summary = extract_events_workflow(
-        str(tmp_path / "events"), feature_set_dir=str(feature_set)
-    )
+    summary = extract_events_workflow(str(tmp_path / "events"), feature_set_dir=str(feature_set))
     assert summary["events"] > 0
 
 

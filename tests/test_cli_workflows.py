@@ -61,10 +61,13 @@ def test_legacy_int128_relationship_partition_uses_safe_reader(tmp_path: Path):
         "score-matrix",
         "score-bams",
         "score-bigwig",
-            "report",
-            "annotate",
-            "consequential",
-            "validate-annotation-policy",
+        "report",
+        "annotate",
+        "consequential",
+        "validate-annotation-policy",
+        "shard-events",
+        "list-event-partitions",
+        "assemble-score-store",
         "pipeline",
     ],
 )
@@ -125,10 +128,17 @@ def test_top_level_is_the_workflow():
         "score-bigwig",
         "report",
         "annotate",
+        "annotation-report",
         "consequential",
         "validate-annotation-policy",
         "validate-store",
+        "shard-events",
+        "list-event-partitions",
+        "assemble-score-store",
         "explain-competition",
+        "index-transcript-models",
+        "build-splice-context",
+        "generate-candidates",
         # build/inspect infrastructure the workflow depends on
         "build-cache",
         "build-matrix-cache",
@@ -172,9 +182,7 @@ def test_process_bam_top_level_alias_is_explicitly_deprecated():
 )
 def test_batch_chrom_and_batch_rows_are_mutually_exclusive(name, required_args):
     runner = CliRunner()
-    result = runner.invoke(
-        cli, [name, *required_args, "--batch-rows", "2", "--batch-chrom"]
-    )
+    result = runner.invoke(cli, [name, *required_args, "--batch-rows", "2", "--batch-chrom"])
     assert result.exit_code != 0
     assert "mutually exclusive" in result.output
 

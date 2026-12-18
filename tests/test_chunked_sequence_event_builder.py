@@ -60,7 +60,5 @@ def test_overlap_is_recomputed_after_chunk_merge(tmp_path):
     assert overlap.select("overlap_start", "overlap_end", "same_frame").rows() == [
         (200, 300, False)
     ]
-    relationships = pl.read_parquet(
-        tmp_path / "candidate_relationships" / f"{chrom}.parquet"
-    )
+    relationships = pl.read_parquet(tmp_path / "candidate_relationships" / f"{chrom}.parquet")
     assert set(relationships["relation"].to_list()) == {"overlapping_other_frame"}

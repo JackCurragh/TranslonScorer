@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
+from typing import Any
 
 import polars as pl
 
+from .policy import AnnotationPolicy
 from .strategies import (
     StrategyResult,
     body_frame_dominance_strategy,
@@ -28,6 +32,7 @@ from .strategies import (
     policy_v1_strategy,
     winner_with_margin_strategy,
 )
+from .testing import evaluate_boundary_measurements
 
 
 @dataclass(frozen=True)
@@ -199,10 +204,94 @@ def run_strategy_tables(
     return StrategyRun(
         pl.concat(locus_rows, how="diagonal_relaxed") if locus_rows else empty_loci,
         pl.concat(candidate_rows, how="diagonal_relaxed") if candidate_rows else empty_candidates,
-        pl.concat(metric_rows, how="diagonal_relaxed").unique()
-        if metric_rows
-        else pl.DataFrame(),
+        pl.concat(metric_rows, how="diagonal_relaxed").unique() if metric_rows else pl.DataFrame(),
     )
+
+
+DERIVED_EVIDENCE_VERSION = "boundary_tests_v1"
+
+
+def policy_strategy_defaults(policy: AnnotationPolicy) -> dict[str, Any]:
+    """Extract optional CLI threshold defaults from a versioned policy bundle.
+
+    This is a minimal bridge for ``translonscorer annotate --policy-dir``: it
+    reads declared values from ``thresholds.yaml`` when present without
+    embedding biological defaults or redesigning the policy schema.
+    """
+    defaults: dict[str, Any] = {}
+    boundary = policy.thresholds.get("boundary")
+    if isinstance(boundary, dict) and boundary.get("min_init_rise") is not None:
+        defaults["density_threshold"] = float(boundary["min_init_rise"])
+    competition = policy.thresholds.get("competition")
+    if isinstance(competition, dict) and competition.get("start_margin_min") is not None:
+        defaults["margin"] = float(competition["start_margin_min"])
+    return defaults
+
+
+def cached_boundary_event_tests(
+    measurements: pl.DataFrame,
+    scores: pl.DataFrame | None,
+    *,
+    cache_dir: str | Path | None,
+    measurement_version: str,
+    group: str,
+    tier: str,
+    test_alpha: float,
+) -> tuple[pl.DataFrame, dict[str, Any]]:
+    """Compute or reuse event-level boundary statistical tests.
+
+    The cache key depends solely on measurement identity (``measurement_version``
+    and observed ``run_id`` values) and evidence-derivation parameters
+    (``DERIVED_EVIDENCE_VERSION``, ``group``, ``tier``, ``test_alpha``), keeping
+    measurement, evidence derivation, and annotation policy independently versioned.
+    """
+    run_ids: set[str] = set()
+    for frame in (scores, measurements):
+        if frame is not None and not frame.is_empty() and "run_id" in frame.columns:
+            run_ids.update(str(v) for v in frame["run_id"].drop_nulls().unique().to_list())
+    key_payload = {
+        "measurement_version": str(measurement_version),
+        "measurement_run_ids": sorted(run_ids),
+        "derivation_version": DERIVED_EVIDENCE_VERSION,
+        "group": str(group),
+        "tier": str(tier),
+        "test_alpha": float(test_alpha),
+    }
+    cache_key = hashlib.sha256(
+        json.dumps(key_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()[:16]
+    info: dict[str, Any] = {
+        **key_payload,
+        "cache_key": cache_key,
+        "cache_hit": False,
+        "cache_path": None,
+    }
+    if cache_dir is not None:
+        entry_dir = Path(cache_dir).resolve() / cache_key
+        parquet_path = entry_dir / "event_tests.parquet"
+        meta_path = entry_dir / "derivation_meta.json"
+        info["cache_path"] = str(parquet_path)
+        if parquet_path.is_file() and meta_path.is_file():
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                if (
+                    meta.get("cache_key") == cache_key
+                    and meta.get("derivation_version") == DERIVED_EVIDENCE_VERSION
+                ):
+                    info["cache_hit"] = True
+                    return pl.read_parquet(parquet_path), info
+            except Exception:
+                pass
+        event_tests = evaluate_boundary_measurements(
+            measurements, scores=scores, test_alpha=test_alpha
+        )
+        entry_dir.mkdir(parents=True, exist_ok=True)
+        event_tests.write_parquet(parquet_path)
+        meta_path.write_text(json.dumps(info, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        return event_tests, info
+
+    event_tests = evaluate_boundary_measurements(measurements, scores=scores, test_alpha=test_alpha)
+    return event_tests, info
 
 
 def write_strategy_run(
@@ -210,6 +299,7 @@ def write_strategy_run(
     out_dir: str | Path,
     *,
     event_tests: pl.DataFrame | None = None,
+    provenance: dict[str, Any] | None = None,
 ) -> None:
     """Write stable, narrow decision outputs for one annotation run."""
     destination = Path(out_dir)
@@ -220,3 +310,7 @@ def write_strategy_run(
         run.metrics.write_parquet(destination / "strategy_metrics.parquet")
     if event_tests is not None and not event_tests.is_empty():
         event_tests.write_parquet(destination / "event_tests.parquet")
+    if provenance is not None:
+        (destination / "annotation_provenance.json").write_text(
+            json.dumps(provenance, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )

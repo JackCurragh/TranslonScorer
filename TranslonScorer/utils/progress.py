@@ -149,7 +149,10 @@ class ProgressReporter:
         force: bool = False,
     ) -> None:
         now = self._clock()
-        if not force and now - self._last_progress.get(phase, float("-inf")) < self.heartbeat_seconds:
+        if (
+            not force
+            and now - self._last_progress.get(phase, float("-inf")) < self.heartbeat_seconds
+        ):
             return
         self._last_progress[phase] = now
         self._emit(

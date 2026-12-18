@@ -5,13 +5,13 @@ from __future__ import annotations
 import json
 import os
 from functools import wraps
-from typing import Optional, cast
+from typing import Optional
 
 import click
 import polars as pl
 
 from .utils.logging import log_info, setup_logging
-from .utils.progress import ProgressMode, ProgressReporter
+from .utils.progress import ProgressReporter
 
 
 def progress_options(func):
@@ -562,186 +562,6 @@ def run_strategy_cmd(
     click.echo(f"wrote annotation results to {out_dir}")
 
 
-@cli.command("build-cache")
-@click.option(
-    "--partition-dir",
-    "-p",
-    required=True,
-    help="Root of global_partitioned directory (contains per-prefix subdirs with BAMs and counts).",
-)
-@click.option(
-    "--out-dir",
-    "-o",
-    required=True,
-    help="Output root; alignments written to <out-dir>/alignments/, counts to <out-dir>/counts/.",
-)
-@click.option("--genome-id", default="GRCh38.p14", show_default=True, help="Genome assembly ID.")
-@click.option(
-    "--junction-set-id", default="GENCODE_v44", show_default=True, help="Junction set label."
-)
-@click.option(
-    "--source-data-version",
-    default="2026-06",
-    show_default=True,
-    help="Upstream read-data release version.",
-)
-@click.option(
-    "--aligner-cfg-hash", default="default", show_default=True, help="Aligner config fingerprint."
-)
-@click.option(
-    "--chroms",
-    multiple=True,
-    help="Chromosomes to build (repeat flag; default: all in BAM header).",
-)
-@click.option("--workers", default=4, show_default=True, help="Parallel chromosome workers.")
-@click.option(
-    "--samtools-threads",
-    default=2,
-    show_default=True,
-    help="Threads per samtools call (alignment build only).",
-)
-@click.option(
-    "--bam-glob",
-    default="unique_reads.*.bam",
-    show_default=True,
-    help="Glob (per partition subdir) for the canonical BAM. Must match exactly "
-    "one file per partition — e.g. 'unique_reads.*.filtered.bam' if both a "
-    "raw and a filtered BAM are present.",
-)
-@click.option(
-    "--skip-alignments",
-    is_flag=True,
-    default=False,
-    help="Skip the alignment build (use when <out-dir>/alignments/ already exists).",
-)
-@click.option(
-    "--skip-counts",
-    is_flag=True,
-    default=False,
-    help="Skip the count-table build.",
-)
-@progress_options
-def build_cache(
-    partition_dir,
-    out_dir,
-    genome_id,
-    junction_set_id,
-    source_data_version,
-    aligner_cfg_hash,
-    chroms,
-    workers,
-    samtools_threads,
-    bam_glob,
-    skip_alignments,
-    skip_counts,
-    progress,
-    progress_file,
-    heartbeat_seconds,
-):
-    """Build the durable evidence cache: the alignment table + raw 5′ count tables.
-
-    This is the one-time (per junction-set release) build that scans the partitioned BAMs
-    and produces the Parquet artefacts everything else reads from.
-
-    Example (full genome):
-
-      translonscorer build-cache \\
-        --partition-dir /data/global_partitioned \\
-        --out-dir /cache/GRCh38_v44 \\
-        --workers 8
-
-    Example (resume / subset):
-
-      translonscorer build-cache \\
-        --partition-dir /data/global_partitioned \\
-        --out-dir /cache/GRCh38_v44 \\
-        --skip-alignments \\
-        --chroms chr1 --chroms chr2 \\
-        --workers 4
-    """
-    import logging
-    from pathlib import Path
-
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-
-    from .alignments import build_alignments
-    from .alignments.provenance import VersionKey
-    from .counts import build_counts
-
-    key = VersionKey(
-        genome_id=genome_id,
-        aligner_cfg_hash=aligner_cfg_hash,
-        junction_set_id=junction_set_id,
-        source_data_version=source_data_version,
-        multimap_policy="unique_only",
-    )
-
-    partition_path = Path(partition_dir)
-    out_path = Path(out_dir)
-    alignment_path = out_path / "alignments"
-    count_path = out_path / "counts"
-    chrom_list = list(chroms) or None
-
-    try:
-        reporter = ProgressReporter(
-            cast(ProgressMode, progress),
-            progress_file=progress_file,
-            heartbeat_seconds=heartbeat_seconds,
-        )
-    except ValueError as exc:
-        raise click.BadParameter(str(exc), param_hint="--progress-file") from exc
-    with reporter:
-        if not skip_alignments:
-            reporter.phase_started("build_alignments")
-            logging.info("=== Building alignment table ===")
-            build_alignments(
-                partition_path,
-                alignment_path,
-                key,
-                chroms=chrom_list,
-                workers=workers,
-                samtools_threads=samtools_threads,
-                bam_glob=bam_glob,
-            )
-            reporter.counter(
-                "build_alignments",
-                "parquet_shards",
-                sum(1 for path in alignment_path.rglob("*.parquet")),
-                force=True,
-            )
-            reporter.phase_completed("build_alignments")
-        else:
-            reporter.phase_skipped("build_alignments", reason="--skip-alignments")
-            logging.info(
-                "Skipping alignments (--skip-alignments set); expecting shards in %s",
-                alignment_path,
-            )
-
-        if not skip_counts:
-            reporter.phase_started("build_counts")
-            logging.info("=== Building count tables ===")
-            build_counts(
-                alignment_path,
-                partition_path,
-                count_path,
-                key,
-                chroms=chrom_list,
-                workers=workers,
-            )
-            reporter.counter(
-                "build_counts",
-                "parquet_shards",
-                sum(1 for path in count_path.rglob("*.parquet")),
-                force=True,
-            )
-            reporter.phase_completed("build_counts")
-        else:
-            reporter.phase_skipped("build_counts", reason="--skip-counts")
-            logging.info("Skipping counts (--skip-counts set)")
-
-    logging.info("Cache build complete. alignments → %s  counts → %s", alignment_path, count_path)
-
-
 # ===========================================================================
 # Event-scoring workflows (functional-core/imperative-shell architecture).
 # These wrap TranslonScorer.workflows and supersede the ORF-composite commands.
@@ -1087,379 +907,6 @@ def extract_events_cmd(
     )
     for t, n in sorted(summary.get("by_type", {}).items()):
         log_info(f"  {t}: {n}")
-
-
-@cli.command("build-psite-index")
-@click.option("--matrix-dir", required=True, help="Matrix ROOT directory (global_partitioned).")
-@click.option(
-    "--cds-bigbed",
-    default=None,
-    help="ORF/CDS annotation BigBed (BED12) — restricts Phase 2 index to in-CDS reads.",
-)
-@click.option(
-    "--cds-gtf",
-    default=None,
-    help="GTF — used for Phase 2 CDS filtering (and Phase 1 calibration if "
-    "--calibration-gtf is not supplied).",
-)
-@click.option(
-    "--calibration-gtf",
-    default=None,
-    help="GTF used exclusively for Phase 1 offset calibration. "
-    "Use a canonical CDS annotation (e.g. GENCODE) when --cds-bigbed points to a "
-    "comprehensive ORF catalog — canonical CDS gives much stronger frame signal for "
-    "calibration than novel/non-canonical ORFs.",
-)
-@click.option("--out-dir", required=True, help="Output directory for the P-site index.")
-@click.option(
-    "--chrom",
-    default=None,
-    help="Restrict output index to one chromosome (for testing). "
-    "Phase 1 calibration always uses the full annotation.",
-)
-@click.option(
-    "--skip-calibration",
-    is_flag=True,
-    default=False,
-    help="Skip Phase 1 and use existing offsets.parquet in --out-dir.",
-)
-@click.option("--n-workers", type=int, default=None, help="Worker processes (default: all cores).")
-@progress_options
-def build_psite_index_cmd(
-    matrix_dir,
-    cds_bigbed,
-    cds_gtf,
-    calibration_gtf,
-    out_dir,
-    chrom,
-    skip_calibration,
-    n_workers,
-    progress,
-    progress_file,
-    heartbeat_seconds,
-):
-    """Build a P-site index from the cohort matrix (one-time, fast subsequent queries).
-
-    Two-phase process:
-
-    \b
-    Phase 1 — calibrate (minutes):
-      Runs build_matrix_rollup → calibrate_offsets → rollup_to_periodicity.
-      Uses --calibration-gtf if provided, otherwise --cds-gtf / --cds-bigbed.
-      Canonical CDS (GENCODE GTF) gives much stronger periodicity signal than
-      a comprehensive ORF catalog for calibration.
-      Writes out-dir/offsets.parquet and out-dir/qc_per_sample.parquet.
-
-    \b
-    Phase 2 — build index (hours):
-      Scans all partition BAMs, bakes calibrated P-site offsets in at build time.
-      Uses --cds-bigbed / --cds-gtf to restrict the index to in-CDS reads.
-      Writes chrom-partitioned Parquet sorted by p_site.
-      All subsequent scoring queries are O(log N) range scans — no BAM rescans.
-
-    Typical usage for a comprehensive ORF catalog:
-
-    \b
-      build-psite-index \\
-        --cds-bigbed transcod.bigBed \\
-        --calibration-gtf gencode.v45.gtf \\
-        --out-dir psite_index/
-
-    Use --chrom chr22 to test Phase 2 on one chromosome.
-    Use --skip-calibration to re-run Phase 2 after editing the annotation.
-    """
-    setup_logging()
-    from pathlib import Path as _Path
-
-    from .io.annotation import build_cds_blocks, build_cds_blocks_from_bigbed
-    from .matrix.psite_index import build_psite_index, calibrate_cohort
-
-    # Phase 2 annotation (what to index)
-    if cds_bigbed:
-        log_info(f"loading index CDS blocks from BigBed: {cds_bigbed}")
-        cds_df = build_cds_blocks_from_bigbed(cds_bigbed)
-    elif cds_gtf:
-        log_info(f"loading index CDS blocks from GTF: {cds_gtf}")
-        cds_df = build_cds_blocks(cds_gtf)
-    else:
-        raise click.UsageError("Provide --cds-bigbed or --cds-gtf for CDS annotation.")
-
-    # Phase 1 annotation (what to calibrate against) — separate from Phase 2
-    if calibration_gtf:
-        log_info(f"loading calibration CDS from GTF: {calibration_gtf}")
-        cal_cds_df = build_cds_blocks(calibration_gtf)
-    else:
-        cal_cds_df = cds_df  # fall back to same annotation
-
-    out_path = _Path(out_dir)
-    out_path.mkdir(parents=True, exist_ok=True)
-
-    try:
-        reporter = ProgressReporter(
-            progress,
-            progress_file=progress_file,
-            heartbeat_seconds=heartbeat_seconds,
-        )
-    except ValueError as exc:
-        raise click.BadParameter(str(exc), param_hint="--progress-file") from exc
-    with reporter:
-        offsets_df = None
-        if not skip_calibration:
-            # Phase 1: calibrate using the FULL annotation (not chrom-filtered)
-            # so all samples get calibrated offsets even for a chrom-restricted build.
-            reporter.phase_started("calibrate_offsets")
-            offsets_df, qc_df = calibrate_cohort(matrix_dir, cal_cds_df, n_workers=n_workers)
-            offsets_df.write_parquet(out_path / "offsets.parquet")
-            qc_df.write_parquet(out_path / "qc_per_sample.parquet")
-            log_info(
-                f"Phase 1 complete: {offsets_df.height} (sample, length) offsets, "
-                f"{qc_df.height} samples QC'd → {out_path}"
-            )
-            reporter.counter("calibrate_offsets", "offsets", offsets_df.height, force=True)
-            reporter.counter("calibrate_offsets", "samples_qc", qc_df.height, force=True)
-            reporter.phase_completed("calibrate_offsets")
-        else:
-            reporter.phase_skipped("calibrate_offsets", reason="--skip-calibration")
-
-        # Phase 2: build index with baked offsets
-        reporter.phase_started("build_coverage_index")
-        build_psite_index(
-            matrix_dir,
-            cds_df,
-            out_dir,
-            offsets_df=offsets_df,
-            n_workers=n_workers,
-            chrom=chrom,
-        )
-        reporter.counter(
-            "build_coverage_index",
-            "index_files",
-            sum(1 for path in out_path.rglob("*.parquet")),
-            force=True,
-        )
-        reporter.phase_completed("build_coverage_index")
-
-
-@cli.command("build-matrix-cache")
-@click.option("--matrix-dir", required=True, help="Matrix ROOT directory (all partitions).")
-@click.option("--n-workers", type=int, default=None, help="Worker processes (default: all cores).")
-@progress_options
-def build_matrix_cache_cmd(matrix_dir, n_workers, progress, progress_file, heartbeat_seconds):
-    """Pre-build the per-partition (read_id, total_count) cache (one-time).
-
-    After this, aggregate score-matrix reads compact per-read totals instead of
-    the full per-sample count matrix — independent of cohort size. Set
-    TS_MATRIX_CACHE_DIR for a read-only matrix.
-    """
-    setup_logging()
-    from .matrix.rollup import build_read_totals_cache
-
-    try:
-        reporter = ProgressReporter(
-            progress,
-            progress_file=progress_file,
-            heartbeat_seconds=heartbeat_seconds,
-        )
-    except ValueError as exc:
-        raise click.BadParameter(str(exc), param_hint="--progress-file") from exc
-    with reporter:
-        reporter.phase_started("build_matrix_cache")
-        summary = build_read_totals_cache(matrix_dir, n_workers=n_workers)
-        for name in ("partitions", "built", "already_cached", "empty"):
-            if name in summary:
-                reporter.counter("build_matrix_cache", name, int(summary[name]), force=True)
-        reporter.phase_completed("build_matrix_cache")
-    log_info(
-        f"cache: {summary['built']} built, {summary['already_cached']} existing, "
-        f"{summary['empty']} empty ({summary['partitions']} partitions)"
-    )
-
-
-@cli.command("score-matrix")
-@click.option("--events-dir", required=True, help="Events directory produced by extract-events.")
-@click.option(
-    "--matrix-dir",
-    help="Matrix ROOT directory; ALL partitions under it are scanned together "
-    "(the matrix is sharded by read sequence and must always be used in full).",
-)
-@click.option(
-    "--partitions",
-    multiple=True,
-    help="Explicit partition directories (advanced; normally use --matrix-dir). "
-    "If used you must pass every partition — a subset gives sequence-biased coverage.",
-)
-@click.option("--store-dir", required=True, help="Output fact_event_score store directory.")
-@click.option(
-    "--data-version", required=True, help="Data version label for the append-only score partition."
-)
-@click.option("--annotation-version", default="", help="Annotation version stamped into the store.")
-@click.option(
-    "--sample",
-    "sample_names",
-    multiple=True,
-    help="Restrict to these sample name(s) (default: all).",
-)
-@click.option(
-    "--n-workers", type=int, default=None, help="Worker processes for partition scanning."
-)
-@click.option(
-    "--psite-index",
-    "psite_index_dir",
-    required=True,
-    help=(
-        "Directory produced by build-psite-index. Coverage is read from it as "
-        "per-(sample, length) offset-corrected genomic positions — the only "
-        "matrix coverage strategy, because a flat offset across read lengths "
-        "collapses elong_in_frame to the ~0.33 random floor. (sample, length) "
-        "pairs listed in usable_sample_lengths.parquet (if present in the index "
-        "dir) are honoured."
-    ),
-)
-@click.option(
-    "--context-gtf",
-    "context_gtf",
-    default=None,
-    help=(
-        "GTF annotation providing full transcript exon models.  When given, init/term "
-        "leader/UTR flanks near a splice site are projected across the intron instead "
-        "of read as raw flanking genomic bases (which otherwise spuriously biases "
-        "init_rise/term_drop). Same GTF as extract-events' --context-gtf."
-    ),
-)
-@click.option(
-    "--mappability-bigwig",
-    "mappability_bigwig",
-    default=None,
-    help=(
-        "Precomputed mappability track (Umap/GEM-mappability style bigwig, values "
-        "~0..1). Annotates every scored event with a diagnostic map_track_mean/"
-        "map_track_low, surfaced in the report — never affects eligibility/call."
-    ),
-)
-@click.option(
-    "--calibration-gtf",
-    "calibration_gtf",
-    default=None,
-    help=(
-        "Annotated GTF used ONLY to check the input's frame registration before "
-        "scoring (its CDS are calibration input, never scoring context). Without it "
-        "the check uses the longest candidate elongation events."
-    ),
-)
-@click.option(
-    "--registration",
-    type=click.Choice(["enforce", "warn", "skip"]),
-    default="enforce",
-    show_default=True,
-    help=(
-        "Frame-registration pre-flight: 'enforce' stops when the coverage is periodic "
-        "in the wrong frame (e.g. a 1-nt P-site slip); 'warn' records it and scores "
-        "anyway; 'skip' does not check. The result is stored as provenance."
-    ),
-)
-@click.option(
-    "--cluster-profiles",
-    is_flag=True,
-    default=False,
-    help=(
-        "Also score every locus on per-cluster profiles: runs are clustered on "
-        "depth-normalised profiles and each cluster is scored on its members' RAW "
-        "summed coverage (tier 'cluster'); the report counts, per aspect, how many "
-        "clusters support it. Needs a multi-sample source."
-    ),
-)
-@click.option(
-    "--batch-rows",
-    type=click.IntRange(min=1),
-    default=None,
-    help="Bounded event rows per chromosome batch for streaming matrix scoring.",
-)
-@click.option(
-    "--batch-chrom",
-    is_flag=True,
-    default=False,
-    help="Process each event partition/chromosome as one scoring batch (mutually exclusive with --batch-rows).",
-)
-@progress_options
-def score_matrix_cmd(
-    events_dir,
-    matrix_dir,
-    partitions,
-    store_dir,
-    data_version,
-    annotation_version,
-    sample_names,
-    n_workers,
-    psite_index_dir,
-    context_gtf,
-    mappability_bigwig,
-    calibration_gtf,
-    registration,
-    cluster_profiles,
-    batch_rows,
-    batch_chrom,
-    progress,
-    progress_file,
-    heartbeat_seconds,
-):
-    """Score extracted events against the sparse annotation-scale matrix.
-
-    The matrix is sharded by read sequence; point --matrix-dir at the root and
-    all partitions are scanned together (there is no valid single-partition use).
-
-    Coverage always comes from --psite-index (build it with build-psite-index),
-    giving per-(sample, length) offset-corrected positions and scoring every
-    event type through the same pipeline as score-bams / score-bigwig.
-    """
-    setup_logging()
-    from .io.matrix import discover_partitions
-    from .workflows import score_matrix_workflow
-
-    batch_rows = _effective_batch_rows(batch_rows, batch_chrom)
-
-    if bool(matrix_dir) == bool(partitions):
-        raise click.BadParameter(
-            "provide exactly one of --matrix-dir (recommended) or --partitions"
-        )
-    part_dirs = (
-        [str(p) for p in discover_partitions(matrix_dir)] if matrix_dir else list(partitions)
-    )
-    log_info(f"Scoring against {len(part_dirs)} matrix partitions")
-    log_info(f"Reading offset-corrected coverage from P-site index {psite_index_dir}")
-
-    try:
-        reporter = ProgressReporter(
-            progress,
-            progress_file=progress_file,
-            heartbeat_seconds=heartbeat_seconds,
-        )
-    except ValueError as exc:
-        raise click.BadParameter(str(exc), param_hint="--progress-file") from exc
-    with reporter:
-        reporter.phase_started("validate_inputs")
-        reporter.phase_completed("validate_inputs")
-        reporter.phase_started("score_evidence")
-        written = score_matrix_workflow(
-            events_dir,
-            part_dirs,
-            store_dir,
-            data_version=data_version,
-            annotation_version=annotation_version,
-            psite_index_dir=psite_index_dir,
-            sample_names=list(sample_names) or None,
-            n_workers=n_workers,
-            context_gtf=context_gtf,
-            mappability_bigwig=mappability_bigwig,
-            calibration_gtf=calibration_gtf,
-            registration=registration,
-            cluster_profiles=cluster_profiles,
-            progress_callback=_progress_callback(reporter),
-            batch_rows=batch_rows,
-        )
-        reporter.phase_completed("score_evidence")
-        reporter.phase_started("write_outputs")
-        reporter.phase_completed("write_outputs")
-    log_info(f"Scores written: {written or '(no events scored)'}")
 
 
 @cli.command("score-bams")
@@ -2131,10 +1578,6 @@ def consequential_cmd(
     "--stop-codons", default="TAA,TAG,TGA", show_default=True, help="Stop codons for --fasta."
 )
 @click.option(
-    "--matrix-dir",
-    help="Sparse-matrix ROOT directory → matrix mode (ALL partitions scanned together).",
-)
-@click.option(
     "--bam", "bams", multiple=True, help="Genome/transcriptome BAM (repeatable) → BAM mode."
 )
 @click.option(
@@ -2264,17 +1707,6 @@ def consequential_cmd(
     ),
 )
 @click.option(
-    "--psite-index",
-    "psite_index_dir",
-    default=None,
-    help=(
-        "Directory produced by build-psite-index. REQUIRED in matrix mode "
-        "(--matrix-dir): supplies the per-(sample, length) offset-corrected "
-        "genomic coverage. Not used in BAM mode, which calibrates its own "
-        "offsets (see --offset-method)."
-    ),
-)
-@click.option(
     "--calibration-gtf",
     "calibration_gtf",
     default=None,
@@ -2330,7 +1762,6 @@ def pipeline_cmd(
     feature_set_dir,
     start_codons,
     stop_codons,
-    matrix_dir,
     bams,
     bigwigs,
     forward_bigwigs,
@@ -2351,7 +1782,6 @@ def pipeline_cmd(
     context_gtf,
     context_flank,
     mappability_bigwig,
-    psite_index_dir,
     calibration_gtf,
     registration,
     cluster_profiles,
@@ -2364,17 +1794,10 @@ def pipeline_cmd(
     """One-shot event-scoring run: extract-events → score → report.
 
     Feature source (exactly one): --gtf / --bed12 / --bigbed / --fasta / --sqlite / --feature-set.
-    Coverage source (exactly one): --matrix-dir (whole sharded matrix), --bam
-    (1-20 BAMs), or bigwigs (--bigwig, or --forward-bigwig/--reverse-bigwig
-    pairs). Equivalent to running extract-events, score-matrix/score-bams/
-    score-bigwig and report in sequence, into one output directory.
-
-    Bigwig is the simplest source — no offsets to calibrate, no index to build —
-    and the most lossy: no P/A-site distinction and NO junction scoring, so
-    junction events come back INSUFFICIENT (unassessable, not unsupported).
+    Coverage source (exactly one): --bam (1-20 BAMs) or bigwigs (--bigwig, or
+    --forward-bigwig/--reverse-bigwig pairs).
     """
     setup_logging()
-    from .io.matrix import discover_partitions
     from .model import ConsequentialityPolicy, OffsetParams
     from .workflows import pipeline_workflow
 
@@ -2397,10 +1820,10 @@ def pipeline_cmd(
         if stranded
         else list(bigwigs)
     )
-    if sum(bool(x) for x in (matrix_dir, bams, bigwig_arg)) != 1:
+    if sum(bool(x) for x in (bams, bigwig_arg)) != 1:
         raise click.BadParameter(
-            "provide exactly one coverage source: --matrix-dir (matrix mode), --bam "
-            "(BAM mode), or --bigwig / --forward-bigwig+--reverse-bigwig (bigwig mode)"
+            "provide exactly one coverage source: --bam (BAM mode) or "
+            "--bigwig / --forward-bigwig+--reverse-bigwig (bigwig mode)"
         )
     n_src = sum(
         bool(x)
@@ -2410,13 +1833,6 @@ def pipeline_cmd(
         raise click.BadParameter(
             "provide exactly one feature source: --gtf | --bed12 | --bigbed | --fasta | --sqlite | --feature-set"
         )
-    partition_dirs = [str(p) for p in discover_partitions(matrix_dir)] if matrix_dir else None
-    if partition_dirs:
-        if not psite_index_dir:
-            raise click.BadParameter(
-                "matrix mode requires --psite-index (build it with build-psite-index)"
-            )
-        log_info(f"Scoring against {len(partition_dirs)} matrix partitions")
     exon_df = None
     if transcriptome:
         if not annotation:
@@ -2440,7 +1856,6 @@ def pipeline_cmd(
         reporter.phase_started("pipeline")
         paths = pipeline_workflow(
             out_dir,
-            partition_dirs=partition_dirs,
             bams=list(bams) or None,
             bigwigs=bigwig_arg or None,
             stranded=stranded,
@@ -2464,7 +1879,6 @@ def pipeline_cmd(
             cluster_profiles=cluster_profiles,
             batch_rows=batch_rows,
             progress_callback=_progress_callback(reporter),
-            psite_index_dir=psite_index_dir,
             # feature source forwarded to extract-events
             sqlite_path=sqlite_path or None,
             gtf_path=gtf_path or None,

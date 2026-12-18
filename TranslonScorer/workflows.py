@@ -601,7 +601,7 @@ def _run_manifest(
 ) -> Tuple[str, dict]:
     """(run_id, manifest) for one scoring run — see alignments.provenance.ScoreRunKey."""
     from TranslonScorer import __version__
-    from TranslonScorer.alignments.provenance import ScoreRunKey, fingerprint_payload
+    from TranslonScorer.utils.provenance import ScoreRunKey, fingerprint_payload
 
     describe = getattr(provider, "describe", None)
     coverage = describe() if callable(describe) else {"provider": type(provider).__name__}
@@ -760,8 +760,8 @@ def _score_cluster_groups(
 ) -> List[pl.DataFrame]:
     """Score one chromosome's events on every accepted cluster's raw profile
     (docs/evidence_architecture.md §25), tier "cluster", one group per cluster."""
-    from TranslonScorer.alignments.provenance import fingerprint_payload
     from TranslonScorer.coverage.profile_groups import cluster_locus, group_id, loci_for_events
+    from TranslonScorer.utils.provenance import fingerprint_payload
 
     try:
         per_sample = provider.coverage(regions, site=site, by_sample=True)
@@ -862,8 +862,8 @@ def _initiation_cluster_rows(
     """``site_peak`` rows for one chromosome's starts on each accepted cluster of
     an initiation assay's runs (clustered on that assay's own profiles, scored
     on the raw sum of each cluster's members; docs/evidence_architecture.md §25)."""
-    from TranslonScorer.alignments.provenance import fingerprint_payload
     from TranslonScorer.coverage.profile_groups import cluster_locus, group_id, loci_for_events
+    from TranslonScorer.utils.provenance import fingerprint_payload
 
     try:
         per_sample = provider.coverage(regions, site=site, by_sample=True)
@@ -1218,151 +1218,6 @@ def _score_events_over_provider(
 
         return pl.DataFrame(schema=_RECORD_SCHEMA)
     return pl.concat(parts)
-
-
-# ---------------------------------------------------------------------------
-# score-matrix
-# ---------------------------------------------------------------------------
-
-
-def score_matrix_workflow(
-    events_dir: str,
-    partition_dirs,
-    store_dir: str,
-    *,
-    data_version: str,
-    psite_index_dir: str,
-    sample_names: Optional[List[str]] = None,
-    n_workers: Optional[int] = None,
-    group: str = "aggregate",
-    tier: str = "aggregate",
-    annotation_version: str = "",
-    params: MeasurementParams = DEFAULT_PARAMS,
-    context_gtf: Optional[str] = None,
-    mappability_bigwig: Optional[str] = None,
-    calibration_gtf: Optional[str] = None,
-    registration: str = "enforce",
-    cluster_profiles: bool = False,
-    progress_callback: Optional[Callable[[int, int], None]] = None,
-    streaming: bool = True,
-    batch_rows: Optional[int] = None,
-) -> str:
-    """Score events against the sparse annotation-scale matrix; persist results.
-
-    Elongation contention (``competitor_share``/attribution) runs
-    automatically when ``events_dir`` has an ``event_overlap`` table on disk
-    (written by ``extract_events_workflow``) — see
-    ``_overlaps_df_for_scoring``. No opt-in needed; a run with no
-    overlapping candidates on disk behaves exactly as before.
-
-    ``psite_index_dir`` (a directory produced by ``build-psite-index``) is
-    required: coverage is read as per-(sample, length) offset-corrected genomic
-    positions. A single flat offset across all read lengths smears the P-site
-    across frames and collapses ``elong_in_frame`` to the ~0.33 random floor,
-    so there is no flat-offset mode — the index is the only matrix coverage
-    strategy. See MatrixProvider and psite_index.query_genomic_coverage.
-
-    ``context_gtf``, if given, provides the host-transcript exon models used to
-    project init/term leader/UTR flanks across nearby introns (see
-    _score_events_over_provider). Same GTF you'd pass to extract-events'
-    ``context_gtf`` for context junction events.
-
-    ``mappability_bigwig``, if given, is a precomputed mappability track
-    (Umap/GEM-mappability style) used to annotate every scored event with a
-    diagnostic map_track_mean — see _map_track_for_chrom.
-
-    Returns the written store path(s) (semicolon-joined), as ``persist_scores``.
-    """
-    from TranslonScorer.coverage.bigwig import BigwigSetProvider
-    from TranslonScorer.matrix.provider import MatrixProvider
-
-    site = "P"  # the index places P-sites; each aspect derives its own site
-    if batch_rows is not None and batch_rows <= 0:
-        raise ValueError("batch_rows must be a positive integer")
-    use_streaming = streaming and any((Path(events_dir) / "events").glob("*.parquet"))
-    if use_streaming:
-        event_set, n_events, _n_junctions, reference_blocks = _event_store_stream_metadata(
-            events_dir
-        )
-        events = None
-    else:
-        event_set = None
-        n_events = None
-        reference_blocks = None
-        events = read_events(events_dir)
-    overlaps_df = _overlaps_df_for_scoring(events_dir, events) if events is not None else None
-    competition_status = _competition_status(events_dir)
-    provider = MatrixProvider(
-        partition_dirs,
-        psite_index_dir=psite_index_dir,
-        sample_names=sample_names,
-        n_workers=n_workers,
-    )
-    splice_context = build_splice_context(context_gtf) if context_gtf else None
-    map_provider = BigwigSetProvider([mappability_bigwig]) if mappability_bigwig else None
-    group_sink: List[dict] = []
-    measurement_sink: List[dict] = []
-    _preflight_registration(
-        provider,
-        events if events is not None else pl.DataFrame(),
-        site=site,
-        calibration_gtf=calibration_gtf,
-        mode=registration,
-        store_dir=store_dir,
-        data_version=data_version,
-        reference_blocks=reference_blocks if use_streaming and not calibration_gtf else None,
-    )
-    if use_streaming:
-        assert event_set is not None and n_events is not None
-        return _score_event_store_streaming(
-            events_dir,
-            provider,
-            store_dir,
-            event_set=event_set,
-            n_events=n_events,
-            site=site,
-            group=group,
-            tier=tier,
-            params=params,
-            annotation_version=annotation_version,
-            data_version=data_version,
-            context_gtf=context_gtf,
-            map_provider=map_provider,
-            cluster_profiles=cluster_profiles,
-            batch_rows=batch_rows,
-            progress_callback=progress_callback,
-            competition_status=competition_status,
-        )
-    assert events is not None
-    scored = _score_events_over_provider(
-        events,
-        provider,
-        site=site,
-        group=group,
-        tier=tier,
-        params=params,
-        splice_context=splice_context,
-        map_provider=map_provider,
-        overlaps_df=overlaps_df,
-        cluster_profiles=cluster_profiles,
-        feature_event=read_feature_event(events_dir) if cluster_profiles else None,
-        group_sink=group_sink,
-        measurement_sink=measurement_sink,
-        progress_callback=progress_callback,
-    )
-    persist_profile_groups(store_dir, data_version=data_version, groups=group_sink)
-    return _persist_with_provenance(
-        scored,
-        provider,
-        events,
-        measurements=measurement_sink,
-        store_dir=store_dir,
-        site=site,
-        params=params,
-        annotation_version=annotation_version,
-        data_version=data_version,
-        competition_status=competition_status,
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -2520,7 +2375,6 @@ def report_workflow(
 def pipeline_workflow(
     out_dir: str,
     *,
-    partition_dirs: Optional[Sequence[Union[str, Path]]] = None,
     bams: Optional[Sequence[Union[str, Path]]] = None,
     bigwigs: Optional[Sequence[Union[str, Path, dict]]] = None,
     stranded: bool = False,
@@ -2539,7 +2393,6 @@ def pipeline_workflow(
     context_gtf: Optional[str] = None,
     context_flank: int = 200,
     mappability_bigwig: Optional[str] = None,
-    psite_index_dir: Optional[str] = None,
     calibration_gtf: Optional[str] = None,
     registration: str = "enforce",
     cluster_profiles: bool = False,
@@ -2550,34 +2403,14 @@ def pipeline_workflow(
 ) -> Dict[str, str]:
     """Run the whole event-scoring path in one call.
 
-    extract-events → score (matrix, BAMs *or* bigwigs) → report. Writes
+    extract-events → score (BAMs *or* bigwigs) → report. Writes
     ``out_dir/{events,scores}`` and ``out_dir/report.parquet``; returns the
-    paths produced. Exactly one of ``partition_dirs`` (matrix), ``bams`` or
-    ``bigwigs`` is the coverage source; ``source_kwargs`` selects the feature
-    source for extract-events (sqlite_path | gtf_path | bed12_path |
-    bigbed_path | fasta_path).
-
-    bigwigs: the simplest coverage source — per-base depth, no offsets to
-    calibrate and no index to build. It is also the most lossy: one site per
-    track (``track_site``) and **no junction scoring at all** (see
-    ``score_bigwigs_workflow``), so junction events come back untestable.
-    Pass ``stranded=True`` with ``{'forward': path, 'reverse': path}`` entries
-    — Ribo-seq is stranded and an unstranded bigwig mixes +/- signal.
-
-    psite_index_dir: directory from ``build-psite-index``; required in matrix
-    mode, where it supplies the per-(sample, length) offset-corrected genomic
-    coverage (see score_matrix_workflow, MatrixProvider).
-
-    context_gtf: host-transcript exon models, forwarded to BOTH extract-events
-    (adds context junction events near ORF boundaries) and scoring (projects
-    init/term leader/UTR flanks across nearby introns). Previously this was
-    only reachable via the standalone extract-events command — pipeline had
-    no way to supply it at all.
+    paths produced. Exactly one of ``bams`` or ``bigwigs`` is the coverage
+    source; ``source_kwargs`` selects the feature source for extract-events
+    (sqlite_path | gtf_path | bed12_path | bigbed_path | fasta_path).
     """
-    if sum(bool(x) for x in (partition_dirs, bams, bigwigs)) != 1:
-        raise ValueError(
-            "provide exactly one coverage source: partition_dirs (matrix), bams, or bigwigs"
-        )
+    if sum(bool(x) for x in (bams, bigwigs)) != 1:
+        raise ValueError("provide exactly one coverage source: bams or bigwigs")
 
     out = Path(out_dir)
     events_dir = str(out / "events")
@@ -2592,29 +2425,7 @@ def pipeline_workflow(
         context_flank=context_flank,
         **source_kwargs,
     )
-    if partition_dirs:
-        if not psite_index_dir:
-            raise ValueError(
-                "matrix mode requires psite_index_dir (build it with "
-                "`translonscorer build-psite-index`)"
-            )
-        score_matrix_workflow(
-            events_dir,
-            list(partition_dirs),
-            store_dir,
-            data_version=data_version,
-            sample_names=sample_names,
-            annotation_version=annotation_version,
-            context_gtf=context_gtf,
-            mappability_bigwig=mappability_bigwig,
-            psite_index_dir=psite_index_dir,
-            calibration_gtf=calibration_gtf,
-            registration=registration,
-            cluster_profiles=cluster_profiles,
-            batch_rows=batch_rows,
-            progress_callback=progress_callback,
-        )
-    elif bigwigs:
+    if bigwigs:
         score_bigwigs_workflow(
             events_dir,
             list(bigwigs),

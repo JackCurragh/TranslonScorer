@@ -168,16 +168,6 @@ def test_length_qc_reasons():
     assert rows[30]["kept"] and rows[30]["reason"] == "not_judged_too_few_reads"  # no reads
 
 
-def test_matrix_index_drops_reads_without_a_calibrated_offset():
-    from TranslonScorer.matrix.psite_index import _calibrated_offsets
-
-    offsets, keep = _calibrated_offsets(
-        np.array([0, 0, 1]), np.array([29, 33, 29]), {(0, 29): 12, (1, 29): 13}
-    )
-    assert keep.tolist() == [True, False, True]
-    assert offsets.tolist() == [12, 13]
-
-
 # ---------------------------------------------------------------------------
 # The codon register: tested per length, borrowed from neighbours when thin
 # ---------------------------------------------------------------------------

@@ -319,7 +319,7 @@ def validate_store(
         if missing:
             errors.append(f"score shard {path} is missing columns: {', '.join(missing)}")
             continue
-        read_cols = [
+        score_read_cols: list[str] = [
             c
             for c in (
                 "event_id",
@@ -333,7 +333,7 @@ def validate_store(
             if c in schema
         ]
         try:
-            frame = pl.read_parquet(path, columns=read_cols)
+            frame = pl.read_parquet(path, columns=score_read_cols)
         except Exception as exc:  # pragma: no cover - backend-specific error text
             errors.append(f"cannot read score shard {path}: {exc}")
             continue
@@ -412,7 +412,7 @@ def validate_store(
         if missing:
             errors.append(f"measurement shard {path} is missing columns: {', '.join(missing)}")
             continue
-        read_cols = [
+        measurement_read_cols: list[str] = [
             c
             for c in (
                 "event_id",
@@ -427,7 +427,7 @@ def validate_store(
             if c in schema
         ]
         try:
-            frame = pl.read_parquet(path, columns=read_cols)
+            frame = pl.read_parquet(path, columns=measurement_read_cols)
         except Exception as exc:  # pragma: no cover - backend-specific error text
             errors.append(f"cannot read measurement shard {path}: {exc}")
             continue

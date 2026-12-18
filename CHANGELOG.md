@@ -6,8 +6,306 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-18
+
+### Streaming scoring, chromosome sharding, sequence candidates, and performance
+
+**Added**
+
+- **Sequence-derived candidate & chunked event stores (`TranslonScorer/candidates/`):**
+  `index-transcript-models`, `build-splice-context`, `generate-candidates`, and
+  `extract-events --candidates-dir` (plus `--splice-context-json`) enumerate
+  profile-independent complete start-to-stop transcript ORFs from a GTF and
+  indexed genome FASTA, write partitioned Parquet candidate tables (with
+  optional BED12 export and reference-CDS membership metadata), and build
+  chromosome-complete event, overlap (`_contention`), and relationship stores
+  without materialising genome-scale BED12 files in memory.
+- **Chromosome sharding & store assembly (`TranslonScorer/shards.py`):**
+  `list-event-partitions`, `shard-events` (symlink-only partition views), and
+  `assemble-score-store` (streaming SHA-256 provenance + `validate-store` gate),
+  alongside DSL2 orchestration modules under `nextflow/`.
+- **Streaming & resumable event scoring:** `--batch-rows`, `--batch-chrom`,
+  `--resume` checkpointing, and structured progress reporting
+  (`--progress`, `--progress-file`).
+- **Experimental annotation layer (`TranslonScorer/annotation/`, `translonscorer annotate`):**
+  versioned policy bundle loading (`--policy-dir`), event-level derived
+  boundary-test caching (`--derived-cache-dir`) with independent measurement /
+  derivation / policy versioning, and exploratory benchmark strategies (marked
+  experimental in `docs/RELEASE.md`).
+
+**Fixed**
+
+- Cross-batch overlap resolution: `_overlaps_for_event_batch` now resolves
+  competitor phases against the full chromosome partition rather than only the
+  active batch, establishing measurement-level invariance across `--batch-rows`
+  sizes and chromosome sharding.
+- Cross-batch splice-context coverage fetching: `_event_coverage_regions`
+  extends coverage windows across introns longer than the default flank pad
+  when `--context-gtf` is supplied.
+- Batch-dependent measurement schema drift: `persist_measurements` buckets rows
+  by `feature_family` so family schemas stay identical regardless of batching.
+- Minus-strand coordinates, HMM zero-codon bridging, and BAM alignment
+  deduplication across overlapping fetch windows.
+- Pinned `requires-python = ">=3.11,<3.13"` in `pyproject.toml` (avoiding
+  Python 3.13 C-ABI incompatibility with `pysam==0.22.1` / `numpy<2`) and added
+  `PyYAML>=6.0,<7` to `requirements.txt`.
+
+**Performance**
+
+- Bounded-memory columnar `validate_store` (replacing Python `set[tuple]`
+  accumulators; ~14–17× faster on representative chromosome partitions).
+- Streaming 1 MiB chunked SHA-256 hashing and file comparison in `shards.py`.
+- Zero-coverage fast paths and single-pass vector/fragment extraction in
+  `score_elongation_batch`, plus vectorised gap-run calculations.
+- Single-pass max-flank projection and shared coverage sampling across
+  `_step_score`, `site_peak_rows`, and termination `dropoff` (with all
+  statistical tests and measurement definitions preserved identically).
+- Sparse `bw.intervals` reads, cached contig headers, and removal of redundant
+  `group_by().sort()` passes in `BigwigSetProvider` / `_score_events_over_provider`.
+
+### Trusted inputs and explicit missing evidence
+
+No scoring metric changes: what changes is which inputs are trusted (P-site
+offsets, frame registration, chromosome names, junction reads) and what the
+output says when something could not be measured. Part of the move to an
+evidence record described in docs/evidence_architecture.md.
+
+**Breaking behaviour changes**
+
+- `score-bams` and `pipeline` default to `--offset-method metagene` (was
+  `global`, a flat offset for every read length). Offsets come from reads
+  around the annotated start codons of the new `--calibration-gtf`, or,
+  without it, from frame consistency over the longest candidate blocks. The
+  candidate starts under test are no longer used as calibration truth.
+- Read lengths are QC'd per BAM: a length whose reads land out of frame over
+  the reference blocks is dropped. A read of a length with no calibrated
+  offset is skipped instead of being given the global offset; metagene on
+  transcriptome BAMs is an error asking for explicit offsets.
+  `build-psite-index` drops uncalibrated (sample, length) pairs instead of
+  indexing them at a flat default of 15, and fails when none remain.
+- Scoring commands run a frame-registration pre-flight before scoring
+  (`--registration {enforce,warn,skip}`, default `enforce`): coverage that is
+  clearly periodic in the wrong frame stops the run.
+- Every event gets a score row. Events on a chromosome the coverage source
+  lacks, and junction events from a source that cannot measure junctions, are
+  recorded with the new `unavailable_reason` column instead of being dropped
+  or silently scored as zero; an empty coverage result is scored (zero reads)
+  instead of skipping the chromosome.
+- Coverage-provider read failures raise `ProviderReadError` naming the file
+  instead of being swallowed per file.
+- BAM junction evidence follows the provider's multimapper policy (unique by
+  default) and counts only sense-strand, non-supplementary reads, as coverage
+  already did. On the GAPDH cohort BAM this lowers confident spanning reads
+  from 2,342 to 352 (GAPDH's processed pseudogenes make most of its reads
+  multimappers). The matrix path no longer counts secondary, supplementary
+  or antisense reads.
+
+**Added**
+
+- `coverage/registration.py`: per-strand frame-registration check against
+  annotated CDS or the longest candidate blocks; result stored as
+  `<store>/data_version=<v>/provenance/registration.json`.
+- Offset provenance (`provenance/offsets.json`): per-BAM source, whether the
+  absolute codon register was calibrated, the offset table and per-length QC.
+- Provider `capabilities` and `chromosomes()`; `coverage.base.ProviderReadError`.
+- `utils/chrom.py` (one chromosome-name resolver: `1`/`chr1`, `M`/`MT`/`chrM`),
+  `io/junctions.py` (one junction-read classifier), `scoring/primitives.py`
+  (the scorer's measurement helpers as a public interface).
+- `tests/synthetic_riboseq.py`: a deterministic, sub-second Ribo-seq-like
+  dataset with known offsets, junctions and a misregistered track, so CI
+  exercises the BAM, offset, junction, registration and track paths (35
+  real-data tests still skip in CI for want of cohort data).
+
+**Fixed**
+
+- The bigWig and bedGraph providers matched chromosome names exactly, so an
+  Ensembl GTF (`12`) against a UCSC track (`chr12`) silently produced no
+  coverage for the whole chromosome.
+- polars `is_in` called with a same-dtype Series (deprecated) in four places.
+- `read_scores` reads stores written before newer columns existed.
+- Removed `run_test.sh` (called a command that no longer exists), its
+  `test_output/` fixtures and a dead README link; `requirements.txt` (the
+  Docker dependency layer) now mirrors `pyproject.toml` and adds `scipy`,
+  without which the significance statistics were silently null in the image.
+
+### Scores backed by stored measurements
+
+The score store keeps every run and says which run produced each row, the
+translon report separates "not supported" from "could not be tested",
+candidates carry their geometric relationships, loci can also be scored on
+per-cluster profiles, and every score is backed by stored measurements. Two
+scoring defects are fixed, so elongation and termination values change
+(thresholds version `v2`). See docs/evidence_architecture.md and
+docs/evidence_features.md.
+
+**Breaking behaviour changes**
+
+- Elongation `breadth` is the fraction of codons carrying candidate-frame
+  signal (was covered positions over span). With precise P-site assignment
+  only one position per codon carries signal, so the old value could not
+  exceed 1/3 and well-translated blocks failed the 0.2 gate. Expect many
+  elongation calls to move from UNSUPPORTED to SUPPORTED. The old value stays
+  in evidence as `covered_nt_fraction`.
+- The termination step is measured across the base after the stop codon (was
+  the stop codon's last base), so its windows start on codon position 1 and
+  the stop codon is the last upstream codon. `term_drop` and the
+  frame-resolved termination evidence change; the drop-off window was
+  already aligned.
+- `ScoreThresholds.version` is `v2`.
+- The store is append-only. Each run writes a uniquely named shard, and
+  writing an (event, profile group) already present in that data version and
+  tier raises `ScoreStoreConflict` instead of overwriting it: score changed
+  inputs under a new `--data-version`.
+- Report aspect calls have four states — SUPPORTED, AMBIGUOUS, UNSUPPORTED,
+  UNTESTABLE — with per-aspect counts (`{aspect}_n_events`, `_n_testable`,
+  `_n_supported`, `_n_ambiguous`, `_n_unsupported`), `_supported_frac` and
+  `_untestable_reason`. An aspect none of whose events could be measured is
+  UNTESTABLE, not UNSUPPORTED; on the pancreas bigWig cohort most former
+  UNSUPPORTED aspect labels are untestable. `consequential` leaves untestable
+  aspects out of its denominator.
+- A report is built from one data version; with several in the store, name
+  one with `--data-version`.
+
+**Added**
+
+- Run identity: every score row carries `run_id`, the fingerprint of
+  software and method version, thresholds, event set, coverage source, site,
+  annotation version and data version (`alignments.provenance.ScoreRunKey`).
+  The manifest is `provenance/run-<run_id>.json`.
+- `extract` writes `candidate_relationships/` (overlapping in the same or
+  another frame, nested in, contains, nearby start, nearby stop within 60 nt)
+  and `feature_contention/` to the events directory (`relationships.py`).
+  Geometry only: a relationship is not an explanation.
+- `--cluster-profiles` on the scoring commands. At each locus, runs are
+  clustered on depth-normalised profiles; each accepted cluster is scored on
+  the raw sum of its members' profiles as profile group `cluster:<locus>:<k>`
+  (`coverage/profile_groups.py`). Membership is stored in `profile_groups/`,
+  and the report adds `{aspect}_n_cluster_groups`,
+  `_n_cluster_groups_testable` and `_n_cluster_groups_supported`.
+- Measurement tables under `<store>/data_version=<v>/measurements/family=<name>/`
+  for four families — `boundary_window`, `frame_composition`,
+  `junction_reads`, `dropoff_window` — each row stamped with its `run_id`.
+  Rows an input cannot provide are kept with `measurable=false` and a reason.
+  Families are defined in `scoring/registry.py` (rendered to
+  docs/evidence_features.md); `scoring/derived.py` recomputes the scores from
+  the stored rows; `io.store.read_measurements` reads them.
+- Providers declare a `signal_unit`: `raw_count` (BAM, matrix) or
+  `track_units` (bigWig, bedGraph).
+
+### Calls made by a versioned policy, not by the scorer
+
+The scorer now measures and never decides (docs/evidence_architecture.md §5,
+§9, §28). Eligibility and calls are made from stored rows by a named,
+versioned policy, so a cut-off changes without rescoring and every report
+says which policy made its calls. The cut-offs are unchanged: on the pancreas
+a15 bigWig store the policy reproduces all 488,888 stored calls and
+eligibilities exactly, as it does the committed GAPDH golden.
+
+**Breaking behaviour changes**
+
+- Score rows no longer carry `eligibility`, `call`, `confidence`,
+  `map_track_low` or `thresholds_version`; they carry `method_version`.
+  `policy.apply_aspect_calls(scores, AspectCallPolicy())` adds `eligibility`,
+  `call`, `call_reason` (which branch decided, e.g. `low_breadth`,
+  `borderline_step_periodic`, `unavailable`), `map_track_low`, `policy` and
+  `policy_version`; `policy.decide` does the same for one scorer output.
+  Calls found on rows from older stores are replaced, never trusted.
+- `ScoreThresholds` is gone. Measurement parameters are `MeasurementParams`
+  (`version`, `step_pseudocount`, `periodicity_min_codons`,
+  `codon_test_min_reads`, `codon_test_alpha`, `elong_uniformity_min_codons`);
+  cut-offs are `AspectCallPolicy`. Scoring functions and workflows take
+  `params=` instead of `thr=`; `report_workflow` and `pipeline_workflow` take
+  `aspect_policy=`. The run manifest records `measurement_params` instead of
+  `thresholds`.
+- The report adds `aspect_policy` and `aspect_policy_version` to every row;
+  `compose_report` refuses score rows without calls.
+- The lens batteries and the `confidence` column are removed
+  (`scoring/attribution.py`, with its neighbour-attribution helpers, which
+  were used only by tests). The report no longer has `{aspect}_confidence`,
+  and `tier_confidence` is the supported fraction of the testable chain
+  aspects, unweighted.
+
+### Each aspect at its own site, and a directional frame test
+
+Measurement method `v3`. Initiation is read at the P-site and elongation and
+termination at the A-site, count-based tests run on counts only, and the
+elongation frame test is directional.
+
+**Breaking behaviour changes**
+
+- Providers are asked for P-site coverage and the scorer derives the A-site
+  one codon 3' along the transcript (`scoring.run.ASPECT_SITE`,
+  `site_coverage`). Initiation reads the P-site, so an initiating ribosome
+  sits on the start codon; elongation and termination read the A-site, so a
+  terminating ribosome sits on the stop codon. Previously every aspect read
+  whichever site the input supplied — A-site for BAM and matrix by default,
+  which put the start-codon peak one codon into the leader. `score-bams`,
+  `score-matrix` and `pipeline` drop `--site`; `score-bigwig` and `pipeline`
+  take `--track-site {P,A}` (default `P`) for the site a track records.
+  Measurement rows carry `site`, and `boundary_window`, `frame_composition` and
+  `dropoff_window` are version 2.
+- Elongation evidence drops `frame_chisq_p`, a goodness-of-fit test against
+  uniform frames that called signal concentrated in an alternative frame
+  significant. `derived.frame_fractions` adds `candidate_vs_best_decoy_p`, a
+  one-sided binomial test that the candidate frame out-reads the stronger
+  alternative frame, computed from stored frame counts.
+- Count-based tests run on raw counts only (docs/evidence_architecture.md §7).
+  On bigWig and bedGraph track units `cif_significance` is null and
+  `count_statistics_unavailable` is `non_count_units`; rank-based and
+  descriptive statistics are kept.
+
+**Changed**
+
+- Intron lookups for splice-aware flanks are built once per chromosome and
+  strand instead of on every flank (about 5x faster per start event with a
+  context GTF).
+- The per-codon frame test is one vectorised binomial call per block (same
+  p-values as `scipy.stats.binomtest`).
+
+### Elongating-assay evidence: shape, local frames, bleed inputs and peaks
+
+Measurement method `v4`. More of what the design asks of elongating (CHX)
+Ribo-seq is measured and stored, each as a measurement family or a view over
+one (docs/evidence_architecture.md §16–§18, §20; docs/evidence_features.md).
+No call changes: the aspect-call policy reads none of it.
+
+**Added**
+
+- `boundary_window` version 3: per window, codons with candidate-frame
+  signal, the top and top-three codon signal, the longest empty run and the
+  sum of squared codon signal.
+- `frame_composition` version 3: signal in the top 5% of codons and codons in
+  long empty runs (`MeasurementParams.long_gap_codons`, 10) on `whole` rows;
+  on `contended` rows, the number of competing candidates and how many sit in
+  each alternative frame (bleed inputs).
+- `frame_windows` family: candidate and alternative-frame signal in
+  consecutive 20-codon windows along each block
+  (`MeasurementParams.frame_window_codons`), stored as lists.
+- `site_peak` family, on start codons (P-site) and stop codons (A-site): the
+  candidate codon's signal and its three positions, the local background,
+  the candidate's rank, the distance to the window's highest codon and that
+  peak's width, at 9, 18, 30 and 60 nt either side.
+- Views in `scoring/derived.py`: `boundary_profile` (candidate-frame
+  fraction, frame entropy, best decoy and its directional test, codon
+  breadth, top-codon shares, dispersion per window),
+  `log_candidate_frame_density_change` in `boundary_density_change` (does
+  density change in the candidate's frame, not merely in total),
+  `readthrough` (candidate-frame persistence past a stop),
+  `local_frame_stability`, `top_5_percent_codons_fraction` and
+  `fraction_body_in_long_gaps` in `codon_breadth`, `bleed_baseline` (per
+  profile group, alternative-frame bleed among the most candidate-dominant
+  blocks), `group_consistency` (per event, agreement across profile groups)
+  and `site_peak_enrichment`.
+
 ### Fixed
 
+- Start-codon offset calibration took each read length's P-site offset from a
+  bare maximum, which on thin data can land a codon off (GAPDH cohort BAM:
+  29 nt at 9 while 28 and 30 nt peaked clearly at 12). The frame now comes
+  from the reference blocks and the codon register is kept only when the
+  start-codon peak beats the next in-frame candidate (one-sided binomial,
+  `OffsetParams.register_alpha`); otherwise it follows the nearest clearly
+  resolved lengths. `offsets.json` records the register per length.
 - Three real runtime bugs surfaced by making `mypy` fatal:
   - `assemble.py` called `DataFrame.take`, removed in polars 1.x (and with no
     `DataFrame.gather` replacement — only `Series` has one), so every ILP
@@ -19,8 +317,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     are now None-in/None-out: a record with no name has no read id.
   - `io/bam.readbam` keyed its per-qname count dict on `aln.query_name` without
     checking for None, so an unnamed record would key the dict on `None`.
-- `matrix/qc` used `LazyFrame.collect(streaming=True)`, which polars 1.x
-  replaced with `engine="streaming"` — the old keyword is rejected.
+- `matrix/qc` used `LazyFrame.collect(streaming=True)`, deprecated since
+  polars 1.25 in favour of `engine="streaming"`. It still ran on the pinned
+  1.36.1 (with a `DeprecationWarning`), so this was not a live failure — it
+  would have become one on the polars release that removes the keyword.
 - `utils/logging.log_error` typed `exception_type` as `Optional`, which would
   mean `None(message)`; it is never None.
 - Partitions with no BAM now fail at discovery with the directory named
@@ -38,6 +338,15 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   lines is not silenced later.
 - Dropped an unreachable polars <1.0 `scan_csv(dtypes=...)` fallback
   (`schema_overrides` is the 1.x spelling; polars is pinned `==1.36.1`).
+
+### Known limitations
+
+- **The matrix path is not validated on real partitions.** `build-psite-index`
+  and `score-matrix` follow the same contracts as the BAM and bigWig paths but
+  have only been run on synthetic partitions since the offset, junction and
+  measurement changes above. This is a deferred requirement before any release
+  that claims matrix support; docs/evidence_architecture.md §39 lists what
+  discharges it.
 
 ## [0.3.1] - 2026-09-07
 

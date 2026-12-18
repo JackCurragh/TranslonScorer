@@ -36,10 +36,15 @@ def smooth_posteriors(S: np.ndarray, lambda_switch: float) -> Tuple[np.ndarray, 
 
     N = S.shape[0]
     E = S.copy()
-    # Normalize emissions per row to avoid underflow
+    # Normalize emissions per row to avoid underflow; uncovered codons
+    # (zero total signal) act as uninformative uniform observations so they
+    # do not zero out forward/backward probabilities across the transcript.
     row_sum = E.sum(axis=1, keepdims=True)
+    zero_rows = row_sum.squeeze(axis=1) == 0
     row_sum[row_sum == 0] = 1.0
     E = E / row_sum
+    if np.any(zero_rows):
+        E[zero_rows] = 1.0 / 3.0
 
     A = _transition_matrix(lambda_switch)
     pi = np.array([1 / 3, 1 / 3, 1 / 3], dtype=float)

@@ -23,8 +23,8 @@ def find_all_positions(sequence, automaton):
             - frames (dict): Maps frame indices (0,1,2) to lists of positions
             - codons (dict): Maps positions to identified codons
     """
-    frames = {0: [], 1: [], 2: []}
-    codons = {}
+    frames: dict[int, list[int]] = {0: [], 1: [], 2: []}
+    codons: dict[int, str] = {}
 
     for end_pos, pattern in automaton.iter(sequence):
         # position of last nucleotide of codon returned

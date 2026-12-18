@@ -1,0 +1,14 @@
+{
+  "description": "Copy and complete for a concrete translon-annotation run.",
+  "policy": "translon_annotation/policies/transcode_v45/v1",
+  "inputs": [
+    {
+      "role": "candidate_catalogue",
+      "path": "/external/immutable/TransCODE_GENCODE_v45_comprehensive.bigBed",
+      "sha256": "REPLACE_WITH_SHA256"
+    }
+  ],
+  "outputs": {
+    "root": "/external/translon_annotation_runs/transcode_v45/v1_RUN_ID"
+  }
+}

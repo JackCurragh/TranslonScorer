@@ -20,15 +20,40 @@ Requires pyBigWig (pip install pyBigWig).
 
 from __future__ import annotations
 
-import math
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Dict, Iterable, List, Optional, Set, Tuple, Union
 
+import numpy as np
 import polars as pl
 
+from TranslonScorer.coverage.base import ProviderReadError, file_identity
 from TranslonScorer.model import Region
+from TranslonScorer.utils.chrom import resolve_chrom
 
 PathLike = Union[str, Path]
+
+
+def _open_bigwig(pyBigWig, path: PathLike):
+    """Open a bigwig or raise ProviderReadError — pyBigWig returns None or
+    raises RuntimeError depending on the failure."""
+    try:
+        bw = pyBigWig.open(str(path))
+    except RuntimeError as exc:
+        raise ProviderReadError(f"cannot open bigwig {path}: {exc}") from exc
+    if bw is None:
+        raise ProviderReadError(f"cannot open bigwig {path}")
+    return bw
+
+
+def _entry_paths(entries: Iterable) -> List[PathLike]:
+    """Every file path named by a list of path or {'forward','reverse'} entries."""
+    paths: List[PathLike] = []
+    for entry in entries:
+        if isinstance(entry, dict):
+            paths.extend(v for v in entry.values() if v is not None)
+        elif entry is not None:
+            paths.append(entry)
+    return paths
 
 
 class BigwigSetProvider:
@@ -54,6 +79,14 @@ class BigwigSetProvider:
                   strand-sensitive event scoring).
     """
 
+    # Track values are whatever the file holds (often normalised), not read counts.
+    signal_unit = "track_units"
+
+    @property
+    def capabilities(self) -> frozenset:
+        """Per-base signal only; strand when given forward/reverse tracks."""
+        return frozenset({"coverage", "strand"} if self._stranded else {"coverage"})
+
     def __init__(
         self,
         bigwigs: List[Union[PathLike, Dict[str, PathLike]]],
@@ -67,6 +100,8 @@ class BigwigSetProvider:
             for i, b in enumerate(bigwigs)
         ]
         self._stranded = stranded
+        self._chroms_cache: Optional[Set[str]] = None
+        self._strand_chroms_cache: Dict[int, Set[str]] = {}
 
     # ------------------------------------------------------------------
     # CoverageProvider
@@ -126,7 +161,35 @@ class BigwigSetProvider:
         if by_sample:
             schema["sample_id"] = pl.Utf8
 
-        all_rows: List[dict] = []
+        # Fast check: when regions are sorted and disjoint for each chrom and
+        # there is a single file per strand (or unstranded single file),
+        # per-position rows from bw.intervals/values are already unique and sorted.
+        single_source_per_strand = len(self._bigwigs) == 1 and (
+            self._stranded
+            or isinstance(self._bigwigs[0], (str, Path))
+            or (
+                isinstance(self._bigwigs[0], dict)
+                and sum(1 for v in self._bigwigs[0].values() if v is not None) <= 1
+            )
+        )
+        regions_disjoint_sorted = True
+        prev_chrom: Optional[str] = None
+        prev_end = -1
+        seen_chroms: Set[str] = set()
+        for region in regions:
+            if region.chrom == prev_chrom:
+                if region.start < prev_end:
+                    regions_disjoint_sorted = False
+                    break
+            else:
+                if region.chrom in seen_chroms:
+                    regions_disjoint_sorted = False
+                    break
+                seen_chroms.add(region.chrom)
+                prev_chrom = region.chrom
+            prev_end = region.end
+
+        frames: List[pl.DataFrame] = []
         for bw_entry, sample_id in zip(self._bigwigs, self._sample_names):
             # (path, strand_value) pairs to read for this entry. strand_value
             # is None when unstranded (no strand column emitted).
@@ -148,8 +211,10 @@ class BigwigSetProvider:
             for path, strand_val in sources:
                 if path is None:
                     continue
+                bw = _open_bigwig(pyBigWig, path)
+                pos_chunks: List[np.ndarray] = []
+                cnt_chunks: List[np.ndarray] = []
                 try:
-                    bw = pyBigWig.open(str(path))
                     chrom_lens = bw.chroms()
                     for region in regions:
                         # Clamp the (padded) window to the chromosome bounds: an
@@ -158,43 +223,165 @@ class BigwigSetProvider:
                         # out-of-bounds intervals — which would otherwise drop all
                         # coverage for the whole (merged) region. Skip chroms the
                         # bigwig doesn't carry.
-                        clen = chrom_lens.get(region.chrom)
-                        if clen is None:
+                        src_chrom = resolve_chrom(region.chrom, chrom_lens)
+                        if src_chrom is None:
                             continue
+                        clen = chrom_lens[src_chrom]
                         rstart = max(0, region.start)
                         rend = min(region.end, int(clen))
                         if rstart >= rend:
                             continue
-                        try:
-                            vals = bw.values(region.chrom, rstart, rend, numpy=False)
-                        except RuntimeError:
-                            vals = None
-                        if vals is None:
-                            continue
-                        for i, v in enumerate(vals):
-                            is_missing = v is None or (isinstance(v, float) and math.isnan(v))
-                            if is_missing:
+                        if not include_zero:
+                            try:
+                                ivs = bw.intervals(src_chrom, rstart, rend)
+                            except RuntimeError as exc:
+                                raise ProviderReadError(
+                                    f"failed reading {src_chrom}:{rstart}-{rend} from bigwig "
+                                    f"{path}: {exc}"
+                                ) from exc
+                            if not ivs:
                                 continue
-                            if not include_zero and not v > 0:
+                            # Separate unit-length (most Ribo-seq tracks) from multi-bp runs
+                            unit_pos: List[int] = []
+                            unit_val: List[float] = []
+                            has_runs = False
+                            for s, e, val in ivs:
+                                if val <= 0.0 or val != val:  # skip <=0 and NaN
+                                    continue
+                                cs = rstart if s < rstart else s
+                                ce = rend if e > rend else e
+                                if cs >= ce:
+                                    continue
+                                if ce - cs == 1:
+                                    unit_pos.append(cs)
+                                    unit_val.append(float(val))
+                                else:
+                                    has_runs = True
+                                    break
+                            if not has_runs:
+                                if unit_pos:
+                                    pos_chunks.append(np.asarray(unit_pos, dtype=np.int64))
+                                    cnt_chunks.append(np.asarray(unit_val, dtype=np.float64))
+                            else:
+                                # Expand variable-width intervals cleanly preserving order
+                                p_parts: List[np.ndarray] = []
+                                c_parts: List[np.ndarray] = []
+                                for s, e, val in ivs:
+                                    if val <= 0.0 or val != val:
+                                        continue
+                                    cs = rstart if s < rstart else s
+                                    ce = rend if e > rend else e
+                                    if cs >= ce:
+                                        continue
+                                    ln = ce - cs
+                                    p_parts.append(np.arange(cs, ce, dtype=np.int64))
+                                    c_parts.append(np.full(ln, float(val), dtype=np.float64))
+                                if p_parts:
+                                    pos_chunks.append(
+                                        np.concatenate(p_parts) if len(p_parts) > 1 else p_parts[0]
+                                    )
+                                    cnt_chunks.append(
+                                        np.concatenate(c_parts) if len(c_parts) > 1 else c_parts[0]
+                                    )
+                        else:
+                            try:
+                                vals = bw.values(src_chrom, rstart, rend, numpy=True)
+                            except RuntimeError as exc:
+                                raise ProviderReadError(
+                                    f"failed reading {src_chrom}:{rstart}-{rend} from bigwig "
+                                    f"{path}: {exc}"
+                                ) from exc
+                            if vals is None or len(vals) == 0:
                                 continue
-                            row: dict = {"pos": rstart + i, "count": float(v)}
-                            if self._stranded:
-                                row["strand"] = strand_val
-                            if by_sample:
-                                row["sample_id"] = sample_id
-                            all_rows.append(row)
+                            arr = np.asarray(vals, dtype=np.float64)
+                            mask = ~np.isnan(arr)
+                            if not mask.any():
+                                continue
+                            hit_idx = np.flatnonzero(mask)
+                            pos_chunks.append((hit_idx + rstart).astype(np.int64))
+                            cnt_chunks.append(arr[hit_idx])
+                finally:
                     bw.close()
-                except Exception:
-                    continue
 
-        if not all_rows:
+                if pos_chunks:
+                    pos_arr = np.concatenate(pos_chunks) if len(pos_chunks) > 1 else pos_chunks[0]
+                    cnt_arr = np.concatenate(cnt_chunks) if len(cnt_chunks) > 1 else cnt_chunks[0]
+                    cols: Dict[str, object] = {
+                        "pos": pos_arr,
+                        "count": cnt_arr,
+                    }
+                    if self._stranded:
+                        cols["strand"] = np.full(len(pos_arr), strand_val, dtype=np.int64)
+                    if by_sample:
+                        cols["sample_id"] = [sample_id] * len(pos_arr)
+                    frames.append(pl.DataFrame(cols, schema=schema))
+
+        if not frames:
             return pl.DataFrame(schema=schema)
 
-        df = pl.DataFrame(all_rows)
+        df = pl.concat(frames) if len(frames) > 1 else frames[0]
         group_cols = (
             ["pos"] + (["strand"] if self._stranded else []) + (["sample_id"] if by_sample else [])
         )
+        if single_source_per_strand and regions_disjoint_sorted and len(seen_chroms) <= 1:
+            return df.sort(group_cols) if len(frames) > 1 else df
         return df.group_by(group_cols).agg(pl.col("count").sum()).sort(group_cols)
+
+    def chromosomes(self) -> Set[str]:
+        """Contig names carried by any of this provider's bigwig files."""
+        if self._chroms_cache is not None:
+            return set(self._chroms_cache)
+        import pyBigWig
+
+        names: Set[str] = set()
+        for path in _entry_paths(self._bigwigs):
+            bw = _open_bigwig(pyBigWig, path)
+            try:
+                names.update(bw.chroms())
+            finally:
+                bw.close()
+        self._chroms_cache = names
+        return set(names)
+
+    def chromosomes_for_strand(self, strand: int) -> Set[str]:
+        """Contigs carried by the track used for one genomic strand.
+
+        ``chromosomes()`` intentionally reports the union for provider
+        discovery, but a stranded pair can have asymmetric contig headers.
+        Scoring must not turn a missing forward/reverse track into measured
+        zero signal for only the affected strand.
+        """
+        if not self._stranded:
+            return self.chromosomes()
+        if strand not in (1, -1):
+            raise ValueError(f"strand must be 1 or -1, got {strand!r}")
+        if strand in self._strand_chroms_cache:
+            return set(self._strand_chroms_cache[strand])
+        key = "forward" if strand == 1 else "reverse"
+        import pyBigWig
+
+        names: Set[str] = set()
+        for entry in self._bigwigs:
+            if not isinstance(entry, dict) or key not in entry:
+                raise ValueError(
+                    "stranded=True requires every bigwig entry to contain " f"{key!r}: {entry!r}"
+                )
+            bw = _open_bigwig(pyBigWig, entry[key])
+            try:
+                names.update(bw.chroms())
+            finally:
+                bw.close()
+        self._strand_chroms_cache[strand] = names
+        return set(names)
+
+    def describe(self) -> dict:
+        """Inputs and settings that identify this coverage source (run provenance)."""
+        return {
+            "provider": "bigwig",
+            "files": [file_identity(p) for p in _entry_paths(self._bigwigs)],
+            "stranded": self._stranded,
+            "sample_names": list(self._sample_names),
+        }
 
     def size_factors(self) -> Dict[str, float]:
         """Return 1.0 per bigwig (external normalisation assumed)."""

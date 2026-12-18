@@ -11,9 +11,11 @@ from .logging import (
     log_warning,
     setup_logging,
 )
+from .progress import ProgressReporter
 
 __all__ = [
     "setup_logging",
+    "ProgressReporter",
     "log_info",
     "log_warning",
     "log_error",

@@ -10,11 +10,13 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import click
 import polars as pl
 import pytest
 from click.testing import CliRunner
 
 from TranslonScorer.cli import cli
+from TranslonScorer.policy import apply_aspect_calls
 
 # ---------------------------------------------------------------------------
 # Command registration + help
@@ -31,6 +33,27 @@ def test_pipeline_workflow_requires_exactly_one_mode(tmp_path: Path):
         pipeline_workflow(out, partition_dirs=["p"], bams=["b"])  # both coverage modes
 
 
+def test_legacy_int128_relationship_partition_uses_safe_reader(tmp_path: Path):
+    """Old Int128 event-overlap Parquets must not trigger Polars' lazy-reader panic."""
+    from TranslonScorer.workflows import _event_store_partition_filtered
+
+    root = tmp_path / "event_overlap"
+    root.mkdir()
+    first_id = 2**63 + 1
+    second_id = 2**63 + 2
+    pl.DataFrame(
+        {
+            "event_id": pl.Series([first_id, second_id], dtype=pl.Int128),
+            "other_event_id": pl.Series([7, 8], dtype=pl.Int128),
+            "overlap_start": [10, 20],
+            "overlap_end": [15, 25],
+        }
+    ).write_parquet(root / "chr1.parquet")
+
+    out = _event_store_partition_filtered(str(tmp_path), "event_overlap", "chr1", [second_id])
+    assert out["event_id"].to_list() == [second_id]
+
+
 @pytest.mark.parametrize(
     "name",
     [
@@ -39,7 +62,12 @@ def test_pipeline_workflow_requires_exactly_one_mode(tmp_path: Path):
         "score-bams",
         "score-bigwig",
         "report",
+        "annotate",
         "consequential",
+        "validate-annotation-policy",
+        "shard-events",
+        "list-event-partitions",
+        "assemble-score-store",
         "pipeline",
     ],
 )
@@ -99,7 +127,18 @@ def test_top_level_is_the_workflow():
         "score-bams",
         "score-bigwig",
         "report",
+        "annotate",
+        "annotation-report",
         "consequential",
+        "validate-annotation-policy",
+        "validate-store",
+        "shard-events",
+        "list-event-partitions",
+        "assemble-score-store",
+        "explain-competition",
+        "index-transcript-models",
+        "build-splice-context",
+        "generate-candidates",
         # build/inspect infrastructure the workflow depends on
         "build-cache",
         "build-matrix-cache",
@@ -116,6 +155,47 @@ def test_top_level_is_the_workflow():
     assert set(cli.commands) == expected
 
 
+def test_process_bam_top_level_alias_is_explicitly_deprecated():
+    runner = CliRunner()
+    result = runner.invoke(cli, ["process-bam", "--help"])
+    assert result.exit_code == 0, result.output
+    assert "process-bam" in cli.commands["legacy"].commands
+
+
+@pytest.mark.parametrize(
+    ("name", "required_args"),
+    [
+        (
+            "score-matrix",
+            ["--events-dir", "e", "--store-dir", "s", "--data-version", "v", "--psite-index", "p"],
+        ),
+        (
+            "score-bams",
+            ["--events-dir", "e", "--store-dir", "s", "--data-version", "v", "--bam", "b"],
+        ),
+        (
+            "score-bigwig",
+            ["--events-dir", "e", "--store-dir", "s", "--data-version", "v", "--bigwig", "b"],
+        ),
+        ("pipeline", ["--out-dir", "o", "--gtf", "g", "--bigwig", "b"]),
+    ],
+)
+def test_batch_chrom_and_batch_rows_are_mutually_exclusive(name, required_args):
+    runner = CliRunner()
+    result = runner.invoke(cli, [name, *required_args, "--batch-rows", "2", "--batch-chrom"])
+    assert result.exit_code != 0
+    assert "mutually exclusive" in result.output
+
+
+def test_batch_chrom_selects_partition_mode():
+    from TranslonScorer.cli import _effective_batch_rows
+
+    assert _effective_batch_rows(None, True) is None
+    assert _effective_batch_rows(100, False) == 100
+    with pytest.raises(click.BadParameter, match="mutually exclusive"):
+        _effective_batch_rows(100, True)
+
+
 # ---------------------------------------------------------------------------
 # Shared per-chrom scoring helper (the core of score-matrix/score-bams)
 # ---------------------------------------------------------------------------
@@ -124,7 +204,7 @@ def test_top_level_is_the_workflow():
 def test_score_events_over_provider_matches_direct():
     """_score_events_over_provider reproduces a direct vectorised score."""
     from tests.test_golden import _gapdh_coverage, _gapdh_events
-    from TranslonScorer.scoring.run import DEFAULT_THRESHOLDS, score_events
+    from TranslonScorer.scoring.run import DEFAULT_PARAMS, score_events
     from TranslonScorer.workflows import _score_events_over_provider
 
     events = _gapdh_events().with_columns(pl.lit("chr12").alias("chrom"))
@@ -132,18 +212,18 @@ def test_score_events_over_provider_matches_direct():
     cov_df = pl.DataFrame({"pos": list(cov.keys()), "count": [float(v) for v in cov.values()]})
 
     class _Provider:
-        def coverage(self, regions, *, site="A"):
+        def coverage(self, regions, *, site="P"):
             return cov_df
 
     via_helper = _score_events_over_provider(
         events,
         _Provider(),
-        site="A",
+        site="P",
         group="gapdh",
         tier="aggregate",
-        thr=DEFAULT_THRESHOLDS,
+        params=DEFAULT_PARAMS,
     )
-    direct = score_events(events, cov_df, group="gapdh", tier="aggregate", thr=DEFAULT_THRESHOLDS)
+    direct = score_events(events, cov_df, group="gapdh", tier="aggregate", params=DEFAULT_PARAMS)
     assert via_helper.sort("event_id").equals(direct.sort("event_id"))
     assert via_helper.height == events.height
 
@@ -156,7 +236,7 @@ def test_per_event_regions_match_whole_span():
     proving the flank pad covers every position the scorers read.
     """
     from tests.test_golden import _gapdh_coverage, _gapdh_events
-    from TranslonScorer.scoring.run import DEFAULT_THRESHOLDS
+    from TranslonScorer.scoring.run import DEFAULT_PARAMS
     from TranslonScorer.workflows import _score_events_over_provider
 
     events = _gapdh_events().with_columns(pl.lit("chr12").alias("chrom"))
@@ -164,19 +244,19 @@ def test_per_event_regions_match_whole_span():
     full = pl.DataFrame({"pos": list(cov.keys()), "count": [float(v) for v in cov.values()]})
 
     class _WholeSpan:
-        def coverage(self, regions, *, site="A"):
+        def coverage(self, regions, *, site="P"):
             return full
 
     class _RegionRespecting:
         # only returns coverage at positions inside the requested regions
-        def coverage(self, regions, *, site="A"):
+        def coverage(self, regions, *, site="P"):
             keep = full
             mask = pl.lit(False)
             for r in regions:
                 mask = mask | ((pl.col("pos") >= r.start) & (pl.col("pos") < r.end))
             return keep.filter(mask)
 
-    kw = dict(site="A", group="gapdh", tier="aggregate", thr=DEFAULT_THRESHOLDS)
+    kw = dict(site="P", group="gapdh", tier="aggregate", params=DEFAULT_PARAMS)
     whole = _score_events_over_provider(events, _WholeSpan(), **kw)
     windowed = _score_events_over_provider(events, _RegionRespecting(), **kw)
     assert windowed.sort("event_id").equals(whole.sort("event_id"))
@@ -185,7 +265,7 @@ def test_per_event_regions_match_whole_span():
 def test_score_events_strand_isolation_is_deterministic():
     """+ and - events must be scored against their OWN strand coverage — never
     cross-contaminated (the cause of the matrix nondeterminism bug)."""
-    from TranslonScorer.scoring.run import DEFAULT_THRESHOLDS
+    from TranslonScorer.scoring.run import DEFAULT_PARAMS
     from TranslonScorer.workflows import _score_events_over_provider
 
     # two init events at the SAME genomic position, opposite strands
@@ -211,14 +291,14 @@ def test_score_events_strand_isolation_is_deterministic():
     )
 
     class _StrandProvider:
-        def coverage(self, regions, *, site="A"):
+        def coverage(self, regions, *, site="P"):
             return cov
 
     out1 = _score_events_over_provider(
-        events, _StrandProvider(), site="A", group="g", tier="aggregate", thr=DEFAULT_THRESHOLDS
+        events, _StrandProvider(), site="P", group="g", tier="aggregate", params=DEFAULT_PARAMS
     )
     out2 = _score_events_over_provider(
-        events, _StrandProvider(), site="A", group="g", tier="aggregate", thr=DEFAULT_THRESHOLDS
+        events, _StrandProvider(), site="P", group="g", tier="aggregate", params=DEFAULT_PARAMS
     )
     # deterministic, and the two strands get DIFFERENT n_reads (not mixed)
     assert out1.sort("event_id").equals(out2.sort("event_id"))
@@ -238,11 +318,11 @@ def test_merge_event_regions_merges_and_pads():
 
 
 def test_score_events_over_provider_empty():
-    from TranslonScorer.scoring.run import DEFAULT_THRESHOLDS
+    from TranslonScorer.scoring.run import DEFAULT_PARAMS
     from TranslonScorer.workflows import _score_events_over_provider
 
     class _Provider:
-        def coverage(self, regions, *, site="A"):
+        def coverage(self, regions, *, site="P"):
             return pl.DataFrame(schema={"pos": pl.Int64, "count": pl.Float64})
 
     out = _score_events_over_provider(
@@ -258,10 +338,10 @@ def test_score_events_over_provider_empty():
             }
         ),
         _Provider(),
-        site="A",
+        site="P",
         group="g",
         tier="aggregate",
-        thr=DEFAULT_THRESHOLDS,
+        params=DEFAULT_PARAMS,
     )
     assert out.is_empty()
 
@@ -278,7 +358,7 @@ def test_score_events_over_provider_forwards_overlaps_df():
     """Passing overlaps_df through _score_events_over_provider reproduces the
     same contention-aware scores as calling score_events directly."""
     from tests.test_golden import _contend_coverage, _contend_events, _contend_overlaps_df
-    from TranslonScorer.scoring.run import DEFAULT_THRESHOLDS, score_events
+    from TranslonScorer.scoring.run import DEFAULT_PARAMS, score_events
     from TranslonScorer.workflows import _score_events_over_provider
 
     events = _contend_events().with_columns(pl.lit("chr1").alias("chrom"))
@@ -287,20 +367,20 @@ def test_score_events_over_provider_forwards_overlaps_df():
     overlaps_df = _contend_overlaps_df()
 
     class _Provider:
-        def coverage(self, regions, *, site="A"):
+        def coverage(self, regions, *, site="P"):
             return cov_df
 
     via_helper = _score_events_over_provider(
         events,
         _Provider(),
-        site="A",
+        site="P",
         group="g",
         tier="aggregate",
-        thr=DEFAULT_THRESHOLDS,
+        params=DEFAULT_PARAMS,
         overlaps_df=overlaps_df,
     )
     direct = score_events(
-        events, cov_df, overlaps_df=overlaps_df, group="g", tier="aggregate", thr=DEFAULT_THRESHOLDS
+        events, cov_df, overlaps_df=overlaps_df, group="g", tier="aggregate", params=DEFAULT_PARAMS
     )
     assert via_helper.sort("event_id").equals(direct.sort("event_id"))
 
@@ -447,7 +527,7 @@ def test_score_workflow_wires_overlaps_df_through(
         def __init__(self, *args, **kwargs):
             pass
 
-        def coverage(self, regions, *, site="A"):
+        def coverage(self, regions, *, site="P"):
             return cov_df
 
     monkeypatch.setattr(provider_mod, provider_name, _FakeProvider)
@@ -550,7 +630,7 @@ def test_junction_events_scored_via_provider_junction_support():
     """_score_events_over_provider must call provider.junction_support() and
     feed it into scoring — junction events should not be silently INSUFFICIENT
     just because the provider is capable of answering."""
-    from TranslonScorer.scoring.run import DEFAULT_THRESHOLDS
+    from TranslonScorer.scoring.run import DEFAULT_PARAMS
     from TranslonScorer.workflows import _score_events_over_provider
 
     events = pl.DataFrame(
@@ -566,7 +646,7 @@ def test_junction_events_scored_via_provider_junction_support():
     )
 
     class _JunctionCapableProvider:
-        def coverage(self, regions, *, site="A"):
+        def coverage(self, regions, *, site="P"):
             # non-empty (but irrelevant to this junction event) so the chrom
             # isn't short-circuited by the empty-coverage skip.
             return pl.DataFrame({"pos": [1], "count": [1.0]})
@@ -584,12 +664,12 @@ def test_junction_events_scored_via_provider_junction_support():
     scored = _score_events_over_provider(
         events,
         _JunctionCapableProvider(),
-        site="A",
+        site="P",
         group="g",
         tier="t",
-        thr=DEFAULT_THRESHOLDS,
+        params=DEFAULT_PARAMS,
     )
-    row = scored.filter(pl.col("event_id") == 42).row(0, named=True)
+    row = apply_aspect_calls(scored).filter(pl.col("event_id") == 42).row(0, named=True)
     assert row["call"] == "SUPPORTED"
     assert row["n_reads"] == 25.0
 
@@ -598,7 +678,7 @@ def test_junction_events_degrade_gracefully_without_junction_support():
     """A provider that doesn't expose junction_support() (a coverage-only
     source) must not crash — the hasattr gate skips it and junction events
     just fall out INSUFFICIENT, as before."""
-    from TranslonScorer.scoring.run import DEFAULT_THRESHOLDS
+    from TranslonScorer.scoring.run import DEFAULT_PARAMS
     from TranslonScorer.workflows import _score_events_over_provider
 
     events = pl.DataFrame(
@@ -617,18 +697,18 @@ def test_junction_events_degrade_gracefully_without_junction_support():
         # non-empty (but irrelevant to this junction event) so the chrom
         # isn't short-circuited by the empty-coverage skip, and the
         # junction_support code path is actually exercised.
-        def coverage(self, regions, *, site="A"):
+        def coverage(self, regions, *, site="P"):
             return pl.DataFrame({"pos": [1], "count": [1.0]})
 
     scored = _score_events_over_provider(
         events,
         _CoverageOnlyProvider(),
-        site="A",
+        site="P",
         group="g",
         tier="t",
-        thr=DEFAULT_THRESHOLDS,
+        params=DEFAULT_PARAMS,
     )
-    row = scored.filter(pl.col("event_id") == 42).row(0, named=True)
+    row = apply_aspect_calls(scored).filter(pl.col("event_id") == 42).row(0, named=True)
     assert row["eligibility"] == "INSUFFICIENT"
     assert row["n_reads"] == 0.0
 
@@ -638,7 +718,7 @@ def test_junction_events_dont_crash_provider_that_raises_not_implemented():
     always raises NotImplementedError must not crash scoring — the hasattr
     gate only checks the method exists, not that it works, so
     NotImplementedError is caught explicitly too."""
-    from TranslonScorer.scoring.run import DEFAULT_THRESHOLDS
+    from TranslonScorer.scoring.run import DEFAULT_PARAMS
     from TranslonScorer.workflows import _score_events_over_provider
 
     events = pl.DataFrame(
@@ -654,7 +734,7 @@ def test_junction_events_dont_crash_provider_that_raises_not_implemented():
     )
 
     class _RaisingJunctionProvider:
-        def coverage(self, regions, *, site="A"):
+        def coverage(self, regions, *, site="P"):
             return pl.DataFrame({"pos": [1], "count": [1.0]})
 
         def junction_support(self, junctions, *, by_sample=False):
@@ -663,12 +743,12 @@ def test_junction_events_dont_crash_provider_that_raises_not_implemented():
     scored = _score_events_over_provider(
         events,
         _RaisingJunctionProvider(),
-        site="A",
+        site="P",
         group="g",
         tier="t",
-        thr=DEFAULT_THRESHOLDS,
+        params=DEFAULT_PARAMS,
     )
-    row = scored.filter(pl.col("event_id") == 42).row(0, named=True)
+    row = apply_aspect_calls(scored).filter(pl.col("event_id") == 42).row(0, named=True)
     assert row["eligibility"] == "INSUFFICIENT"
 
 
@@ -679,7 +759,7 @@ def test_junction_events_dont_crash_provider_that_raises_not_implemented():
 # ---------------------------------------------------------------------------
 
 
-def test_score_bams_workflow_supplies_start_codons_for_metagene(tmp_path: Path, monkeypatch):
+def test_score_bams_workflow_never_calibrates_on_candidate_starts(tmp_path: Path, monkeypatch):
     import TranslonScorer.coverage.bam as bam_mod
     import TranslonScorer.workflows as workflows_mod
     from TranslonScorer.model import OffsetParams
@@ -703,7 +783,7 @@ def test_score_bams_workflow_supplies_start_codons_for_metagene(tmp_path: Path, 
         def __init__(self, bams, **kwargs):
             captured.update(kwargs)
 
-        def coverage(self, regions, *, site="A"):
+        def coverage(self, regions, *, site="P"):
             return pl.DataFrame(schema={"pos": pl.Int64, "count": pl.Float64})
 
     monkeypatch.setattr(bam_mod, "BamSetProvider", _FakeProvider)
@@ -715,11 +795,15 @@ def test_score_bams_workflow_supplies_start_codons_for_metagene(tmp_path: Path, 
         data_version="d1",
         offsets=OffsetParams(method="metagene"),
     )
-    assert captured["start_codons"] == [("chr1", 500, 1)]
+    # Without a calibration GTF the candidate starts under test are not used
+    # as calibration truth; the candidate blocks are the frame reference.
+    assert captured["start_codons"] is None
+    assert captured["calibration_blocks"]["start"].to_list() == [600]
 
 
 def test_score_bams_workflow_omits_start_codons_for_global_method(tmp_path: Path, monkeypatch):
-    """No behaviour change for the (default) global/file methods."""
+    """A flat/file method gets no start codons, but still gets the frame
+    reference used for per-length QC."""
     import TranslonScorer.coverage.bam as bam_mod
     import TranslonScorer.workflows as workflows_mod
     from TranslonScorer.model import OffsetParams
@@ -743,7 +827,7 @@ def test_score_bams_workflow_omits_start_codons_for_global_method(tmp_path: Path
         def __init__(self, bams, **kwargs):
             captured.update(kwargs)
 
-        def coverage(self, regions, *, site="A"):
+        def coverage(self, regions, *, site="P"):
             return pl.DataFrame(schema={"pos": pl.Int64, "count": pl.Float64})
 
     monkeypatch.setattr(bam_mod, "BamSetProvider", _FakeProvider)
@@ -756,6 +840,7 @@ def test_score_bams_workflow_omits_start_codons_for_global_method(tmp_path: Path
         offsets=OffsetParams(method="global"),
     )
     assert captured["start_codons"] is None
+    assert captured["calibration_blocks"].is_empty()  # init only: no blocks
 
 
 # ---------------------------------------------------------------------------

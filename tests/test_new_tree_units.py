@@ -12,6 +12,8 @@ from pathlib import Path
 import polars as pl
 import pytest
 
+from TranslonScorer.policy import apply_aspect_calls
+
 REPO_ROOT = Path(__file__).parent.parent
 GENOME_BAM = REPO_ROOT / "data" / "gapdh_cohort_genome.bam"
 MATRIX_PART = REPO_ROOT / "data" / "global_partitioned" / "AAAA"
@@ -176,16 +178,6 @@ def test_parse_read_id():
 
     assert parse_read_id("read_42") == 42
     assert parse_read_id("no-id-here") is None
-
-
-def test_normalise_chrom():
-    from TranslonScorer.io.bam import normalise_chrom
-
-    refs = {"chr1", "chr2"}
-    assert normalise_chrom("chr1", refs) == "chr1"  # direct
-    assert normalise_chrom("1", refs) == "chr1"  # add prefix
-    assert normalise_chrom("chr3", refs) is None  # absent
-    assert normalise_chrom("2", {"2"}) == "2"  # strip prefix path
 
 
 def test_cigar_blocks_splits_on_intron():
@@ -386,13 +378,13 @@ class _FakeProvider:
     def __init__(self, cov: pl.DataFrame):
         self._cov = cov
 
-    def coverage(self, regions, site="A"):
+    def coverage(self, regions, site="P"):
         return self._cov
 
 
 def test_score_events_over_provider_scores_and_skips():
     from TranslonScorer.events import extract_events
-    from TranslonScorer.scoring.run import DEFAULT_THRESHOLDS
+    from TranslonScorer.scoring.run import DEFAULT_PARAMS
     from TranslonScorer.workflows import _score_events_over_provider
 
     events, _, _ = extract_events(_blocks(), _translons())
@@ -403,17 +395,19 @@ def test_score_events_over_provider_scores_and_skips():
     scored = _score_events_over_provider(
         events,
         _FakeProvider(cov),
-        site="A",
+        site="P",
         group="g",
         tier="aggregate",
-        thr=DEFAULT_THRESHOLDS,
+        params=DEFAULT_PARAMS,
     )
     assert scored.height > 0
-    assert set(scored.columns) >= {"event_id", "aspect", "eligibility", "call"}
+    assert set(scored.columns) >= {"event_id", "aspect", "metric", "evidence"}
+    assert "call" not in scored.columns  # the scorer measures; policy decides
+    assert apply_aspect_calls(scored)["call"].is_not_null().any()
 
 
 def test_score_events_over_provider_empty_events():
-    from TranslonScorer.scoring.run import DEFAULT_THRESHOLDS
+    from TranslonScorer.scoring.run import DEFAULT_PARAMS
     from TranslonScorer.workflows import _score_events_over_provider
 
     empty = pl.DataFrame(
@@ -430,17 +424,19 @@ def test_score_events_over_provider_empty_events():
     out = _score_events_over_provider(
         empty,
         _FakeProvider(pl.DataFrame({"pos": [1], "count": [1.0]})),
-        site="A",
+        site="P",
         group="g",
         tier="t",
-        thr=DEFAULT_THRESHOLDS,
+        params=DEFAULT_PARAMS,
     )
     assert out.is_empty()
 
 
-def test_score_events_over_provider_empty_coverage_skips():
+def test_score_events_over_provider_empty_coverage_keeps_every_event():
+    """No reads near the events is a measurement (zero), not a reason to drop
+    them: every event still gets a row (docs/evidence_architecture.md §4.6)."""
     from TranslonScorer.events import extract_events
-    from TranslonScorer.scoring.run import DEFAULT_THRESHOLDS
+    from TranslonScorer.scoring.run import DEFAULT_PARAMS
     from TranslonScorer.workflows import _score_events_over_provider
 
     events, _, _ = extract_events(_blocks(), _translons())
@@ -448,12 +444,16 @@ def test_score_events_over_provider_empty_coverage_skips():
     out = _score_events_over_provider(
         events,
         _FakeProvider(empty_cov),
-        site="A",
+        site="P",
         group="g",
         tier="t",
-        thr=DEFAULT_THRESHOLDS,
+        params=DEFAULT_PARAMS,
     )
-    assert out.is_empty()
+    assert out.height == events.height
+    assert out["n_reads"].sum() == 0
+    assert apply_aspect_calls(out)["eligibility"].unique().to_list() == ["INSUFFICIENT"]
+    measured = out.filter(pl.col("aspect") != "junction")
+    assert measured["unavailable_reason"].is_null().all()
 
 
 # ===========================================================================

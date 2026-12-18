@@ -3,7 +3,7 @@
 
 These are evidence, not headline metrics (see scoring_model.md) -- riding in
 `boundary_axes_by_flank`, per flank length, both sides of the boundary. The
-one place they *can* change behaviour is `_decide_step`'s borderline band,
+one place they *can* change behaviour is `decide_step`'s borderline band,
 covered separately in this file and in test_splice_aware_flank.py.
 """
 
@@ -12,11 +12,11 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from TranslonScorer.model import ScoreThresholds
+from TranslonScorer.model import MeasurementParams
+from TranslonScorer.policy import decide
 from TranslonScorer.scoring.aspects import (
     _boundary_axes_for_flank,
     _breadth,
-    _codon_bins,
     _dropoff_after_share,
     _dropoff_continuity,
     _dropoff_significance,
@@ -27,20 +27,21 @@ from TranslonScorer.scoring.aspects import (
     score_initiation_event,
     score_termination_event,
 )
+from TranslonScorer.scoring.primitives import codon_bins
 
-_THR = ScoreThresholds()
+_PARAMS = MeasurementParams()
 
 
 def test_codon_bins_frame0_is_first_of_each_triple():
     coverage = {0: 10.0, 1: 1.0, 2: 1.0, 3: 20.0, 4: 2.0, 5: 2.0}
-    total, frame0 = _codon_bins(coverage, list(range(6)))
+    total, frame0 = codon_bins(coverage, list(range(6)))
     assert total.tolist() == [12.0, 24.0]
     assert frame0.tolist() == [10.0, 20.0]
 
 
 def test_codon_bins_drops_trailing_partial_codon():
     coverage = {p: 1.0 for p in range(8)}
-    total, _ = _codon_bins(coverage, list(range(8)))
+    total, _ = codon_bins(coverage, list(range(8)))
     assert len(total) == 2  # 8 // 3, trailing 2 positions dropped
 
 
@@ -186,16 +187,19 @@ def test_periodicity_resolves_ambiguous_on_minus_strand_too():
     start_pos = 199
     coverage = {p: (30.0 if (start_pos - p) % 3 == 0 else 5.0) for p in range(100, 200)}
     coverage.update({p: 8.0 for p in range(200, 260)})  # leader: flat, non-periodic
-    s = score_initiation_event(start_pos, -1, coverage, thr=_THR)
+    s = score_initiation_event(start_pos, -1, coverage, params=_PARAMS)
     assert s["metric"] < 2.0  # depth step alone is honestly weak
-    assert s["call"] == "SUPPORTED"
-    assert s["periodicity_resolved_ambiguous"] is True
+    assert decide("init", s) == {
+        "eligibility": "ELIGIBLE",
+        "call": "SUPPORTED",
+        "call_reason": "borderline_step_periodic",
+    }
 
 
 def test_score_initiation_event_carries_boundary_axes_by_flank():
     coverage = {p: (30.0 if p % 3 == 0 else 5.0) for p in range(100, 200)}
-    s = score_initiation_event(100, 1, coverage, thr=_THR)
-    assert set(s["boundary_axes_by_flank"]) == {9, 18, 30, 60}
+    s = score_initiation_event(100, 1, coverage, params=_PARAMS)
+    assert set(s["boundary_axes_by_flank"]) == {6, 9, 18, 30, 60}
     for axes in s["boundary_axes_by_flank"].values():
         assert "periodicity_body" in axes
 
@@ -210,10 +214,10 @@ def test_score_termination_event_minus_strand_spliced_does_not_crash():
     coverage.update({p: 6.0 for p in range(-40, 20)})
     splice_ctx = {("chr1", "-"): [(20, 100)]}
     s = score_termination_event(
-        100, -1, coverage, thr=_THR, chrom="chr1", splice_context=splice_ctx
+        100, -1, coverage, params=_PARAMS, chrom="chr1", splice_context=splice_ctx
     )
     assert s["flank_spliced"] is True
-    assert set(s["boundary_axes_by_flank"]) == {9, 18, 30, 60}
+    assert set(s["boundary_axes_by_flank"]) == {6, 9, 18, 30, 60}
 
 
 # ---------------------------------------------------------------------------
@@ -301,7 +305,7 @@ def test_score_termination_event_carries_dropoff_significance_fields():
     term_pos = 199
     coverage = {p: (30.0 if (term_pos - p) % 3 == 0 else 5.0) for p in range(100, 200)}
     coverage.update({p: 8.0 for p in range(200, 260)})
-    s = score_termination_event(term_pos, 1, coverage, thr=_THR)
+    s = score_termination_event(term_pos, 1, coverage, params=_PARAMS)
     assert "dropoff_significance_p" in s
     assert "dropoff_continuity_p" in s
     assert "dropoff_after_share" in s

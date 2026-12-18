@@ -15,11 +15,6 @@ from TranslonScorer.counts.schema import FIVE_PRIME_COUNT_SCHEMA, JUNCTION_COUNT
 DATA_DIR = Path(__file__).parent.parent / "data" / "global_partitioned"
 ALIGNMENTS_PREBUILT = Path("/tmp/alignments_test")
 
-pytestmark = pytest.mark.skipif(
-    not DATA_DIR.exists() or not ALIGNMENTS_PREBUILT.exists(),
-    reason="local cohort data or alignment build not present",
-)
-
 KEY = VersionKey("GRCh38.p14", "testcfg", "GENCODE_v44", "2026-06", "unique_only")
 
 
@@ -45,6 +40,8 @@ def test_junc_schema_field_names():
 
 @pytest.fixture(scope="module")
 def count_dir(tmp_path_factory):
+    if not DATA_DIR.exists() or not ALIGNMENTS_PREBUILT.exists():
+        pytest.skip("local cohort data or alignment build not present")
     out = tmp_path_factory.mktemp("l1_out")
     build_counts(
         ALIGNMENTS_PREBUILT,
@@ -173,6 +170,10 @@ def test_resumable(count_dir):
     assert elapsed < 20, f"re-build took {elapsed:.1f}s — checkpoint not working?"
 
 
+@pytest.mark.skipif(
+    not DATA_DIR.exists() or not ALIGNMENTS_PREBUILT.exists(),
+    reason="local cohort data or alignment build not present",
+)
 def test_version_key_mismatch_raises(tmp_path):
     """build_counts must refuse to run against an the alignment table with a different version key."""
     wrong_key = VersionKey("hg19", "other", "GENCODE_v44", "2026-06", "unique_only")

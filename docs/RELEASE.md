@@ -175,17 +175,58 @@ git branch -f dev main && git push origin dev
 
 ## 7. Remaining before 1.0
 
-- Make `mypy` fatal (drop `|| true` in `ci.yml`). 229 errors outstanding,
-  overwhelmingly `X | None` passed into non-optional parameters.
-- Un-skip the contract tests in `tests/test_alignments.py` and
-  `tests/test_counts.py`. Both carry a module-level `skipif` on the local
-  `data/global_partitioned` cohort, so all 29 skip in CI — including the ones
-  their own comments call "contract tests (fast, no I/O beyond schema
-  inspection)", which need no cohort data. The provenance backbone (VersionKey,
-  schemas) currently has zero CI coverage.
-- Decide whether `requires-python` needs an upper bound.
+- Type checking is now fatal in `.github/workflows/ci.yml`, and
+  `uv run mypy TranslonScorer` passes with no errors. Keep the gate enabled for
+  future changes.
+- Seven cohort-independent alignment/count contract tests are active without
+  local cohort data. The remaining 22 tests in those files genuinely require
+  the `data/global_partitioned` cohort; run them before a release claiming
+  matrix support.
+- `requires-python` is pinned to `>=3.11,<3.13`: `zarr>=3.1` requires Python
+  3.11+, while `numpy<2` and `pysam==0.22.1` hit C-ABI incompatibilities on
+  Python 3.13 (`pysam.libcalignedsegment.CMATCH`). CI covers Python 3.11 and
+  3.12.
 
-## 8. Post-mortem: why v0.2.0 and v0.3.0 never published
+## 8. v0.4.0 release scope: stable infrastructure vs experimental annotation
+
+v0.4.0 stabilises the measurement, sharding, validation, and workflow-boundary
+infrastructure while keeping downstream biological annotation policies clearly
+marked as experimental:
+
+### Stable production infrastructure (v0.4.0)
+
+- **Sequence-derived candidate stores:** `index-transcript-models`,
+  `build-splice-context`, and `generate-candidates` (profile-independent
+  transcriptome ORF enumeration from GTF + indexed FASTA, partitioned Parquet
+  candidates with optional BED12 export, deterministic IDs, and reference-CDS
+  membership metadata).
+- **Event extraction and sharding:** `extract-events` (including chunked,
+  chromosome-complete `--candidates-dir` + `--splice-context-json` mode),
+  `list-event-partitions`, `shard-events`, and `assemble-score-store`
+  (symlink-only shard views, streaming SHA-256 assembly provenance, and
+  cross-shard validation).
+- **Measurement-only scoring:** `score-bigwig`, `score-bams`, and
+  `score-matrix` with streaming/batched execution (`--batch-rows`, `--resume`),
+  cross-batch overlap resolution, splice-context coverage fetching, and
+  explicit `unavailable_reason` / `testability_reason` contracts
+  (`chromosome_not_found`, `provider_cannot_measure`).
+- **Store validation and provenance:** bounded-memory `validate-store`,
+  append-only `data_version=` / `run_id` provenance, and measurement-level
+  invariance across batch sizes and chromosome sharding.
+- **Orchestration boundary:** `nextflow/` DSL2 modules/subworkflows calling
+  the stable CLI contract without coupling to internal Parquet schemas.
+
+### Experimental / evolving layer (not yet frozen for 1.0)
+
+- **Annotation policies and strategies (`TranslonScorer/annotation/`,
+  `translon_annotation/policies/`, `translonscorer annotate`):** versioned
+  policy bundles (`--policy-dir`), event-level derived test caching
+  (`--derived-cache-dir`), and the 17 exploratory benchmark strategies remain
+  under active calibration and comparative evaluation. Their schemas and
+  biological thresholds are versioned independently from the measurement store
+  and may evolve across minor releases without requiring re-scoring.
+
+## 9. Post-mortem: why v0.2.0 and v0.3.0 never published
 
 Three release runs, three failures, no package on PyPI:
 

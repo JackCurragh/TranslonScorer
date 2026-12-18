@@ -41,9 +41,26 @@ def _blocks_from_gtf(gtf_path: str, feature_type: str) -> pl.DataFrame:
         .with_columns(
             (pl.col("start").cast(pl.Int64) - 1).alias("start"),
             pl.col("stop").cast(pl.Int64).alias("stop"),
-            pl.col("attributes").str.extract(r'transcript_id "([^"]*)"').alias("tran_id"),
-            pl.col("attributes").str.extract(r'gene_id "([^"]*)"').alias("gene_id"),
+            # Accept both quoted GTF attributes and key=value GFF3
+            # attributes. GFF3 uses Parent for the transcript relationship;
+            # the value may contain multiple comma-separated parents.
+            pl.coalesce(
+                [
+                    pl.col("attributes").str.extract(r'transcript_id "([^"]*)"'),
+                    pl.col("attributes").str.extract(r"(?:^|;)Parent=([^;]+)"),
+                    pl.col("attributes").str.extract(r"(?:^|;)transcript_id=([^;]+)"),
+                ]
+            ).alias("tran_id"),
+            pl.coalesce(
+                [
+                    pl.col("attributes").str.extract(r'gene_id "([^"]*)"'),
+                    pl.col("attributes").str.extract(r"(?:^|;)(?:gene_id|gene)=([^;]+)"),
+                ]
+            ).alias("gene_id"),
         )
+        .with_columns(pl.col("gene_id").fill_null(pl.col("tran_id")))
+        .with_columns(pl.col("tran_id").str.split(","))
+        .explode("tran_id")
         .collect()
     )
     # Guard against a malformed GTF attribute column. If not a single feature row

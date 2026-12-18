@@ -35,16 +35,20 @@ def parse_read_id(qname: str) -> Optional[int]:
 
 
 # ---------------------------------------------------------------------------
-# Chromosome name normalisation
+# Mapping uniqueness
 # ---------------------------------------------------------------------------
 
 
-def normalise_chrom(chrom: str, bam_refs: set) -> Optional[str]:
-    """Return the BAM-reference name matching `chrom`, handling chr-prefix mismatches."""
-    if chrom in bam_refs:
-        return chrom
-    alt = f"chr{chrom}" if not chrom.startswith("chr") else chrom[3:]
-    return alt if alt in bam_refs else None
+def is_unique(rec) -> bool:
+    """Uniquely-mapped read. Prefer the NH tag (NH==1); fall back to STAR's
+    unique MAPQ of 255 when NH is absent. (MAPQ==0 alone is wrong: STAR gives
+    multimappers MAPQ 3/1/0, so it keeps 2–4-locus multimappers.)"""
+    try:
+        if rec.has_tag("NH"):
+            return int(rec.get_tag("NH")) == 1
+    except (KeyError, ValueError):
+        pass
+    return rec.mapping_quality == 255
 
 
 # ---------------------------------------------------------------------------
@@ -150,6 +154,10 @@ def readbam(
         bamfile = ox.read_bam(bampath)
         log_info("BAM read via oxbow")
         df = pl.read_ipc(bamfile)
+        if "flag" in df.columns:
+            df = df.filter((pl.col("flag").cast(pl.Int64) & 4) == 0)
+        if "pos" in df.columns:
+            df = df.with_columns((pl.col("pos").cast(pl.Int64) - 1).alias("pos"))
     else:
         log_info("oxbow unavailable; using pysam")
         rows = []

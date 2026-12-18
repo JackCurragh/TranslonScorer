@@ -31,6 +31,14 @@ class OffsetParams:
     method: str = "metagene"  # "metagene" | "file" | "global"
     global_offset: int = 12  # used when method == "global" (P-site)
     offsets_file: Optional[str] = None
+    # Per-read-length QC (docs/evidence_architecture.md §4.8): a length is kept
+    # only if this fraction of its reads land in frame over the reference blocks.
+    min_length_frame_fraction: float = 0.5
+    min_length_reads: int = 100  # reads per length needed to calibrate or judge it
+    max_calibration_blocks: int = 500  # longest reference blocks used
+    # A start-codon peak fixes a read length's codon register only when it beats
+    # the next in-frame candidate at this one-sided binomial level.
+    register_alpha: float = 0.05
 
 
 # ---------------------------------------------------------------------------
@@ -39,37 +47,28 @@ class OffsetParams:
 
 
 @dataclass(frozen=True)
-class ScoreThresholds:
-    version: str = "v1"
-    min_reads: float = 20.0  # eligibility floor (all aspects)
-    init_rise: float = 1.00  # log2 fold-change (body vs leader) for SUPPORTED start
-    term_drop: float = 1.00  # log2 fold-change (body vs UTR) for SUPPORTED stop
-    step_pseudocount: float = 1.0  # density floor α in log2FC — de-saturates
-    flank_peakiness: float = 6.0  # evidence-only review flag
-    instability: float = 0.40  # evidence-only review flag
-    elong_in_frame: float = 0.50  # in-frame fraction for SUPPORTED elongation
-    elong_breadth: float = 0.20  # fraction of in-frame codons covered
-    elong_identifiability: float = 0.50  # contended attribution below this → AMBIGUOUS
-    junc_min_spanning: float = 20.0  # spanning reads for SUPPORTED junction
-    mappability_low: float = 0.50  # map_track_mean below this -> map_track_low=True (evidence-only)
-    periodicity_min_codons: int = 5  # per-side codon floor for the boundary significance test
-    periodicity_significance_alpha: float = 0.05  # periodicity_p below this counts as "significant"
-    periodicity_min_agree_frac: float = 0.5  # fraction of flank lengths that must agree to
-    # resolve an AMBIGUOUS init/term call to SUPPORTED via periodicity (see _decide_step)
+class MeasurementParams:
+    """How measurements are made — method parameters versioned with the scorer
+    (docs/evidence_architecture.md §23). Never a cut-off on a result: calls and
+    their cut-offs live in ``policy.AspectCallPolicy``."""
 
-    # --- significance_testing_plan.md: per-aspect lens batteries (first-pass,
-    # unvalidated against a real cohort -- see docs/significance_testing_results.md) ---
-    cif_codon_min_reads: int = 10  # per-codon reads floor for cif_codon_significance
-    lens_agree_frac: float = 0.5  # fraction of an aspect's lenses that must agree for
-    # "battery passed" in attribution (2 of 3 default; junction uses all-of-2, see
-    # ATTRIBUTION_MIN_AGREE_FRAC overrides in scoring/attribution.py)
+    # v2: codon breadth; stop windows codon-aligned. v3: starts read at the P-site,
+    # elongation and stops at the A-site; no count tests on track units. v4: window
+    # profile shape, local frame windows, stop/start-local peaks, bleed inputs.
+    # v5: every row names its assay; initiation-enriched assays (LTM, HARR).
+    # v6: configurable boundary scales, including a short descriptive window,
+    # observable/testable codon denominators, and explicit frame-shape evidence.
+    version: str = "v6"
+    # Six nt is deliberately retained for local start behaviour only: it is two
+    # codons and cannot support the normal periodicity/uniformity tests.
+    boundary_flanks_nt: Tuple[int, ...] = (6, 9, 18, 30, 60)
+    step_pseudocount: float = 1.0  # density floor α in the boundary log2 change
+    periodicity_min_codons: int = 5  # per-side codon floor for the boundary share tests
+    codon_test_min_reads: int = 10  # reads a codon needs before its frame is tested
+    codon_test_alpha: float = 0.05  # per-codon level behind cif_significance
     elong_uniformity_min_codons: int = 5  # per-half codon floor, elongation body-split test
-    init_uniformity_gini_max: float = 0.6  # gini_body_inframe below this counts as "uniform"
-    cif_level_min_frac: float = 0.5  # cif_significance.frac_significant floor for CIF "Level" lens
-    cif_contiguity_max_run_frac: float = 0.7  # cif_contiguity.max_run_frac below this
-    # counts as "scattered" (not clustered) for CIF's Uniformity lens
-    mappability_confidence_penalty: float = 0.7  # elongation confidence multiplier when
-    # map_track_low is set -- downweight, never gate (significance_testing_plan.md §2/item 8)
+    frame_window_codons: int = 20  # codons per local frame window along a block
+    long_gap_codons: int = 10  # a run of empty codons at least this long is a "long gap"
 
 
 # ---------------------------------------------------------------------------

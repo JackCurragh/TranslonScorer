@@ -3,14 +3,16 @@ name: Release
 # The single release path. Pushing a `vX.Y.Z` tag (which `bump2version`
 # creates) produces, in this order and only if each step passes:
 #
+#   verify  -> the tagged commit is on main, and the tag matches the version in
+#              TranslonScorer/__init__.py and CITATION.cff
 #   gate    -> the full CI gate, re-run on the tag (calls ci.yml; not a copy)
 #   pypi    -> sdist + wheel to PyPI via Trusted Publishing (OIDC, no token)
 #   image   -> ghcr.io/<owner>/translonscorer:vX.Y.Z, :X.Y and :latest
 #   release -> a GitHub Release with the distributions attached
 #
 # `:latest` means "the most recent release" and is written here only. The tip
-# of main is published as `:main` / `:sha-<short>` by ci.yml. Nothing else in
-# the repo pushes a container tag.
+# of dev is published as `:dev` by ci.yml. Nothing else in the repo pushes a
+# container tag.
 #
 # One-time PyPI setup is in docs/RELEASE.md §4 and is already done: the
 # Trusted Publisher binding and the `pypi` environment are proven working (the
@@ -26,8 +28,34 @@ permissions:
   contents: read
 
 jobs:
+  verify:
+    name: Verify tag
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Tagged commit is on main
+        run: |
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::$GITHUB_REF_NAME ($GITHUB_SHA) is not on main. Fast-forward main to it and push main before the tag (docs/RELEASE.md)."
+            exit 1
+          fi
+
+      - name: Tag matches the package and citation versions
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          pkg=$(sed -nE 's/^__version__ = "([^"]+)".*/\1/p' TranslonScorer/__init__.py)
+          cff=$(sed -nE 's/^version: *"?([^"]+)"?$/\1/p' CITATION.cff)
+          echo "tag=$tag package=$pkg citation=$cff"
+          [ "$tag" = "$pkg" ] || { echo "::error::tag $GITHUB_REF_NAME does not match TranslonScorer.__version__ ($pkg)"; exit 1; }
+          [ "$tag" = "$cff" ] || { echo "::error::tag $GITHUB_REF_NAME does not match CITATION.cff version ($cff)"; exit 1; }
+
   gate:
     name: CI gate
+    needs: verify
     uses: ./.github/workflows/ci.yml
     # A called workflow's jobs may not request more than the calling job
     # grants, and GitHub validates that at STARTUP -- before any job-level

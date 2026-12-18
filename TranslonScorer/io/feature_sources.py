@@ -25,6 +25,7 @@ from_fasta     — de-novo ORFs found in FASTA records (single-block, both stran
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import List, Optional, Tuple
 
 import polars as pl
@@ -45,6 +46,143 @@ _TRANSLONS_SCHEMA = {
     "bed_end": pl.Int64,
     "seq_region_strand": pl.Int64,
 }
+
+
+def from_feature_set(feature_set_dir: str) -> Tuple[pl.DataFrame, pl.DataFrame]:
+    """Read a validated canonical feature set.
+
+    A feature set is a directory containing ``translons.parquet`` and
+    ``blocks.parquet``.  This is deliberately a small interchange format: it
+    lets callers reuse an already-normalised annotation without routing it
+    through a lossy BED12 export or an annotation database.  Extra columns are
+    ignored, but the canonical columns and basic relational invariants are
+    checked here so malformed stores fail before event extraction.
+    """
+    root = Path(feature_set_dir)
+    if not root.is_dir():
+        raise ValueError(f"feature set is not a directory: {feature_set_dir}")
+    missing = [
+        name for name in ("translons.parquet", "blocks.parquet") if not (root / name).is_file()
+    ]
+    if missing:
+        raise ValueError(f"feature set is missing required file(s): {', '.join(missing)}")
+
+    translons = pl.read_parquet(root / "translons.parquet")
+    blocks = pl.read_parquet(root / "blocks.parquet")
+    _validate_feature_set_frame("translons", translons, _TRANSLONS_SCHEMA)
+    _validate_feature_set_frame("blocks", blocks, _BLOCKS_SCHEMA)
+    if translons.is_empty() or blocks.is_empty():
+        raise ValueError("feature set must contain at least one translon and one block")
+
+    t_ids = set(translons["translon_id"].to_list())
+    b_ids = set(blocks["translon_id"].to_list())
+    missing_translons = sorted(b_ids - t_ids)
+    if missing_translons:
+        raise ValueError(
+            "blocks reference translon_id values absent from translons.parquet: "
+            + ", ".join(map(str, missing_translons[:5]))
+        )
+    if blocks.is_duplicated().any():
+        raise ValueError("blocks.parquet contains duplicate rows")
+    if blocks.select(["translon_id", "translation_block_rank"]).is_duplicated().any():
+        raise ValueError("blocks.parquet contains duplicate (translon_id, translation_block_rank)")
+
+    # Ranks are semantic, not just labels: they define 5'→3' transcription
+    # order. Validate contiguity and genomic direction before event derivation
+    # so a malformed interchange file cannot silently change frame/phase.
+    ordered_blocks = blocks.sort(["translon_id", "translation_block_rank"]).with_columns(
+        pl.col("translation_block_rank")
+        .cum_count()
+        .over("translon_id")
+        .alias("expected_block_rank"),
+        pl.col("bed_start").shift(1).over("translon_id").alias("previous_start"),
+        pl.col("bed_end").shift(1).over("translon_id").alias("previous_end"),
+    )
+    if ordered_blocks.filter(
+        pl.col("translation_block_rank") != pl.col("expected_block_rank")
+    ).height:
+        raise ValueError("blocks.parquet ranks are not contiguous from 1")
+
+    order_violations = ordered_blocks.filter(
+        (
+            (pl.col("seq_region_strand") == 1)
+            & (
+                (pl.col("bed_start") <= pl.col("previous_start"))
+                | (pl.col("previous_end") > pl.col("bed_start"))
+            )
+        )
+        | (
+            (pl.col("seq_region_strand") == -1)
+            & (
+                (pl.col("bed_start") >= pl.col("previous_start"))
+                | (pl.col("bed_end") > pl.col("previous_start"))
+            )
+        )
+    )
+    if not order_violations.is_empty():
+        raise ValueError("blocks.parquet blocks are not in non-overlapping transcription order")
+
+    # A block list is transcription-ordered, but coordinates remain genomic.
+    # Check its per-feature metadata agrees with the translon record and that
+    # the span is exactly the block envelope.
+    summary = blocks.group_by("translon_id").agg(
+        pl.col("bed_chrom").n_unique().alias("n_chrom"),
+        pl.col("seq_region_strand").n_unique().alias("n_strand"),
+        pl.col("bed_start").min().alias("min_start"),
+        pl.col("bed_end").max().alias("max_end"),
+        pl.col("bed_chrom").first().alias("block_chrom"),
+        pl.col("seq_region_strand").first().alias("block_strand"),
+    )
+    checked = translons.join(summary, on="translon_id", how="left")
+    bad = checked.filter(
+        (pl.col("n_chrom") != 1)
+        | (pl.col("n_strand") != 1)
+        | (pl.col("bed_start") != pl.col("min_start"))
+        | (pl.col("bed_end") != pl.col("max_end"))
+        | (pl.col("bed_chrom") != pl.col("block_chrom"))
+        | (pl.col("seq_region_strand") != pl.col("block_strand"))
+        | pl.col("n_chrom").is_null()
+    )
+    if not bad.is_empty():
+        ids = bad["translon_id"].head(5).to_list()
+        raise ValueError(
+            "translons.parquet does not match its block envelope for translon_id: "
+            + ", ".join(map(str, ids))
+        )
+
+    return (
+        blocks.select(list(_BLOCKS_SCHEMA)),
+        translons.select(list(_TRANSLONS_SCHEMA)),
+    )
+
+
+def _validate_feature_set_frame(name: str, frame: pl.DataFrame, schema: dict) -> None:
+    missing = [column for column in schema if column not in frame.columns]
+    if missing:
+        raise ValueError(f"{name}.parquet is missing required column(s): {', '.join(missing)}")
+    for column in schema:
+        if frame[column].null_count():
+            raise ValueError(f"{name}.parquet column {column!r} contains null values")
+    if frame["translon_id"].cast(pl.Utf8).str.len_chars().eq(0).any():
+        raise ValueError(f"{name}.parquet contains an empty translon_id")
+    if name == "translons" and frame["translon_id"].n_unique() != frame.height:
+        raise ValueError("translons.parquet contains duplicate translon_id values")
+    if name == "blocks":
+        if frame.filter(
+            (pl.col("bed_start") < 0)
+            | (pl.col("bed_end") <= pl.col("bed_start"))
+            | (pl.col("block_length_nt") != pl.col("bed_end") - pl.col("bed_start"))
+            | (~pl.col("seq_region_strand").is_in([-1, 1]))
+            | (pl.col("translation_block_rank") < 0)
+        ).height:
+            raise ValueError("blocks.parquet contains invalid coordinates, strand, rank, or length")
+    else:
+        if frame.filter(
+            (pl.col("bed_start") < 0)
+            | (pl.col("bed_end") <= pl.col("bed_start"))
+            | (~pl.col("seq_region_strand").is_in([-1, 1]))
+        ).height:
+            raise ValueError("translons.parquet contains invalid coordinates or strand")
 
 
 def _explode_per_tx(per_tx: pl.DataFrame) -> Tuple[pl.DataFrame, pl.DataFrame]:

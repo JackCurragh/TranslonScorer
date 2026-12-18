@@ -9,20 +9,16 @@ Design constraints
   'A' column the provider may pass those directly; otherwise A = P + 3.
 - Aggregation happens *after* per-sample/per-length offsets are applied; the
   caller folds/merges profiles, not this module.
-- Prefix-sum helpers for vectorised range queries live here (the scoring layer
-  imports them from this module or from `scoring/run.py` which re-exports them).
 
 Public API
 ----------
 apply_offsets(reads_df, offset_table, *, site, keep_length) → tidy profiles
 size_factors(profiles, sample_col)                          → {sample: float}
-_prefix_sums(cov_pos, cov_cnt)        → (pos_arr, cum_all, cum_frame)
-_range_sums(pos_arr, cum_all, cum_f, starts, ends) → (total, frames, covered)
 """
 
 from __future__ import annotations
 
-from typing import Dict, List, Tuple
+from typing import Dict, Tuple
 
 import numpy as np
 import polars as pl
@@ -156,7 +152,8 @@ def size_factors(
         .pivot(values="count", index="pos", on=sample_col)
         .fill_null(0.0)
     )
-    mat = wide.drop("pos").to_numpy().astype(float)
+    ordered_cols = [str(s) for s in samples]
+    mat = wide.select(ordered_cols).to_numpy().astype(float)
     log_mat = np.log(mat + eps)
     geo_mean = log_mat.mean(axis=1)
     nz = geo_mean > np.log(eps * 10)
@@ -169,70 +166,3 @@ def size_factors(
     sf = np.median(ratios, axis=0)
     sf[sf <= 0] = 1.0
     return {str(s): float(f) for s, f in zip(samples, sf)}
-
-
-# ---------------------------------------------------------------------------
-# Prefix-sum helpers for vectorised coverage range queries
-# (the scoring layer imports from scoring/run.py which re-exports these)
-# ---------------------------------------------------------------------------
-
-
-def _prefix_sums(
-    cov_pos: np.ndarray,
-    cov_cnt: np.ndarray,
-) -> Tuple[np.ndarray, np.ndarray, List]:
-    """Build prefix-sum arrays for O(1) frame-aware range queries.
-
-    Parameters
-    ----------
-    cov_pos : int64 array of positions with coverage (need not be sorted).
-    cov_cnt : float64 array of counts at those positions.
-
-    Returns
-    -------
-    (p, cum_all, cum_f)
-    p       : positions sorted ascending (int64).
-    cum_all : cumulative sum of all counts; length = n+1, cum_all[0] = 0.
-    cum_f   : list of 3 cumulative-sum arrays, one per mod-3 frame.
-              cum_f[k] is the cumulative sum of counts at positions where
-              pos % 3 == k; same length convention as cum_all.
-    """
-    order = np.argsort(cov_pos, kind="stable")
-    p = cov_pos[order].astype(np.int64)
-    c = cov_cnt[order].astype(np.float64)
-    fr = np.mod(p, 3)
-    cum_all = np.concatenate([[0.0], np.cumsum(c)])
-    cum_f = [np.concatenate([[0.0], np.cumsum(np.where(fr == f, c, 0.0))]) for f in range(3)]
-    return p, cum_all, cum_f
-
-
-def _range_sums(
-    p: np.ndarray,
-    cum_all: np.ndarray,
-    cum_f: List,
-    starts: np.ndarray,
-    ends: np.ndarray,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Vectorised range-sum query over prefix arrays from _prefix_sums.
-
-    Parameters
-    ----------
-    p       : sorted positions from _prefix_sums.
-    cum_all : cumulative-all from _prefix_sums.
-    cum_f   : list of 3 per-frame cumulative arrays from _prefix_sums.
-    starts  : int array of query range starts (inclusive).
-    ends    : int array of query range ends (exclusive).
-
-    Returns
-    -------
-    (total, frames, covered)
-    total   : float array — total counts in each [start, end) range.
-    frames  : float array of shape [n, 3] — per-frame counts in each range.
-    covered : int array   — number of covered positions in each range.
-    """
-    lo = np.searchsorted(p, starts, side="left")
-    hi = np.searchsorted(p, ends, side="left")
-    total = cum_all[hi] - cum_all[lo]
-    frames = np.stack([cum_f[f][hi] - cum_f[f][lo] for f in range(3)], axis=-1)
-    covered = hi - lo
-    return total, frames, covered

@@ -1,0 +1,15 @@
+architecture_version: v1
+name: relationship-aware-translon-annotation
+candidate_set: TransCODE_GENCODE_v45_comprehensive
+coordinate_build: hg38
+datasets:
+  - bodymap
+  - ribocrypt
+stages:
+  - inventory
+  - event_metrics
+  - observability
+  - event_calls
+  - competition
+  - category_assignment
+  - report

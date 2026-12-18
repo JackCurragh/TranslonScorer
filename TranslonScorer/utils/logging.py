@@ -21,7 +21,8 @@ def setup_logging(level: int = logging.INFO) -> None:
         level=level,
         format="%(asctime)s - %(levelname)s - %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
-        stream=sys.stdout,
+        # stdout is reserved for deliberate machine-readable command output.
+        stream=sys.stderr,
     )
 
 

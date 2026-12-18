@@ -35,7 +35,7 @@ def change_point_analysis(offset_df):
         chunk_lengths = unique_lengths[chunk_start:chunk_end]
 
         # Filter DataFrame for current chunk of lengths
-        chunk_df = offset_df.filter(pl.col("length").is_in(chunk_lengths))
+        chunk_df = offset_df.filter(pl.col("length").is_in(chunk_lengths.implode()))
 
         for length in chunk_lengths:
             # Get data for this length and sort
@@ -171,7 +171,7 @@ def orfrelativeposition(annotation, df, cds_df=None):
     codingorfs = codingorfs.join(cds_df, on="tran_id")
     codingorfs = codingorfs.with_columns(
         pl.struct(["start", "stop", "tran_start", "tran_stop"])
-        .apply(lambda row: classify_orf(row))
+        .map_elements(classify_orf, return_dtype=pl.Utf8)
         .alias("type")
     ).select(pl.all().exclude("tran_start", "tran_stop"))
 

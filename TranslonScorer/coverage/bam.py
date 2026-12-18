@@ -7,7 +7,8 @@ Architecture contract (non-negotiable)
    called lazily and its result cached; downstream `coverage()` calls reuse
    the cached offset table without recomputing.
 2. Profile generation is then pure: reads + offset table + site → positions.
-   The pure function `coverage.psite_profile.apply_offsets` is used for this.
+   Offsets are applied per read by `coverage.psite_profile.site_position`;
+   read lengths without a calibrated offset are skipped, never defaulted.
 3. A-site = P-site + 3 nt by default unless the offset table specifies a
    distinct A-site column (future extension).
 4. Unique mappers by default; multimappers recorded in mappability_ledger.
@@ -20,19 +21,44 @@ oxbow   — optional faster reader (falls back to pysam when unavailable)
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
+import numpy as np
 import polars as pl
 
-from TranslonScorer.coverage.base import MAPPABILITY_LEDGER_SCHEMA
+from TranslonScorer.coverage.base import (
+    MAPPABILITY_LEDGER_SCHEMA,
+    ProviderReadError,
+    file_identity,
+)
 from TranslonScorer.coverage.psite_profile import site_position
+from TranslonScorer.io.bam import cigar_blocks, is_unique
+from TranslonScorer.io.junctions import JunctionReadPolicy, junction_reads
 from TranslonScorer.model import OffsetParams, Region
-from TranslonScorer.offsets import global_offsets, make_offset_table, metagene_offsets
+from TranslonScorer.offsets import (
+    frame_consistent_offsets,
+    length_frame_qc,
+    make_offset_table,
+    plausible_offset_range,
+    start_codon_offsets,
+    usable_read_length,
+)
+from TranslonScorer.scoring.primitives import abs_frame
+from TranslonScorer.utils.chrom import resolve_chrom
+from TranslonScorer.utils.logging import log_warning
+from TranslonScorer.utils.narrow import as_int
 
 PathLike = Union[str, Path]
 
-_JUNC_OVERHANG = 6  # min flanking aligned length for confident junction span
+# How much of the absolute codon register each calibration source establishes.
+_REGISTER = {
+    "metagene_start_codons": "calibrated",
+    "frame_consistency": "ambiguous_mod3",
+    "file": "supplied",
+    "global": "assumed",
+}
 
 
 class BamSetProvider:
@@ -53,7 +79,16 @@ class BamSetProvider:
     transcriptome : True if BAMs are transcriptome-mapped (reads projected to
                    genome coordinates via exon_df before profiling).
     sample_names  : optional list of sample names (one per BAM in order).
+    start_codons  : (chrom, first-nt position, strand) of ANNOTATED start codons
+                    for metagene calibration — never the candidates under test.
+    calibration_blocks : reference blocks (chrom, start, end, strand, phase) of
+                    known frame (annotated CDS, or the longest candidate
+                    elongation events) for frame-consistency calibration and
+                    per-read-length QC.
     """
+
+    capabilities = frozenset({"coverage", "strand", "read_length", "junctions"})
+    signal_unit = "raw_count"
 
     def __init__(
         self,
@@ -65,6 +100,7 @@ class BamSetProvider:
         transcriptome: bool = False,
         sample_names: Optional[List[str]] = None,
         start_codons: Optional[List[Tuple[str, int, int]]] = None,
+        calibration_blocks: Optional[pl.DataFrame] = None,
     ) -> None:
         self._bams = [Path(b) for b in bams]
         self._exon_df = exon_df
@@ -75,6 +111,8 @@ class BamSetProvider:
         # whole-sample evidence for metagene offset calibration. Required only
         # when offsets.method == "metagene".
         self._start_codons = start_codons or []
+        self._calibration_blocks = calibration_blocks
+        self._offset_report: Optional[dict] = None
         if transcriptome and exon_df is None:
             raise ValueError(
                 "transcriptome=True requires exon_df (transcript→genome exon "
@@ -97,45 +135,164 @@ class BamSetProvider:
     # ------------------------------------------------------------------
 
     def _calibrate_offsets(self) -> Dict[Path, Dict[int, int]]:
-        """Calibrate per-BAM per-read-length P-site offsets once.
+        """Calibrate per-BAM per-read-length P-site offsets once, then QC them.
 
-        Calls make_offset_table from offsets.py using the configured method
-        (global / file / metagene).  Returns {bam_path: {length: p_offset}}.
+        ``metagene``: from the 5' ends of reads around ANNOTATED start codons
+        (``start_codons``, from a calibration GTF) when given; otherwise the
+        offset that puts the most reads in frame over ``calibration_blocks``
+        (frame consistency — fixes the offset modulo 3, not the absolute codon
+        register, and the report says so). ``file``: per-length CSV.
+        ``global``: one flat offset for every usable length, logged, because a
+        flat offset degrades frame-resolved evidence.
 
-        This method is the KEY architectural guarantee: offsets are derived
-        from whole-sample evidence and never from locus profiles or scoring
-        regions.
+        Then, when ``calibration_blocks`` are available, a read length is kept
+        only if its reads land in frame at its chosen offset (per-length QC).
+        There is no silent fallback: a length without evidence is excluded, not
+        given a flat offset, and no usable length at all is an error.
+
+        Offsets come from whole-sample evidence, never from locus profiles or
+        scoring regions. The outcome is recorded by :meth:`offset_report`.
         """
         if self._offset_tables is not None:
             return self._offset_tables
 
+        p = self._offset_params
         tables: Dict[Path, Dict[int, int]] = {}
+        per_bam: Dict[str, dict] = {}
         for bam_path in self._bams:
-            if self._offset_params.method == "file":
-                table = make_offset_table(self._offset_params)
-            elif self._offset_params.method == "global":
-                table = make_offset_table(self._offset_params)
-            else:  # metagene
-                if not self._start_codons:
-                    from TranslonScorer.utils.logging import log_warning
-
-                    log_warning(
-                        f"metagene offsets need start_codons; falling back to "
-                        f"global offset={self._offset_params.global_offset} for {bam_path.name}"
+            hist = None
+            register: Optional[List[Dict[str, object]]] = None
+            if p.method == "metagene":
+                if self._transcriptome:
+                    raise ValueError(
+                        "metagene offsets are calibrated from genome-aligned reads; for "
+                        "transcriptome-aligned BAMs pass per-length offsets "
+                        "(--offset-method file) or a flat offset (--offset-method global) "
+                        "explicitly"
                     )
-                    table = global_offsets(self._offset_params)
+                if self._start_codons:
+                    if self._calibration_blocks is not None:
+                        hist = self._frame_histogram(bam_path, self._calibration_blocks)
+                    table, register = start_codon_offsets(
+                        self._build_metagene_histogram(bam_path), p, frame_hist=hist
+                    )
+                    source = "metagene_start_codons"
+                elif self._calibration_blocks is not None:
+                    hist = self._frame_histogram(bam_path, self._calibration_blocks)
+                    table = frame_consistent_offsets(hist, p)
+                    source = "frame_consistency"
                 else:
-                    hist = self._build_metagene_histogram(bam_path)
-                    # global base over usable lengths; metagene overrides where it
-                    # has evidence (avoids missing-length gaps).
-                    table = {
-                        **global_offsets(self._offset_params),
-                        **metagene_offsets(hist, self._offset_params),
-                    }
+                    raise ValueError(
+                        "metagene offsets need annotated start codons (--calibration-gtf) "
+                        "or reference blocks of known frame to calibrate against"
+                    )
+            else:
+                if p.method == "global":
+                    log_warning(
+                        f"flat P-site offset {p.global_offset} for every read length of "
+                        f"{bam_path.name}: frame-resolved evidence is only as good as that "
+                        f"single offset"
+                    )
+                table = make_offset_table(p)
+                source = p.method
+
+            qc = None
+            if self._calibration_blocks is not None and not self._transcriptome:
+                if hist is None:
+                    hist = self._frame_histogram(bam_path, self._calibration_blocks)
+                qc = length_frame_qc(hist, table, p)
+                table = {as_int(r["read_length"]): as_int(r["offset"]) for r in qc if r["kept"]}
+            if not table:
+                raise ValueError(
+                    f"no usable read length for {bam_path}: calibration ({source}) found no "
+                    f"length with an offset whose reads land in frame. Check the offset "
+                    f"method, the calibration reference and the library."
+                )
             tables[bam_path] = table
+            absolute_register = _REGISTER[source]
+            if register is not None:
+                kinds = {str(r["register"]) for r in register if as_int(r["read_length"]) in table}
+                if "unresolved" in kinds:
+                    absolute_register = "unresolved"
+                elif "neighbouring_lengths" in kinds:
+                    absolute_register = "calibrated_with_neighbouring_lengths"
+            per_bam[str(bam_path)] = {
+                "source": source,
+                "absolute_register": absolute_register,
+                "offsets": {str(k): v for k, v in sorted(table.items())},
+                "length_qc": qc,
+                "register": register,
+            }
 
         self._offset_tables = tables
+        self._offset_report = {"method": p.method, "per_bam": per_bam}
         return self._offset_tables
+
+    def offset_report(self) -> dict:
+        """What calibration did, per BAM: its source, whether the absolute codon
+        register was calibrated, the offset table and per-length QC. Calibrates
+        first if needed; written to the store as provenance."""
+        self._calibrate_offsets()
+        return self._offset_report or {"method": self._offset_params.method, "per_bam": {}}
+
+    def _frame_histogram(
+        self, bam_path: Path, blocks: pl.DataFrame
+    ) -> Dict[Tuple[int, int], Tuple[float, float]]:
+        """Reads over reference blocks of known frame, per (read length,
+        candidate offset): reads whose P-site lands in frame, and reads whose
+        P-site lands inside the block. Unique, primary, sense-strand reads of
+        usable lengths only, over the longest ``max_calibration_blocks`` blocks."""
+        import pysam
+
+        p = self._offset_params
+        chosen = (
+            blocks.with_columns((pl.col("end") - pl.col("start")).alias("_len"))
+            .filter(pl.col("_len") >= 90)
+            .sort("_len", descending=True)
+            .head(p.max_calibration_blocks)
+        )
+        acc: Dict[Tuple[int, int], List[float]] = {}
+        with pysam.AlignmentFile(str(bam_path), "rb") as bam:
+            refs = set(bam.references)
+            for chrom, start, end, strand, phase in chosen.select(
+                ["chrom", "start", "end", "strand", "phase"]
+            ).iter_rows():
+                fc = resolve_chrom(str(chrom), refs)
+                if fc is None:
+                    continue
+                expected = abs_frame(int(phase), int(strand))
+                five: List[int] = []
+                lengths: List[int] = []
+                for rec in bam.fetch(fc, int(start), int(end)):
+                    if rec.is_unmapped or rec.is_secondary or rec.is_supplementary:
+                        continue
+                    if self._multimap == "unique" and not is_unique(rec):
+                        continue
+                    if (-1 if rec.is_reverse else 1) != int(strand):
+                        continue
+                    length = rec.query_length or 0
+                    if rec.reference_end is None or not usable_read_length(length, p):
+                        continue
+                    five.append(rec.reference_end - 1 if rec.is_reverse else rec.reference_start)
+                    lengths.append(length)
+                if not five:
+                    continue
+                five_arr = np.asarray(five, dtype=np.int64)
+                len_arr = np.asarray(lengths, dtype=np.int64)
+                for length in np.unique(len_arr):
+                    ends5 = five_arr[len_arr == length]
+                    lo, hi = plausible_offset_range(int(length), p)
+                    for off in range(lo, hi + 1):
+                        psite = ends5 + off if strand > 0 else ends5 - off
+                        inside = (psite >= start) & (psite < end)
+                        total = float(inside.sum())
+                        if not total:
+                            continue
+                        in_frame = float((psite[inside] % 3 == expected).sum())
+                        slot = acc.setdefault((int(length), off), [0.0, 0.0])
+                        slot[0] += in_frame
+                        slot[1] += total
+        return {k: (v[0], v[1]) for k, v in acc.items()}
 
     def _build_metagene_histogram(self, bam_path: Path) -> pl.DataFrame:
         """Whole-BAM 5′-end metagene around annotated start codons.
@@ -152,13 +309,15 @@ class BamSetProvider:
         with pysam.AlignmentFile(str(bam_path), "rb") as bam:
             refs = set(bam.references)
             for chrom, spos, strand in self._start_codons:
-                fc = _resolve_chrom(chrom, refs)
+                fc = resolve_chrom(chrom, refs)
                 if fc is None:
                     continue
                 for rec in bam.fetch(fc, max(0, spos - win), spos + win):
                     if rec.is_unmapped or rec.is_secondary or rec.is_supplementary:
                         continue
-                    if self._multimap == "unique" and not _is_unique(rec):
+                    if self._multimap == "unique" and not is_unique(rec):
+                        continue
+                    if (-1 if rec.is_reverse else 1) != int(strand):
                         continue
                     length = rec.query_length or 0
                     if length == 0 or rec.reference_end is None:
@@ -229,19 +388,39 @@ class BamSetProvider:
             try:
                 with pysam.AlignmentFile(str(bam_path), "rb") as bam:
                     refs = set(bam.references)
+                    seen_alignments = set()
                     for region in regions:
-                        chrom = _resolve_chrom(region.chrom, refs)
+                        chrom = resolve_chrom(region.chrom, refs)
                         if chrom is None:
                             continue
                         for rec in bam.fetch(chrom, region.start, region.end):
                             if rec.is_unmapped or rec.is_secondary or rec.is_supplementary:
                                 continue
-                            if self._multimap == "unique" and not _is_unique(rec):
+                            if self._multimap == "unique" and not is_unique(rec):
                                 continue
+                            # Padded event windows can overlap.  pysam returns
+                            # an alignment once for every overlapping fetch, so
+                            # the same read would otherwise be counted twice
+                            # when event batches split those windows.  Include
+                            # alignment coordinates/orientation rather than
+                            # query name alone because paired reads share a
+                            # name but are distinct observations.
+                            alignment_key = (
+                                rec.query_name,
+                                rec.reference_start,
+                                rec.reference_end,
+                                bool(rec.is_reverse),
+                                rec.flag,
+                            )
+                            if alignment_key in seen_alignments:
+                                continue
+                            seen_alignments.add(alignment_key)
                             length = rec.query_length or 0
                             if length == 0 or rec.reference_end is None:
                                 continue
-                            p_offset = table.get(length, self._offset_params.global_offset)
+                            p_offset = table.get(length)
+                            if p_offset is None:
+                                continue  # length excluded by calibration or QC
                             strand, pos = site_position(
                                 rec.reference_start,
                                 rec.reference_end,
@@ -252,8 +431,8 @@ class BamSetProvider:
                             bam_rows.append(
                                 {"sample_id": sample_id, "strand": strand, "pos": pos, "count": 1.0}
                             )
-            except (OSError, ValueError):
-                continue
+            except (OSError, ValueError) as exc:
+                raise ProviderReadError(f"failed reading BAM {bam_path}: {exc}") from exc
 
             rows.extend(bam_rows)
 
@@ -313,8 +492,8 @@ class BamSetProvider:
                     if length == 0:
                         continue
                     per_read[rec.query_name].append((tran_id, int(rec.reference_start), length))
-        except (OSError, ValueError):
-            return []
+        except (OSError, ValueError) as exc:
+            raise ProviderReadError(f"failed reading BAM {bam_path}: {exc}") from exc
 
         # Region membership test (genomic span, chrom-aware).
         def _in_regions(chrom: str, pos: int) -> bool:
@@ -330,7 +509,9 @@ class BamSetProvider:
             sites: Dict[Tuple[str, int, int], None] = {}
             for tran_id, tstart, length in aligns:
                 model = index[tran_id]
-                p_offset = table.get(length, self._offset_params.global_offset)
+                p_offset = table.get(length)
+                if p_offset is None:
+                    continue  # length excluded by calibration or QC
                 tc = tstart + p_offset + a_shift
                 proj = project_to_genome(model, tc)
                 if proj is None:
@@ -352,6 +533,39 @@ class BamSetProvider:
                     )
         return out
 
+    def chromosomes(self) -> Set[str]:
+        """Genomic contigs this provider can report on.
+
+        Genome BAMs: the union of their references. Transcriptome BAMs project
+        onto the exon model, so its chromosomes are the ones reported.
+        """
+        if self._transcriptome:
+            assert self._exon_df is not None  # guaranteed by __init__ guard
+            return set(self._exon_df["chr"].cast(pl.Utf8).unique().to_list())
+        import pysam
+
+        names: Set[str] = set()
+        for bam_path in self._bams:
+            try:
+                with pysam.AlignmentFile(str(bam_path), "rb") as bam:
+                    names.update(bam.references)
+            except (OSError, ValueError) as exc:
+                raise ProviderReadError(f"failed reading BAM {bam_path}: {exc}") from exc
+        return names
+
+    def describe(self) -> dict:
+        """Inputs and settings that identify this coverage source (run provenance)."""
+        from dataclasses import asdict
+
+        return {
+            "provider": "bam",
+            "files": [file_identity(b) for b in self._bams],
+            "sample_names": list(self._sample_names),
+            "multimap": self._multimap,
+            "transcriptome": self._transcriptome,
+            "offsets": asdict(self._offset_params),
+        }
+
     def size_factors(self) -> Dict[str, float]:
         """Library-size normalisation factors (median-ratio; 1.0 per sample until computed)."""
         return {s: 1.0 for s in self._sample_names}
@@ -366,10 +580,13 @@ class BamSetProvider:
         *,
         by_sample: bool = False,
     ) -> pl.DataFrame:
-        """Count reads spanning each junction via CIGAR block inspection.
+        """Count junction reads per event with the shared classifier.
 
         junctions: (chrom, donor_pos, acceptor_pos, strand_int, junction_id)
-        Reads are classified as span_conf, span_short, or unspliced.
+        Reads are classified as span_conf, span_short, or unspliced by
+        ``io.junctions`` — the same rules the matrix path uses. Only reads on
+        the junction's strand count, and multimappers follow this provider's
+        ``multimap`` policy.
         """
         try:
             import pysam
@@ -383,42 +600,23 @@ class BamSetProvider:
         if by_sample:
             out_schema["sample_id"] = pl.Utf8
 
+        policy = JunctionReadPolicy(multimap=self._multimap)
         rows: List[dict] = []
         for bam_path, sample_id in zip(self._bams, self._sample_names):
             try:
                 with pysam.AlignmentFile(str(bam_path), "rb") as bam:
                     refs = set(bam.references)
                     for chrom, donor, acceptor, strand, junc_id in junctions:
-                        fc = _resolve_chrom(chrom, refs)
+                        fc = resolve_chrom(chrom, refs)
                         if fc is None:
                             continue
-                        for rec in bam.fetch(fc, max(0, donor - 1), donor + 1):
-                            if rec.is_unmapped or rec.is_secondary:
-                                continue
-                            blocks = rec.get_blocks()
-                            kind = None
-                            for i in range(len(blocks) - 1):
-                                if blocks[i][1] == donor and blocks[i + 1][0] == acceptor:
-                                    overhang = min(
-                                        blocks[i][1] - blocks[i][0],
-                                        blocks[i + 1][1] - blocks[i + 1][0],
-                                    )
-                                    kind = (
-                                        "span_conf" if overhang >= _JUNC_OVERHANG else "span_short"
-                                    )
-                                    break
-                            if kind is None:
-                                for bs, be in blocks:
-                                    if bs <= donor - 1 and be >= donor + 1:
-                                        kind = "unspliced"
-                                        break
-                            if kind is not None:
-                                row = {"junction_id": int(junc_id), "kind": kind, "count": 1.0}
-                                if by_sample:
-                                    row["sample_id"] = sample_id
-                                rows.append(row)
-            except (OSError, ValueError):
-                continue
+                        for _rec, kind in junction_reads(bam, fc, donor, acceptor, strand, policy):
+                            row = {"junction_id": int(junc_id), "kind": kind, "count": 1.0}
+                            if by_sample:
+                                row["sample_id"] = sample_id
+                            rows.append(row)
+            except (OSError, ValueError) as exc:
+                raise ProviderReadError(f"failed reading BAM {bam_path}: {exc}") from exc
 
         if not rows:
             return pl.DataFrame(schema=out_schema)
@@ -432,8 +630,131 @@ class BamSetProvider:
     # ------------------------------------------------------------------
 
     def mappability_ledger(self, events: pl.DataFrame) -> pl.DataFrame:
-        """Per-event unique/multimapper accounting (stub; full in Phase 4)."""
-        return pl.DataFrame(schema=MAPPABILITY_LEDGER_SCHEMA)
+        """Count unique and multimapping read observations per event.
+
+        This is an explicit diagnostic operation, not part of ``coverage()``
+        or the scoring hot path. It makes one bounded coordinate sweep per BAM
+        and chromosome span, assigns a read to every overlapping event, and
+        records event pairs sharing a read in ``competing_event_ids``. NH is
+        used when available; an alignment without NH that fails the provider's
+        uniqueness test is conservatively treated as a two-locus read.
+        """
+        if events.is_empty() or not self._bams:
+            return pl.DataFrame(schema=MAPPABILITY_LEDGER_SCHEMA)
+        required = {"event_id", "chrom", "start", "end", "strand"}
+        missing = required - set(events.columns)
+        if missing:
+            raise ValueError(f"mappability ledger requires columns: {', '.join(sorted(missing))}")
+        if self._transcriptome:
+            raise NotImplementedError(
+                "mappability_ledger currently requires genome-aligned BAMs; "
+                "transcriptome projection has no alignment-level loci ledger"
+            )
+
+        event_rows: list[dict[str, Any]] = [
+            {
+                "event_id": int(row["event_id"]),
+                "chrom": str(row["chrom"]),
+                "start": int(row["start"]),
+                "end": int(row["end"]),
+                "strand": int(row["strand"]),
+            }
+            for row in events.select(sorted(required)).iter_rows(named=True)
+        ]
+        reads_by_event: dict[int, dict[tuple[int, str], int]] = {
+            row["event_id"]: {} for row in event_rows
+        }
+
+        import pysam
+
+        for bam_index, bam_path in enumerate(self._bams):
+            try:
+                with pysam.AlignmentFile(str(bam_path), "rb") as bam:
+                    refs = set(bam.references)
+                    by_ref: dict[str, list[dict]] = {}
+                    for row in event_rows:
+                        ref = resolve_chrom(row["chrom"], refs)
+                        if ref is not None:
+                            by_ref.setdefault(ref, []).append(row)
+                    for ref, ref_events in by_ref.items():
+                        ref_events.sort(key=lambda row: (row["start"], row["end"], row["event_id"]))
+                        query_start = min(row["start"] for row in ref_events)
+                        query_end = max(row["end"] for row in ref_events)
+                        event_cursor = 0
+                        n_ref_events = len(ref_events)
+                        for rec in bam.fetch(ref, query_start, query_end):
+                            if rec.is_unmapped or rec.is_secondary or rec.is_supplementary:
+                                continue
+                            if (
+                                rec.reference_end is None
+                                or rec.reference_end <= rec.reference_start
+                            ):
+                                continue
+                            while (
+                                event_cursor < n_ref_events
+                                and ref_events[event_cursor]["end"] <= rec.reference_start
+                            ):
+                                event_cursor += 1
+                            if event_cursor >= n_ref_events:
+                                break
+                            rec_strand = -1 if rec.is_reverse else 1
+                            blocks = cigar_blocks(rec.reference_start, rec.cigartuples or [])
+                            if not blocks:
+                                continue
+                            try:
+                                loci = (
+                                    int(rec.get_tag("NH"))
+                                    if rec.has_tag("NH")
+                                    else (1 if is_unique(rec) else 2)
+                                )
+                            except (KeyError, TypeError, ValueError):
+                                loci = 1 if is_unique(rec) else 2
+                            observation = (bam_index, str(rec.query_name))
+                            for idx in range(event_cursor, n_ref_events):
+                                event = ref_events[idx]
+                                if event["start"] >= rec.reference_end:
+                                    break
+                                if (
+                                    event["end"] <= rec.reference_start
+                                    or event["strand"] != rec_strand
+                                ):
+                                    continue
+                                overlaps = any(
+                                    block_start < event["end"] and event["start"] < block_end
+                                    for block_start, block_end in blocks
+                                )
+                                if overlaps:
+                                    previous = reads_by_event[event["event_id"]].get(observation, 0)
+                                    reads_by_event[event["event_id"]][observation] = max(
+                                        previous, loci
+                                    )
+            except (OSError, ValueError) as exc:
+                raise ProviderReadError(f"failed reading BAM {bam_path}: {exc}") from exc
+
+        observations_to_events: dict[tuple[int, str], set[int]] = {}
+        for event_id, observations in reads_by_event.items():
+            for observation in observations:
+                observations_to_events.setdefault(observation, set()).add(event_id)
+        rows: list[dict] = []
+        for event in event_rows:
+            observations = reads_by_event[event["event_id"]]
+            multi = [loci for loci in observations.values() if loci > 1]
+            competing = sorted(
+                other
+                for observation in observations
+                for other in observations_to_events.get(observation, set())
+                if other != event["event_id"]
+            )
+            rows.append(
+                {
+                    "event_id": event["event_id"],
+                    "unique_reads": float(sum(loci <= 1 for loci in observations.values())),
+                    "multimapper_reads": float(len(multi)),
+                    "mean_loci_per_multiread": float(np.mean(multi)) if multi else 0.0,
+                    "competing_event_ids": json.dumps(sorted(set(competing))),
+                }
+            )
+        return pl.DataFrame(rows, schema=MAPPABILITY_LEDGER_SCHEMA).sort("event_id")
 
 
 # ---------------------------------------------------------------------------
@@ -463,23 +784,3 @@ def _junction_rows_to_df(rows: List[dict], out_schema: dict, by_sample: bool) ->
         },
         schema=out_schema,
     )
-
-
-def _resolve_chrom(chrom: str, refs: set) -> Optional[str]:
-    """Resolve a chromosome name against the set of BAM references."""
-    if chrom in refs:
-        return chrom
-    alt = f"chr{chrom}" if not chrom.startswith("chr") else chrom[3:]
-    return alt if alt in refs else None
-
-
-def _is_unique(rec) -> bool:
-    """Uniquely-mapped read. Prefer the NH tag (NH==1); fall back to STAR's
-    unique MAPQ of 255 when NH is absent. (MAPQ==0 alone is wrong: STAR gives
-    multimappers MAPQ 3/1/0, so it keeps 2–4-locus multimappers.)"""
-    try:
-        if rec.has_tag("NH"):
-            return int(rec.get_tag("NH")) == 1
-    except (KeyError, ValueError):
-        pass
-    return rec.mapping_quality == 255

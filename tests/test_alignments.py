@@ -15,7 +15,6 @@ from TranslonScorer.alignments.provenance import VersionKey, read_meta, write_me
 from TranslonScorer.alignments.schema import ALIGNMENT_SCHEMA
 
 DATA_DIR = Path(__file__).parent.parent / "data" / "global_partitioned"
-pytestmark = pytest.mark.skipif(not DATA_DIR.exists(), reason="local cohort data not present")
 
 
 # ---------------------------------------------------------------------------
@@ -80,6 +79,8 @@ def test_read_meta_missing(tmp_path):
 @pytest.fixture(scope="module")
 def alignment_dir(tmp_path_factory):
     """Build alignments for chr1 only (fast)."""
+    if not DATA_DIR.exists():
+        pytest.skip("local cohort data not present")
     out = tmp_path_factory.mktemp("alignments_out")
     key = VersionKey("GRCh38.p14", "testcfg", "GENCODE_v44", "2026-06", "unique_only")
     build_alignments(

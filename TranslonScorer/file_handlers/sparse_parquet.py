@@ -17,6 +17,8 @@ from typing import Iterable, Optional
 import polars as pl
 import pysam
 
+from TranslonScorer.utils.chrom import resolve_chrom
+
 READ_NAME_RE = re.compile(r"(?:^|[^\w])read_(\d+)(?:$|[^\d])")
 
 
@@ -162,19 +164,11 @@ def _spool_bam_events(
                         f"Regional sparse matrix profiling requires an index for {bam_path}. "
                         "Create one with samtools index."
                     )
-                # Normalise chromosome names: if BAM uses chr-prefix and regions don't (or vice versa)
                 bam_chroms = set(bam.references)
-
-                def _normalise_chrom(chrom: str) -> Optional[str]:
-                    if chrom in bam_chroms:
-                        return chrom
-                    alt = f"chr{chrom}" if not chrom.startswith("chr") else chrom[3:]
-                    return alt if alt in bam_chroms else None
-
                 records = (
                     record
                     for region in regions
-                    for _chrom in [_normalise_chrom(region.chrom)]
+                    for _chrom in [resolve_chrom(region.chrom, bam_chroms)]
                     if _chrom is not None
                     for record in bam.fetch(_chrom, region.start, region.end)
                 )

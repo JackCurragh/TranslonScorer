@@ -98,7 +98,7 @@ translonscorer pipeline \
   --gtf annotation.gtf --feature-type CDS \
   --bam sampleA.bam --bam sampleB.bam \
   --out-dir results/ \
-  --offset-method global --global-offset 12
+  --calibration-gtf annotation.gtf
 
 # results/report.parquet now has one row per translon with per-aspect calls
 ```
@@ -165,8 +165,23 @@ translonscorer pipeline \
 
 `--chrom` restricts which **events** are extracted (a tractable scope); it does
 not restrict the matrix — all partitions are still read. Omit it for the whole
-genome. See [`runs/run_matrix_scoring.sh`](runs/run_matrix_scoring.sh) for a
-reproducible matrix run you can copy.
+genome.
+
+#### Matrix preparation command roles
+
+The matrix commands have deliberately different roles:
+
+| Command | Role | Required by `score-matrix`? | Main outputs |
+| --- | --- | --- | --- |
+| `build-psite-index` | Required preparation: calibrates offsets and builds offset-corrected genomic coverage | Yes | `offsets.parquet`, `qc_per_sample.parquet`, chromosomal coverage-index Parquets |
+| `build-matrix-cache` | Optional performance optimization: precomputes per-read totals | No | Per-partition read-total cache |
+| `build-cache` | Retained evidence-maintenance utility: builds alignment and raw count tables from partitioned BAMs | No | `alignments/` and `counts/` cache trees |
+| `profiles` | Analysis utility: creates transcript/locus profiles or frame-support inputs | No | Profile Parquet/Zarr outputs (and optional frame-support tables) |
+| `index-from-bam` | Preparation utility for Zarr-backed profile workflows | No | `read_index.parquet` |
+
+Only `build-psite-index` is a scoring prerequisite. The other commands remain
+supported for maintenance or analysis workflows; their outputs are not
+silently required by `score-matrix`.
 
 BAM/bigWig mode needs no index — it calibrates its own offsets per file (see
 `--offset-method`). That is the only difference between the two modes: the
@@ -176,7 +191,7 @@ events, the scorer, the report and the store are identical.
 
 ```sh
 # 1. events (once per feature set; reused across all scoring runs).
-#    Source can be --gtf / --bed12 / --bigbed / --fasta / --sqlite.
+#    Source can be --gtf / --bed12 / --bigbed / --fasta / --sqlite / --feature-set.
 translonscorer extract-events --gtf annotation.gtf --feature-type CDS \
     --out-dir run/events --chrom chr12
 
@@ -197,11 +212,22 @@ translonscorer report --store-dir run/scores --events-dir run/events \
 # 4. (optional) re-gate under a stricter policy without re-scoring
 translonscorer consequential --report run/report.parquet \
     --out run/strict.parquet --min-tier-confidence 1.0
+
+# Optional hand-off/integrity audit (does not run during scoring).
+translonscorer validate-store --store-dir run/scores --events-dir run/events \
+    --data-version v1
+
+# Optional attribution explanation; this never changes event scores.
+translonscorer explain-competition --events-dir run/events --store-dir run/scores \
+    --data-version v1 --out run/competition.parquet
 ```
 
-Key options: `--offset-method {global,file,metagene}` and `--global-offset` /
-`--offsets-file` control P-site offsets (BAM mode); `--site {A,P}` picks the
-queried site; `--multimap unique` keeps only unique mappers; `--min-tier-confidence`
+Key options: `--offset-method {metagene,file,global}` (default metagene, with
+`--calibration-gtf` as the annotated reference), `--global-offset` and
+`--offsets-file` control P-site offsets (BAM mode); `--registration
+{enforce,warn,skip}` controls the frame-registration pre-flight; `--track-site {P,A}`
+declares the site a bigWig track records (initiation is read at the P-site, elongation
+and termination at the A-site); `--multimap unique` keeps only unique mappers; `--min-tier-confidence`
 and `--min-expression-percentile` set the consequentiality floors.
 
 ### Output
@@ -235,7 +261,7 @@ Everything else hangs off it or sits beside it.
 TranslonScorer/
 ├── cli.py              Click CLI (top level = the workflow; research/ legacy groups)
 ├── workflows.py        orchestration shell: pipeline / extract / score / report
-├── model.py            dataclasses: Region, OffsetParams, ScoreThresholds,
+├── model.py            dataclasses: Region, OffsetParams, MeasurementParams,
 │                       FrameSupportParams, ConsequentialityPolicy
 │
 │   ── the spine (pure, no I/O) ──
@@ -244,8 +270,9 @@ TranslonScorer/
 ├── offsets.py          P/A-site offset calibration (global | file | metagene)
 ├── scoring/            the ONE event scorer
 │   ├── aspects.py        init / elongation / termination / junction scorers
-│   ├── evidence.py       evidence → eligibility/call decisions (thresholds)
+│   ├── evidence.py       evidence records and score rows (no decisions)
 │   └── run.py            score_events() — batched elongation + per-event loop
+├── policy.py           versioned aspect-call policy: stored evidence → calls
 ├── report.py           compose per-translon report from event scores
 ├── consequential.py    dynamic consequentiality policy (no hard gates)
 │

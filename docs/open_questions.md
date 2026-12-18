@@ -32,7 +32,7 @@ Facts checked against code or data. They constrain the decisions below.
   Mann-Whitney significance test per flank length, both sides — see
   `scoring_model.md`. `init_rise`/`term_drop` themselves are unchanged
   (still total-read); the frame-resolved read is additional evidence, and
-  can resolve a borderline call (see `_decide_step`). Not yet established
+  can resolve a borderline call (see `evidence.decide_step`). Not yet established
   against reviewed examples beyond the one synthetic case in
   `test_splice_aware_flank.py` that motivated the AMBIGUOUS-resolver in the
   first place — real-data calibration is still open.

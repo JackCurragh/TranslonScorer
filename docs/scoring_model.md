@@ -39,19 +39,23 @@ Every event-aspect produces one long-form row:
 
 ```
 event_id, aspect, group, tier, n_reads, metric, metric_name,
-eligibility, call, evidence(json), thresholds_version,
-map_track_mean, map_track_low
+evidence(json), method_version, map_track_mean, cif, n_codons,
+unavailable_reason
 ```
 
-- `eligibility ∈ {NA, INSUFFICIENT, ELIGIBLE}` — could this be tested.
-- `call ∈ {SUPPORTED, UNSUPPORTED, AMBIGUOUS}` — did it pass.
+The scorer stores evidence only. Calls are made afterwards by a named,
+versioned policy (`policy.AspectCallPolicy`, applied by
+`policy.apply_aspect_calls`, which the report runs), which adds:
 
-These are never conflated: "couldn't test" is not "failed". `NA` is missing
-evidence — never zero, never a negative score.
+- `eligibility ∈ {INSUFFICIENT, ELIGIBLE}` — enough information for this policy.
+- `call ∈ {SUPPORTED, UNSUPPORTED, AMBIGUOUS}` — the policy's verdict.
+- `call_reason` — which branch of the rule decided, plus `policy`,
+  `policy_version` and `map_track_low`.
 
-The call is a thin, re-derivable function of the continuous evidence plus an
-explicit versioned `ScoreThresholds`. Change a threshold and re-derive calls;
-never re-measure.
+These are never conflated: "couldn't test" is not "failed". A null call is
+missing evidence — never zero, never a negative score.
+
+Change a cut-off by passing a different policy; never re-measure.
 
 `metric` is the natural per-aspect quantity. It is **not** normalised across
 aspects, and there is no composite score.

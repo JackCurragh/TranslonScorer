@@ -51,7 +51,6 @@ import pysam
 
 from TranslonScorer.utils.narrow import as_int
 
-from ..io.bam import normalise_chrom as _normalise_chrom
 from ..io.matrix import (
     _count_parquets,
     _discover_bam,
@@ -60,7 +59,8 @@ from ..io.matrix import (
     _samples_df,
     require_bam,
 )
-from ..utils.logging import log_info, log_warning
+from ..utils.chrom import resolve_chrom
+from ..utils.logging import log_info
 from .qc import _bam_chroms, _build_frame_intervals, fast_reads_qc
 
 # ---------------------------------------------------------------------------
@@ -142,10 +142,8 @@ def calibrate_cohort(
     # Phase 1a: offset calibration via matrix rollup
     cal_cds = cds_df
     if chrom:
-        cal_cds = cds_df.filter(pl.col("chr") == chrom)
-        if cal_cds.is_empty():
-            alt = chrom[3:] if chrom.startswith("chr") else f"chr{chrom}"
-            cal_cds = cds_df.filter(pl.col("chr") == alt)
+        cal_chrom = resolve_chrom(chrom, set(cds_df["chr"].unique().to_list()))
+        cal_cds = cds_df.filter(pl.col("chr") == cal_chrom) if cal_chrom else cds_df.clear()
         if cal_cds.is_empty():
             log_info(
                 f"calibrate_cohort: no CDS entries for chrom={chrom}; "
@@ -297,6 +295,15 @@ def _build_worker_init(frame_ivs, bam_refs, sample_map, offset_lookup) -> None:
     )
 
 
+def _calibrated_offsets(sample_ids, lengths, lookup: Dict[Tuple[int, int], int]):
+    """Offsets for reads whose (sample, length) has a calibrated offset, and the
+    mask of those reads. Reads without one are excluded, not defaulted."""
+    found = [lookup.get((int(s), int(ln))) for s, ln in zip(sample_ids, lengths)]
+    keep = np.array([o is not None for o in found], dtype=bool)
+    offsets = np.array([o for o in found if o is not None], dtype=np.int32)
+    return offsets, keep
+
+
 def _build_worker(pdir_str: str) -> bytes:
     """Scan one partition → IPC bytes of (chrom, p_site, strand, length, sample_id, count)."""
     from collections import defaultdict
@@ -317,7 +324,6 @@ def _build_worker(pdir_str: str) -> bytes:
     bam_refs = _BCTX["bam_refs"]
     sample_map: pl.DataFrame = _BCTX["sample_map"]
     offset_lookup: Dict[Tuple[int, int], int] = _BCTX["offset_lookup"]
-    default_offset: int = 15
 
     # scan BAM for all mapped reads, keep raw 5' end + metadata
     read_id_list: List[int] = []
@@ -338,7 +344,7 @@ def _build_worker(pdir_str: str) -> bytes:
                 continue
             is_rev = rec.is_reverse
             p5 = as_int(rec.reference_end) - 1 if is_rev else int(rec.reference_start)
-            chrom = _normalise_chrom(rec.reference_name, bam_refs) or rec.reference_name
+            chrom = resolve_chrom(rec.reference_name, bam_refs) or rec.reference_name
             read_id_list.append(rid)
             pos5_list.append(p5)
             length_list.append(length)
@@ -406,16 +412,19 @@ def _build_worker(pdir_str: str) -> bytes:
         empty.write_ipc(buf)
         return buf.getvalue()
 
-    # bake calibrated offset into p_site at build time
-    sid_arr = joined["sample_id"].to_numpy()
-    len_arr = joined["length"].to_numpy()
+    # bake calibrated offset into p_site at build time. (sample, length) pairs
+    # with no calibrated offset are dropped, never indexed at a flat default
+    # (docs/evidence_architecture.md §4.8).
+    offset_arr, keep = _calibrated_offsets(
+        joined["sample_id"].to_numpy(), joined["length"].to_numpy(), offset_lookup
+    )
+    joined = joined.filter(pl.Series(keep))
+    if joined.is_empty():
+        buf = io.BytesIO()
+        empty.write_ipc(buf)
+        return buf.getvalue()
     pos5_arr = joined["pos5"].to_numpy()
     strand_arr = joined["strand"].to_numpy()
-
-    offset_arr = np.array(
-        [offset_lookup.get((int(s), int(l)), default_offset) for s, l in zip(sid_arr, len_arr)],
-        dtype=np.int32,
-    )
     # + strand: p_site = pos5 + offset; - strand: p_site = pos5 - offset
     p_site_arr = np.where(
         strand_arr, pos5_arr.astype(np.int64) + offset_arr, pos5_arr.astype(np.int64) - offset_arr
@@ -451,7 +460,6 @@ def build_psite_index(
     *,
     n_workers: Optional[int] = None,
     chrom: Optional[str] = None,
-    default_offset: int = 15,
 ) -> None:
     """Phase 2: build the P-site index using calibrated offsets.
 
@@ -466,7 +474,6 @@ def build_psite_index(
                         If None, loaded from out_dir/offsets.parquet.
         n_workers:      worker processes (default: cpu_count).
         chrom:          restrict output to one chromosome (for testing).
-        default_offset: fallback for (sample, length) pairs not in offsets_df.
     """
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -495,7 +502,8 @@ def build_psite_index(
     frame_ivs = _build_frame_intervals(cds_df, cds_df, bam_refs)
     if chrom:
         # restrict CDS intervals to target chrom — reads on other chroms are skipped
-        frame_ivs = {k: v for k, v in frame_ivs.items() if k[0] == chrom or k[0] == f"chr{chrom}"}
+        target = resolve_chrom(chrom, bam_refs) or chrom
+        frame_ivs = {k: v for k, v in frame_ivs.items() if k[0] == target}
 
     mp0, manifest0 = _manifest(dirs[0])
     sample_map = _samples_df(mp0, manifest0).select(
@@ -512,16 +520,14 @@ def build_psite_index(
             offset_lookup[(int(row["sample_id"]), int(row["length"]))] = int(row["offset"])
 
     if not offset_lookup:
-        # Calibration produced no usable per-(sample, length) offsets, so every
-        # read will be indexed with default_offset only — the P-site positions
-        # are NOT frame-corrected and elongation frame scoring will be
-        # unreliable. Usually means a too-thin / low-quality calibration set.
-        log_warning(
-            f"build-psite-index: 0 calibrated (sample, length) offsets — every read "
-            f"will use the flat default_offset={default_offset}, so p_site positions "
-            f"are NOT offset-corrected and frame scoring will be unreliable. Check "
-            f"{out_dir / 'qc_per_sample.parquet'} (likely low_quality library) and "
-            f"calibrate against a canonical CDS annotation (--calibration-gtf)."
+        # No calibrated (sample, length) offset means no read can be placed at a
+        # P-site. There is no flat-default fallback (it reproduces the ~0.33
+        # in-frame floor), so stop with the likely cause.
+        raise ValueError(
+            f"build-psite-index: 0 calibrated (sample, length) offsets, so no read can "
+            f"be placed at a P-site. Check {out_dir / 'qc_per_sample.parquet'} (likely "
+            f"low_quality libraries) and calibrate against a canonical CDS annotation "
+            f"(--calibration-gtf)."
         )
 
     # write numeric offsets table for reference / querying
@@ -622,6 +628,13 @@ def _load_shard(index_dir: Path, chrom: str) -> Optional[pl.DataFrame]:
     return pl.read_parquet(shard)
 
 
+def _scan_shard(index_dir: Path, chrom: str) -> Optional[pl.LazyFrame]:
+    shard = index_dir / f"chrom={chrom}" / "data.parquet"
+    if not shard.exists():
+        return None
+    return pl.scan_parquet(shard)
+
+
 def _exon_intervals_for_chrom(
     cds_df: pl.DataFrame, chrom: str
 ) -> List[Tuple[str, str, int, int, int, List[Tuple[int, int, int]]]]:
@@ -701,7 +714,10 @@ def _assign_psite_to_features(
         hit_exon = exon_idx[hit_mask]
         hit_ps = p_site_arr[hit_idxs]
 
-        tx_pos_arr = ex_tran[hit_exon] + (hit_ps - ex_starts[hit_exon]).astype(np.int32)
+        if strand == "+":
+            tx_pos_arr = ex_tran[hit_exon] + (hit_ps - ex_starts[hit_exon]).astype(np.int32)
+        else:
+            tx_pos_arr = ex_tran[hit_exon] + ((ex_stops[hit_exon] - 1) - hit_ps).astype(np.int32)
 
         feat_ids.extend([fid] * len(hit_idxs))
         samp_ids.extend(sample_id_arr[hit_idxs].tolist())
@@ -923,7 +939,7 @@ def query_genomic_coverage(
 
     by_chrom: Dict[str, List[Tuple[int, int]]] = {}
     for chrom, start, end in regions:
-        by_chrom.setdefault(chrom, []).append((start - a_shift, end - a_shift))
+        by_chrom.setdefault(chrom, []).append((start, end))
 
     schema: Dict[str, type] = {"pos": pl.Int64, "count": pl.Float64, "strand": pl.Int64}
     if group_level == "sample":
@@ -931,31 +947,47 @@ def query_genomic_coverage(
 
     parts: List[pl.DataFrame] = []
     for chrom, wins in by_chrom.items():
-        shard = _load_shard(index_dir, chrom)
-        if shard is None:
+        lf = _scan_shard(index_dir, chrom)
+        if lf is None:
             continue
+        min_s = min(s for s, _ in wins) - a_shift
+        max_e = max(e for _, e in wins) + a_shift
+        lf = lf.filter((pl.col("p_site") >= min_s) & (pl.col("p_site") < max_e))
         if allowed_ids is not None:
-            shard = shard.filter(pl.col("sample_id").is_in(list(allowed_ids)))
+            lf = lf.filter(pl.col("sample_id").is_in(list(allowed_ids)))
+        mask = pl.lit(False)
+        for s, e in wins:
+            mask = mask | ((pl.col("p_site") >= s - a_shift) & (pl.col("p_site") < e + a_shift))
+        window = lf.filter(mask).collect()
+        if window.is_empty():
+            continue
         if usable_df is not None:
-            shard = (
-                shard.join(usable_df, on=["sample_id", "length"], how="left")
+            window = (
+                window.join(usable_df, on=["sample_id", "length"], how="left")
                 .filter(pl.col("_usable").fill_null(False))
                 .drop("_usable")
             )
-        if shard.is_empty():
-            continue
+            if window.is_empty():
+                continue
 
-        mask = pl.lit(False)
-        for s, e in wins:
-            mask = mask | ((pl.col("p_site") >= s) & (pl.col("p_site") < e))
-        window = shard.filter(mask)
-        if window.is_empty():
-            continue
-
+        pos_expr = (
+            pl.when(pl.col("strand"))
+            .then(pl.col("p_site") + a_shift)
+            .otherwise(pl.col("p_site") - a_shift)
+            if a_shift
+            else pl.col("p_site")
+        )
         window = window.with_columns(
-            (pl.col("p_site") + a_shift).cast(pl.Int64).alias("pos"),
+            pos_expr.cast(pl.Int64).alias("pos"),
             pl.when(pl.col("strand")).then(1).otherwise(-1).cast(pl.Int64).alias("strand"),
         )
+        if a_shift:
+            pos_mask = pl.lit(False)
+            for s, e in wins:
+                pos_mask = pos_mask | ((pl.col("pos") >= s) & (pl.col("pos") < e))
+            window = window.filter(pos_mask)
+            if window.is_empty():
+                continue
         group_cols = ["pos", "strand"]
         if group_level == "sample":
             window = window.join(sample_map, on="sample_id", how="left")

@@ -1,33 +1,28 @@
-# Core Data Processing
-# Use newer versions compatible with oxbow wheels (avoids building Rust)
+# Runtime dependencies for the Docker image (installed before the package for
+# layer caching). Keep in step with [project].dependencies in pyproject.toml —
+# that is the source of truth; this file only adds what the image needs beyond it.
+
 polars==1.36.1
-# Pin to NumPy <2 to avoid ABI mismatches with C-extensions (e.g., pyBigWig)
+# NumPy <2 avoids ABI mismatches with C extensions (pyBigWig)
 numpy>=1.26,<2
 # pandas >=2.2.3 to satisfy oxbow 0.5.1
 pandas>=2.2.3,<2.3
 pyarrow==21.0.0
 pysam==0.22.1
-# Relax pyBigWig to allow solver to pick a build matching NumPy
 pyBigWig>=0.3.22
 pyfaidx==0.8.1.1
 pyahocorasick==2.1.0
 oxbow==0.5.1
 pyranges==0.0.129
-# Zarr v3 store compatibility (global_matrix.zarr uses v3 layout: zarr.json)
+# zarr v3 store layout (zarr.json); numcodecs 0.16 removed APIs we use
 zarr>=3.1,<4
-# Keep numcodecs <0.16 due to API removals; >=0.12 works with zarr v3
 numcodecs>=0.12,<0.16
-
-# CLI and Configuration
 click>=8.1.7,<9
-memory-profiler==0.61.0
-# Ensure pkg_resources is available for PyRanges and friends
+PyYAML>=6.0,<7
+# pkg_resources for pyranges
 setuptools<70
 
-# Visualization
-matplotlib==3.9.0
-plotly==5.22.0
-Jinja2==3.1.4
-
-# Development Dependencies (for testing)
-pytest==8.2.0
+# Beyond pyproject's core list: scoring's significance statistics import scipy
+# lazily and record None without it, so the image must carry it to produce the
+# same evidence as a `[full]` install (CI).
+scipy>=1.11

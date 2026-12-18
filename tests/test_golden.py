@@ -23,7 +23,8 @@ import polars as pl
 
 from tests.reference_scorer import score_events_scalar
 from TranslonScorer.events import extract_events
-from TranslonScorer.model import ScoreThresholds
+from TranslonScorer.model import MeasurementParams
+from TranslonScorer.policy import apply_aspect_calls
 from TranslonScorer.scoring.run import score_events
 
 REPO_ROOT = Path(__file__).parent.parent
@@ -59,7 +60,7 @@ class _DictCoverageProvider:
 
 GOLDEN_PATH = REPO_ROOT / "outputs" / "reference_scores_gapdh.parquet"
 
-_THR = ScoreThresholds()
+_PARAMS = MeasurementParams()
 
 # ---------------------------------------------------------------------------
 # Synthetic GAPDH-locus fixture
@@ -136,7 +137,7 @@ def _run_gapdh() -> pl.DataFrame:
         _cov_df(_gapdh_coverage()),
         group="gapdh",
         tier="aggregate",
-        thr=_THR,
+        params=_PARAMS,
     )
 
 
@@ -235,10 +236,18 @@ def _contend_overlaps_df() -> pl.DataFrame:
 # ---------------------------------------------------------------------------
 
 
+def _with_calls(df: pl.DataFrame) -> pl.DataFrame:
+    """Scorer output carries no calls; the golden keeps the calls the scorer
+    made before calls moved to policy.AspectCallPolicy, which must reproduce
+    them exactly."""
+    return df if "call" in df.columns else apply_aspect_calls(df)
+
+
 def _assert_identical(a: pl.DataFrame, b: pl.DataFrame, label: str) -> None:
     key = ["event_id", "aspect"]
-    a = a.sort(key)
-    b = b.sort(key)
+    compared = key + ["n_reads", "metric", "call", "eligibility"]
+    a = _with_calls(a).select(compared).sort(key)
+    b = _with_calls(b).select(compared).sort(key)
     assert a.shape == b.shape, f"[{label}] shape mismatch: {a.shape} vs {b.shape}"
 
     m_a = a["metric"].fill_null(0.0)
@@ -271,8 +280,10 @@ def test_product_equals_scalar_reference_gapdh():
     """Shipped score_events agrees with the independent scalar reference."""
     events = _gapdh_events()
     cov_dict = _gapdh_coverage()
-    scalar = score_events_scalar(events, cov_dict, group="gapdh", tier="aggregate", thr=_THR)
-    product = score_events(events, _cov_df(cov_dict), group="gapdh", tier="aggregate", thr=_THR)
+    scalar = score_events_scalar(events, cov_dict, group="gapdh", tier="aggregate", params=_PARAMS)
+    product = score_events(
+        events, _cov_df(cov_dict), group="gapdh", tier="aggregate", params=_PARAMS
+    )
     _assert_identical(scalar, product, "scalar_vs_product_gapdh")
 
 
@@ -285,10 +296,15 @@ def test_product_equals_scalar_reference_contended():
     overlaps_df = _contend_overlaps_df()
 
     scalar = score_events_scalar(
-        events, cov_dict, overlaps=overlaps_dict, group="test", tier="aggregate", thr=_THR
+        events, cov_dict, overlaps=overlaps_dict, group="test", tier="aggregate", params=_PARAMS
     )
     product = score_events(
-        events, _cov_df(cov_dict), overlaps_df=overlaps_df, group="test", tier="aggregate", thr=_THR
+        events,
+        _cov_df(cov_dict),
+        overlaps_df=overlaps_df,
+        group="test",
+        tier="aggregate",
+        params=_PARAMS,
     )
     _assert_identical(scalar, product, "scalar_vs_product_contended")
 
@@ -349,8 +365,8 @@ def test_scalar_equals_vectorised_on_cif_and_n_codons():
         schema={"pos": pl.Int64, "count": pl.Float64},
     )
 
-    scalar = score_events_scalar(events, cov, group="g", tier="t", thr=_THR).sort("event_id")
-    vec = score_events(events, cov_df, group="g", tier="t", thr=_THR).sort("event_id")
+    scalar = score_events_scalar(events, cov, group="g", tier="t", params=_PARAMS).sort("event_id")
+    vec = score_events(events, cov_df, group="g", tier="t", params=_PARAMS).sort("event_id")
 
     assert scalar["cif"].to_list() == vec["cif"].to_list()
     assert scalar["n_codons"].to_list() == vec["n_codons"].to_list()
@@ -697,18 +713,12 @@ def test_coverage_profile_apply_offsets_empty():
 
 
 def test_coverage_profile_prefix_sums_bit_identical():
-    """_prefix_sums/_range_sums in coverage/profile.py produce same results
-    as the re-exported versions in scoring/run.py (bit-identical after migration)."""
+    """primitives.prefix_sums / range_sums — the range-query kernel the
+    batched elongation scorer is built on."""
     import numpy as np
 
-    from TranslonScorer.coverage.psite_profile import _prefix_sums as prof_ps
-    from TranslonScorer.coverage.psite_profile import _range_sums as prof_rs
-    from TranslonScorer.scoring.run import _prefix_sums as run_ps
-    from TranslonScorer.scoring.run import _range_sums as run_rs
-
-    # They should be the same function object after the re-import
-    assert prof_ps is run_ps
-    assert prof_rs is run_rs
+    from TranslonScorer.scoring.primitives import prefix_sums as prof_ps
+    from TranslonScorer.scoring.primitives import range_sums as prof_rs
 
     pos = np.array([100, 101, 102, 103, 104, 105], dtype=np.int64)
     cnt = np.array([10.0, 5.0, 3.0, 8.0, 2.0, 6.0], dtype=np.float64)
@@ -760,10 +770,10 @@ def test_gapdh_golden_via_provider():
 
     # Score using both paths and assert bit-identical
     direct = score_events(
-        _gapdh_events(), _cov_df(_gapdh_coverage()), group="gapdh", tier="aggregate", thr=_THR
+        _gapdh_events(), _cov_df(_gapdh_coverage()), group="gapdh", tier="aggregate", params=_PARAMS
     )
     via_provider = score_events(
-        _gapdh_events(), _cov_df(cov_via_provider), group="gapdh", tier="aggregate", thr=_THR
+        _gapdh_events(), _cov_df(cov_via_provider), group="gapdh", tier="aggregate", params=_PARAMS
     )
     _assert_identical(direct, via_provider, "gapdh_via_provider")
 
@@ -826,6 +836,7 @@ if __name__ == "__main__":
     GOLDEN_PATH.parent.mkdir(parents=True, exist_ok=True)
     result = _run_gapdh()
     result.write_parquet(GOLDEN_PATH)
+    result = apply_aspect_calls(result)
     print(f"Written {result.height} rows → {GOLDEN_PATH}")
     for r in result.iter_rows(named=True):
         print(
@@ -875,8 +886,10 @@ def _assert_evidence_identical(a: pl.DataFrame, b: pl.DataFrame, label: str) -> 
 def test_evidence_matches_between_batched_and_scalar_gapdh():
     events = _gapdh_events()
     cov_dict = _gapdh_coverage()
-    scalar = score_events_scalar(events, cov_dict, group="gapdh", tier="aggregate", thr=_THR)
-    product = score_events(events, _cov_df(cov_dict), group="gapdh", tier="aggregate", thr=_THR)
+    scalar = score_events_scalar(events, cov_dict, group="gapdh", tier="aggregate", params=_PARAMS)
+    product = score_events(
+        events, _cov_df(cov_dict), group="gapdh", tier="aggregate", params=_PARAMS
+    )
     _assert_evidence_identical(scalar, product, "evidence_gapdh")
 
 
@@ -891,7 +904,7 @@ def test_evidence_matches_between_batched_and_scalar_contended():
         overlaps=_contend_overlaps_dict(),
         group="test",
         tier="aggregate",
-        thr=_THR,
+        params=_PARAMS,
     )
     product = score_events(
         events,
@@ -899,7 +912,7 @@ def test_evidence_matches_between_batched_and_scalar_contended():
         overlaps_df=_contend_overlaps_df(),
         group="test",
         tier="aggregate",
-        thr=_THR,
+        params=_PARAMS,
     )
     _assert_evidence_identical(scalar, product, "evidence_contended")
 
@@ -914,7 +927,7 @@ def test_elongation_evidence_carries_pif_and_cif():
     """
     events = _gapdh_events()
     product = score_events(
-        events, _cov_df(_gapdh_coverage()), group="gapdh", tier="aggregate", thr=_THR
+        events, _cov_df(_gapdh_coverage()), group="gapdh", tier="aggregate", params=_PARAMS
     )
     import json as _j
 

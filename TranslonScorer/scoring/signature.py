@@ -136,23 +136,25 @@ def cif_codon_significance(
             "sig_mask": sig_mask,
         }
     try:
-        from scipy.stats import binomtest
+        from scipy.stats import binom
     except ImportError:
         return None
-    n_sig = 0
-    for i in np.nonzero(testable)[0]:
-        n_i = int(round(codon_total[i]))
-        if n_i <= 0:
-            continue
-        k = min(int(round(frame0[i])), n_i)
-        is_sig = binomtest(k, n_i, 1 / 3, alternative="greater").pvalue < alpha
-        sig_mask[i] = bool(is_sig)
-        n_sig += int(is_sig)
+    # One vectorised call: P(X >= k) for X ~ Binomial(n, 1/3) is exactly
+    # binomtest(k, n, 1/3, alternative="greater").pvalue.
+    idx = np.nonzero(testable)[0]
+    n_i = np.rint(codon_total[idx]).astype(np.int64)
+    k_i = np.minimum(np.rint(frame0[idx]).astype(np.int64), n_i)
+    positive = n_i > 0
+    p_vals = np.ones(len(idx))
+    p_vals[positive] = binom.sf(k_i[positive] - 1, n_i[positive], 1 / 3)
+    significant = positive & (p_vals < alpha)
+    mask = np.zeros(n_codons, dtype=bool)
+    mask[idx] = significant
     return {
-        "frac_significant": n_sig / n_testable,
+        "frac_significant": int(significant.sum()) / n_testable,
         "n_testable": n_testable,
         "n_codons": n_codons,
-        "sig_mask": sig_mask,
+        "sig_mask": mask.tolist(),
     }
 
 
@@ -253,55 +255,6 @@ def dropoff_window_indices(stop_index: int, n_transcript_positions: int) -> Opti
     if start < 0 or end > n_transcript_positions:
         return None
     return range(start, end)
-
-
-def orf_signal_vector(
-    pos_sorted: np.ndarray,
-    cnt_sorted: np.ndarray,
-    start: int,
-    end: int,
-    expected_frame: int,
-    strand: int,
-) -> np.ndarray:
-    """Per-nucleotide signal over ``[start, end)`` in TRANSCRIPT order.
-
-    Trimmed at the 5' end so index 0 is a codon's first base, and at the 3' end
-    so the length is a whole number of codons.  That is what lets ``pif`` and
-    ``cif`` stay strand-agnostic: they can assume ``0, 3, 6, …`` is frame 0.
-
-    The strand handling is the part that is easy to get wrong.  A codon is
-    three consecutive *transcript* positions, so on the minus strand its first
-    base sits at the HIGHEST genomic coordinate of the three.  Grouping raw
-    genomic triples the same way on both strands would put the codon boundary
-    one or two bases off for every minus-strand ORF, and CIF would be measuring
-    the wrong position's share.  Reversing first sidesteps that entirely.
-
-    ``expected_frame`` is the genomic ``pos % 3`` residue of frame-0 bases —
-    i.e. ``aspects.abs_frame(phase, strand)``.
-
-    Coverage is looked up from the sorted sparse arrays the batch scorer
-    already holds; absent positions are 0.0.
-    """
-    n = end - start
-    if n <= 0:
-        return np.zeros(0, dtype=float)
-
-    lo = int(np.searchsorted(pos_sorted, start, side="left"))
-    hi = int(np.searchsorted(pos_sorted, end, side="left"))
-    v = np.zeros(n, dtype=float)
-    if hi > lo:
-        v[pos_sorted[lo:hi] - start] = cnt_sorted[lo:hi]
-
-    if strand < 0:
-        v = v[::-1]
-        # v[i] is genomic position end-1-i; frame 0 where (end-1-i) % 3 == e.
-        offset = (end - 1 - expected_frame) % 3
-    else:
-        # v[i] is genomic position start+i; frame 0 where (start+i) % 3 == e.
-        offset = (expected_frame - start) % 3
-
-    v = v[offset:]
-    return v[: len(v) - (len(v) % 3)]
 
 
 def signal_from_intervals(

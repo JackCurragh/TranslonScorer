@@ -1,21 +1,22 @@
 """Per-aspect event scorers: initiation, elongation, termination, junction.
 
-Each scorer receives pre-extracted coverage and returns a raw evidence dict.
-Decision logic (eligibility/call) is applied inside each scorer via helpers
-in evidence.py so that the measurement and decision layers are clearly
-separated: changing thresholds re-derives calls without re-measuring coverage.
+Each scorer receives pre-extracted coverage and returns a raw evidence dict,
+with its measurement rows under ``measurements``. No scorer makes a call:
+eligibility and calls come from ``policy.AspectCallPolicy`` applied to stored
+rows (docs/evidence_architecture.md §5, §28).
 
 Public API
 ----------
-abs_frame               — phase × strand → genomic frame carrying in-frame signal
 score_initiation_event  — P-site coverage step UP at start codon
 score_termination_event — A-site coverage step DOWN at stop codon
 score_elongation_event  — frame-resolved in-frame fraction + identifiability
+elongation_profile_stats — CIF + profile statistics shared by both elongation scorers
 score_junction_event    — splice-junction confident-spanning count + psi
 """
 
 from __future__ import annotations
 
+import json
 import math
 import statistics
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -23,9 +24,18 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import numpy as _np
 
 from TranslonScorer.events import SpliceContext
-from TranslonScorer.model import ScoreThresholds
-from TranslonScorer.scoring.evidence import _decide_step, _elong_evidence
+from TranslonScorer.model import MeasurementParams
+from TranslonScorer.scoring.evidence import elongation_evidence
+from TranslonScorer.scoring.primitives import (
+    abs_frame,
+    codon_bins,
+    orf_signal_fragment,
+    orf_signal_vector,
+    project_flank,
+)
 from TranslonScorer.scoring.signature import (
+    _DROPOFF_AFTER,
+    _DROPOFF_BEFORE,
     DROPOFF_DOWNSTREAM_NT,
     DROPOFF_UPSTREAM_NT,
     DROPOFF_WINDOW_NT,
@@ -34,18 +44,7 @@ from TranslonScorer.scoring.signature import (
     cif_codon_significance,
     dropoff,
     gini,
-    orf_signal_vector,
 )
-
-# ---------------------------------------------------------------------------
-# Frame utility
-# ---------------------------------------------------------------------------
-
-
-def abs_frame(phase: int, strand: int) -> int:
-    """Genomic frame (p % 3) carrying this event's in-frame (codon-0) signal."""
-    return (-phase) % 3 if strand > 0 else phase % 3
-
 
 # ---------------------------------------------------------------------------
 # Initiation / termination: smoothed, flank-robust step scoring
@@ -53,161 +52,6 @@ def abs_frame(phase: int, strand: int) -> int:
 # Each flank is binned into codons (3 nt, periodicity-aware) and the MEDIAN
 # bin is taken as the robust level.  The step is measured at several flank
 # lengths; the consensus (median of log2FCs) is the headline metric.
-
-
-def _flank_positions(pos: int, strand: int, length: int, *, body_side: bool) -> List[int]:
-    """Genomic positions for a flank of `length` nt on the body or outer side of
-    `pos`, in transcript orientation. body_side=True → into the ORF.
-
-    Flat genomic window — wrong whenever an intron falls inside the flank
-    (the leader/UTR side is spliced). Used directly only when no splice
-    context is available; see _project_flank for the splice-aware version.
-
-    Minus-strand results are returned in DESCENDING genomic order, because
-    that is transcript order there. This used to return ascending genomic on
-    both strands, which made the fallback the exact reverse of the
-    splice-aware path for every minus-strand flank. Nothing noticed: the only
-    consumer was _codon_levels, which bins in 3s and takes median/max/total,
-    and every flank length in use is a multiple of 3 — so the bin set, and
-    hence every score, was identical either way. It became visible only with
-    the first order-sensitive consumer (_dropoff_at, whose window is
-    frame-locked to a specific index).
-    """
-    if strand > 0:
-        rng = range(pos, pos + length) if body_side else range(pos - length, pos)
-        return list(rng)
-    rng = range(pos - length + 1, pos + 1) if body_side else range(pos + 1, pos + length + 1)
-    return list(reversed(rng))
-
-
-def _project_flank(
-    pos: int,
-    strand: int,
-    length: int,
-    *,
-    body_side: bool,
-    chrom: Optional[str] = None,
-    splice_context: Optional[SpliceContext] = None,
-) -> Tuple[List[int], bool]:
-    """`length` positions spanning a transcript-distance flank on the body or
-    outer side of `pos`, jumping across any intron the flank would otherwise
-    read straight through.
-
-    Without this, a leader/UTR flank near a splice site reads raw genomic
-    bases across the intron — mostly zero-coverage sequence a spliced read
-    never touches — which spuriously inflates init_rise/term_drop (the
-    leader/UTR looks emptier than it is). This walks in transcript order
-    instead, using `splice_context[(chrom, strand)]` (the same genome-wide,
-    strand-scoped intron list — sorted (donor, acceptor) genomic intervals —
-    that `events._context_junction_events` already uses; it is not scoped to
-    a single gene, so a nearby unrelated intron on the same strand can in
-    principle be picked up, and where isoforms disagree on the immediate
-    upstream/downstream exon this follows exactly one path — the design
-    already defers isoform-of-origin attribution, see
-    docs/reannotation_engine_design.md §6.3).
-
-    Falls back to the flat genomic window (identical positions, in the same
-    order) when no splice_context/chrom is given or no intron is nearby, so
-    behaviour is unchanged unless a caller opts in.
-
-    Returns (positions, spliced) — spliced=True iff at least one intron was
-    crossed while building this flank.
-    """
-    if not splice_context or chrom is None:
-        return list(_flank_positions(pos, strand, length, body_side=body_side)), False
-
-    introns = splice_context.get((chrom, "+" if strand > 0 else "-"))
-    if not introns:
-        return list(_flank_positions(pos, strand, length, body_side=body_side)), False
-
-    # donor = first intronic base, acceptor = first exonic base after the
-    # intron (both ascending-genomic, per events.build_splice_context). Where
-    # two introns share a donor (alternative acceptor usage) the later one
-    # (by sorted order) wins — deterministic, not a resolved ambiguity.
-    donor_to_acceptor = dict(introns)
-    acceptor_to_donor = {a: d for d, a in introns}
-
-    def step_up(p: int) -> int:
-        a = donor_to_acceptor.get(p + 1)
-        return a if a is not None else p + 1
-
-    def step_down(p: int) -> int:
-        d = acceptor_to_donor.get(p)
-        return (d - 1) if d is not None else p - 1
-
-    forward = step_up if strand > 0 else step_down  # transcript 5'->3'
-    backward = step_down if strand > 0 else step_up
-
-    spliced = False
-    if body_side:
-        out = [pos]
-        p = pos
-        for _ in range(length - 1):
-            nxt = forward(p)
-            spliced = spliced or abs(nxt - p) != 1
-            p = nxt
-            out.append(p)
-        return out, spliced
-
-    rev: List[int] = []
-    p = pos
-    for _ in range(length):
-        nxt = backward(p)
-        spliced = spliced or abs(nxt - p) != 1
-        p = nxt
-        rev.append(p)
-    return list(reversed(rev)), spliced
-
-
-def _codon_levels(
-    coverage: Dict[int, float],
-    positions: Sequence[int],
-) -> Tuple[float, float, float]:
-    """(median codon-bin sum, max codon-bin sum, total) over a window.
-
-    Median is robust to a single spike; codon bins fold in 3-nt periodicity.
-    """
-    pos = list(positions)
-    bins = [
-        sum(coverage.get(p, 0.0) for p in pos[i : i + 3]) for i in range(0, max(len(pos) - 2, 0), 3)
-    ]
-    total = sum(coverage.get(p, 0.0) for p in pos)
-    if not bins:
-        return total, total, total
-    return statistics.median(bins), max(bins), total
-
-
-def _codon_bins(
-    coverage: Dict[int, float],
-    positions: Sequence[int],
-) -> Tuple[_np.ndarray, _np.ndarray]:
-    """(per-codon-bin total, per-codon-bin frame-0-only) over a
-    transcript-ordered position list whose index 0 is a codon's first base.
-
-    Every flank list this is called on is built by ``_project_flank``/
-    ``_flank_positions`` anchored at ``pos`` — the start codon's first base
-    for initiation, the terminal nucleotide for termination — both of which
-    are codon boundaries by construction, and every flank length in use
-    (9/18/30/60) is a multiple of 3. So index 0, 3, 6, ... is always the
-    frame-0 position of its bin on BOTH sides: the body flank because it
-    starts at ``pos`` itself, and the outer flank because it is contiguous
-    ascending-transcript-order nucleotides immediately adjacent to ``pos``
-    with a length divisible by 3 — no separate frame bookkeeping needed, and
-    no genomic ``pos % 3`` math, matching how ``orf_signal_vector`` reindexes
-    to transcript order before treating index % 3 as frame.
-
-    Trailing 1-2 positions that don't complete a codon are dropped, matching
-    ``_codon_levels``. Returns arrays of length ``len(positions) // 3``.
-    """
-    pos = list(positions)
-    n_bins = len(pos) // 3
-    total_bins = _np.zeros(n_bins, dtype=float)
-    frame0_bins = _np.zeros(n_bins, dtype=float)
-    for i in range(n_bins):
-        triple = pos[i * 3 : i * 3 + 3]
-        total_bins[i] = sum(coverage.get(p, 0.0) for p in triple)
-        frame0_bins[i] = coverage.get(triple[0], 0.0)
-    return total_bins, frame0_bins
 
 
 def _peakiness(total_bins: _np.ndarray) -> float:
@@ -352,17 +196,34 @@ def _split_half_consistency(
     )
 
 
-def _boundary_axes_for_flank(
-    coverage: Dict[int, float],
-    body_pos: Sequence[int],
-    out_pos: Sequence[int],
+def _flank_spliced(positions: Sequence[int], *, anchor: int, body_side: bool, length: int) -> bool:
+    """Return True iff the sub-flank of ``length`` nt crossed an intron."""
+    if length <= 0 or not positions:
+        return False
+    if body_side:
+        sub = positions[:length]
+        for i in range(1, len(sub)):
+            if abs(sub[i] - sub[i - 1]) != 1:
+                return True
+        return False
+    sub = positions[-length:]
+    if abs(anchor - sub[-1]) != 1:
+        return True
+    for i in range(1, len(sub)):
+        if abs(sub[i] - sub[i - 1]) != 1:
+            return True
+    return False
+
+
+def _boundary_axes_from_bins(
+    body_total: _np.ndarray,
+    body_frame0: _np.ndarray,
+    out_total: _np.ndarray,
+    out_frame0: _np.ndarray,
     *,
     min_codons: int,
 ) -> dict:
-    """All new (periodicity/uniformity/breadth/significance) axes for one
-    flank length, both sides. Evidence only -- see _step_score."""
-    body_total, body_frame0 = _codon_bins(coverage, body_pos)
-    out_total, out_frame0 = _codon_bins(coverage, out_pos)
+    """All periodicity/uniformity/breadth/significance axes from pre-binned codon arrays."""
     peri_body = _periodicity(body_total, body_frame0)
     peri_outer = _periodicity(out_total, out_frame0)
     return {
@@ -375,12 +236,6 @@ def _boundary_axes_for_flank(
         "peakiness_outer": _peakiness(out_total),
         "gini_body": gini(body_total),
         "gini_outer": gini(out_total),
-        # docs/significance_testing_plan.md §1 "Uniformity" lens -- Gini of
-        # the FRAME-0-ONLY codon series, not the total-signal series above.
-        # A genuine start settles into steady, roughly uniform in-frame
-        # elongation downstream (low gini_body_inframe); a stray pileup
-        # tends to stay peaky/patchy even if its total-signal Gini looks
-        # unremarkable, because gini_body mixes in off-frame noise.
         "gini_body_inframe": gini(body_frame0),
         "gini_outer_inframe": gini(out_frame0),
         "breadth_body": _breadth(body_total),
@@ -388,12 +243,251 @@ def _boundary_axes_for_flank(
         "periodicity_p": _periodicity_significance(
             body_total, body_frame0, out_total, out_frame0, min_codons=min_codons
         ),
-        # Second, distinct "uniformity" reading -- see _split_half_consistency
-        # docstring for why this is not redundant with gini_body_inframe.
         "body_share_consistency_p": _split_half_consistency(
             body_total, body_frame0, min_codons=min_codons
         ),
     }
+
+
+def _boundary_axes_for_flank(
+    coverage: Dict[int, float],
+    body_pos: Sequence[int],
+    out_pos: Sequence[int],
+    *,
+    min_codons: int,
+) -> dict:
+    """All new (periodicity/uniformity/breadth/significance) axes for one
+    flank length, both sides. Evidence only -- see _step_score."""
+    body_total, body_frame0 = codon_bins(coverage, body_pos)
+    out_total, out_frame0 = codon_bins(coverage, out_pos)
+    return _boundary_axes_from_bins(
+        body_total, body_frame0, out_total, out_frame0, min_codons=min_codons
+    )
+
+
+def _boundary_window_row_from_vals(
+    vals: _np.ndarray,
+    codon_sums: _np.ndarray,
+    codons_3: _np.ndarray,
+    side: str,
+    window_nt: int,
+    spliced: bool,
+) -> dict:
+    """Build one ``boundary_window`` row from pre-sampled signal and codon arrays."""
+    n_codons = int(codon_sums.size)
+    total = float(vals.sum()) if vals.size else 0.0
+    if n_codons == 0:
+        return {
+            "feature_family": "boundary_window",
+            "window_side": side,
+            "window_nt": window_nt,
+            "signal": total,
+            "median_codon_signal": total,
+            "n_codons": 0,
+            "n_codons_observable": 0,
+            "n_codons_covered": 0,
+            "n_codons_frame_testable": 0,
+            "frame_0": 0.0,
+            "frame_1": 0.0,
+            "frame_2": 0.0,
+            "n_codons_candidate_frame": 0,
+            "top_codon_signal": 0.0,
+            "top3_codon_signal": 0.0,
+            "longest_zero_signal_gap_codons": 0,
+            "codon_signal_sumsq": 0.0,
+            "spliced": bool(spliced),
+        }
+    if total == 0.0:
+        return {
+            "feature_family": "boundary_window",
+            "window_side": side,
+            "window_nt": window_nt,
+            "signal": 0.0,
+            "median_codon_signal": 0.0,
+            "n_codons": n_codons,
+            "n_codons_observable": 0,
+            "n_codons_covered": 0,
+            "n_codons_frame_testable": 0,
+            "frame_0": 0.0,
+            "frame_1": 0.0,
+            "frame_2": 0.0,
+            "n_codons_candidate_frame": 0,
+            "top_codon_signal": 0.0,
+            "top3_codon_signal": 0.0,
+            "longest_zero_signal_gap_codons": n_codons,
+            "codon_signal_sumsq": 0.0,
+            "spliced": bool(spliced),
+        }
+    median = float(_np.median(codon_sums))
+    ranked = _np.sort(codon_sums)[::-1]
+    n_signal = int(_np.count_nonzero(codon_sums > 0))
+    return {
+        "feature_family": "boundary_window",
+        "window_side": side,
+        "window_nt": window_nt,
+        "signal": total,
+        "median_codon_signal": median,
+        "n_codons": n_codons,
+        "n_codons_observable": n_signal,
+        "n_codons_covered": n_signal,
+        "n_codons_frame_testable": int(_np.count_nonzero(codon_sums >= 1.0)),
+        "frame_0": float(codons_3[:, 0].sum()),
+        "frame_1": float(codons_3[:, 1].sum()),
+        "frame_2": float(codons_3[:, 2].sum()),
+        "n_codons_candidate_frame": int(_np.count_nonzero(codons_3[:, 0] > 0)),
+        "top_codon_signal": float(ranked[0]),
+        "top3_codon_signal": float(ranked[:3].sum()),
+        "longest_zero_signal_gap_codons": _longest_run(codon_sums == 0),
+        "codon_signal_sumsq": float(_np.dot(codon_sums, codon_sums)),
+        "spliced": bool(spliced),
+    }
+
+
+def _boundary_window_row(
+    coverage: Dict[int, float],
+    positions: Sequence[int],
+    side: str,
+    window_nt: int,
+    spliced: bool,
+) -> dict:
+    """One ``boundary_window`` measurement (scoring/registry.py): signal, robust
+    level, codon-position composition and profile shape of a codon-aligned
+    window whose index 0 is codon position 1."""
+    pos_list = list(positions)
+    vals = _np.fromiter((coverage.get(p, 0.0) for p in pos_list), dtype=float, count=len(pos_list))
+    n_codons = len(pos_list) // 3
+    codons_3 = vals[: n_codons * 3].reshape(n_codons, 3) if n_codons else _np.zeros((0, 3))
+    codon_sums = codons_3.sum(axis=1) if n_codons else _np.zeros(0, dtype=float)
+    return _boundary_window_row_from_vals(vals, codon_sums, codons_3, side, window_nt, spliced)
+
+
+def site_peak_rows(
+    first_base: int,
+    strand: int,
+    coverage: Dict[int, float],
+    flanks: Sequence[int],
+    *,
+    chrom: Optional[str] = None,
+    splice_context: Optional[SpliceContext] = None,
+) -> List[dict]:
+    """``site_peak`` rows (scoring/registry.py), one per flank: the candidate
+    codon — three bases from ``first_base`` in transcript order — against the
+    codons within ``flank`` nt either side. How much signal sits on the
+    candidate codon, the local background, where the candidate ranks, how far
+    the window's peak is from it and how wide that peak is.
+
+    Used for the start codon (P-site coverage: an initiating ribosome), the
+    stop codon (A-site coverage: a terminating ribosome), and the start codon
+    on initiation-enriched assays (LTM, HARR). Descriptive only: a peak is not
+    an initiation or termination call.
+    """
+    if not flanks:
+        return []
+    max_L = max(flanks)
+    up_full, sp_up_full = project_flank(
+        first_base, strand, max_L, body_side=False, chrom=chrom, splice_context=splice_context
+    )
+    down_all_full, sp_down_full = project_flank(
+        first_base, strand, 3 + max_L, body_side=True, chrom=chrom, splice_context=splice_context
+    )
+    cand_vals = [float(coverage.get(p, 0.0)) for p in down_all_full[:3]]
+    c = cand_vals[0] + cand_vals[1] + cand_vals[2]
+    up_vals = _np.fromiter((coverage.get(p, 0.0) for p in up_full), dtype=float, count=len(up_full))
+    down_vals = _np.fromiter(
+        (coverage.get(p, 0.0) for p in down_all_full[3:]),
+        dtype=float,
+        count=max(len(down_all_full) - 3, 0),
+    )
+    all_zero = c == 0.0 and not up_vals.any() and not down_vals.any()
+
+    rows: List[dict] = []
+    for L in flanks:
+        sp_up = (
+            _flank_spliced(up_full, anchor=first_base, body_side=False, length=L)
+            if sp_up_full
+            else False
+        )
+        sp_down = (
+            _flank_spliced(down_all_full, anchor=first_base, body_side=True, length=3 + L)
+            if sp_down_full
+            else False
+        )
+        n_up = min(L, len(up_full)) // 3
+        n_down = min(L, len(down_vals)) // 3
+        if all_zero:
+            rows.append(
+                {
+                    "feature_family": "site_peak",
+                    "window_side": "centred",
+                    "window_nt": L,
+                    "candidate_codon_signal": 0.0,
+                    "candidate_frame_0": 0.0,
+                    "candidate_frame_1": 0.0,
+                    "candidate_frame_2": 0.0,
+                    "n_background_codons": n_up + n_down,
+                    "background_median_codon_signal": 0.0,
+                    "background_mean_codon_signal": 0.0,
+                    "window_max_codon_signal": 0.0,
+                    "candidate_rank": 1,
+                    "max_codon_offset": None,
+                    "peak_width_codons": None,
+                    "spliced": bool(sp_up or sp_down),
+                }
+            )
+            continue
+
+        u_slice = up_vals[len(up_vals) - L :] if L <= len(up_vals) else up_vals
+        up_codons = (
+            u_slice[: (len(u_slice) // 3) * 3].reshape(-1, 3).sum(axis=1).tolist()
+            if len(u_slice) >= 3
+            else []
+        )
+        d_slice = down_vals[:L]
+        down_codons = (
+            d_slice[: (len(d_slice) // 3) * 3].reshape(-1, 3).sum(axis=1).tolist()
+            if len(d_slice) >= 3
+            else []
+        )
+        window = up_codons + [c] + down_codons
+        centre = len(up_codons)
+        background = up_codons + down_codons
+        top = max(window)
+        offset: Optional[int] = None
+        width: Optional[int] = None
+        if top > 0:
+            offset = min(
+                (i - centre for i, s in enumerate(window) if s == top), key=lambda d: (abs(d), d)
+            )
+            lo = hi = centre + offset
+            while lo > 0 and window[lo - 1] >= top / 2:
+                lo -= 1
+            while hi < len(window) - 1 and window[hi + 1] >= top / 2:
+                hi += 1
+            width = hi - lo + 1
+        rows.append(
+            {
+                "feature_family": "site_peak",
+                "window_side": "centred",
+                "window_nt": L,
+                "candidate_codon_signal": c,
+                "candidate_frame_0": cand_vals[0],
+                "candidate_frame_1": cand_vals[1],
+                "candidate_frame_2": cand_vals[2],
+                "n_background_codons": len(background),
+                "background_median_codon_signal": (
+                    float(statistics.median(background)) if background else 0.0
+                ),
+                "background_mean_codon_signal": (
+                    float(sum(background) / len(background)) if background else 0.0
+                ),
+                "window_max_codon_signal": float(top),
+                "candidate_rank": 1 + sum(1 for s in background if s > c),
+                "max_codon_offset": offset,
+                "peak_width_codons": width,
+                "spliced": bool(sp_up or sp_down),
+            }
+        )
+    return rows
 
 
 def _step_score(
@@ -401,7 +495,6 @@ def _step_score(
     strand: int,
     coverage: Dict[int, float],
     flanks: Sequence[int],
-    min_reads: float,
     alpha: float,
     *,
     forward_is_body: bool = True,
@@ -417,8 +510,8 @@ def _step_score(
     False (termination) — upstream/into-ORF is body, downstream/UTR is outer.
 
     When `splice_context`/`chrom` are given, both flanks are built via
-    _project_flank so a nearby intron is jumped rather than read straight
-    through (see _project_flank docstring); otherwise this is unchanged flat
+    project_flank so a nearby intron is jumped rather than read straight
+    through (see project_flank docstring); otherwise this is unchanged flat
     genomic windowing.
 
     Alongside the depth-only rise (unchanged from before), each flank length
@@ -426,61 +519,134 @@ def _step_score(
     periodicity, uniformity (peakiness + Gini), breadth, and a periodicity
     significance test, each computed both sides of `pos`. These are
     evidence, exactly like `stability`/`flank_peakiness` already are — they
-    do not feed `consensus_rise` and do not gate eligibility/call here (see
-    `_decide_step`).
+    do not feed `consensus_rise`.
     """
     rises: Dict[int, float] = {}
     flank_spliced = False
+    measurements: List[dict] = []
+    body_side, out_side = (
+        ("downstream", "upstream") if forward_is_body else ("upstream", "downstream")
+    )
     axes_by_flank: Dict[int, dict] = {}
+    max_L = max(flanks)
+    body_full_pos, sp_body_full = project_flank(
+        pos, strand, max_L, body_side=forward_is_body, chrom=chrom, splice_context=splice_context
+    )
+    out_full_pos, sp_out_full = project_flank(
+        pos,
+        strand,
+        max_L,
+        body_side=not forward_is_body,
+        chrom=chrom,
+        splice_context=splice_context,
+    )
+    body_full_vals = _np.fromiter(
+        (coverage.get(p, 0.0) for p in body_full_pos), dtype=float, count=len(body_full_pos)
+    )
+    out_full_vals = _np.fromiter(
+        (coverage.get(p, 0.0) for p in out_full_pos), dtype=float, count=len(out_full_pos)
+    )
+    both_zero = not body_full_vals.any() and not out_full_vals.any()
+    refL = sorted(flanks)[len(flanks) // 2]
+    minL = min(flanks)
+    ref_out_med = 0.0
+    ref_out_max = 0.0
+    min_body_total = 0.0
+
     for L in flanks:
-        body_pos, sp1 = _project_flank(
-            pos, strand, L, body_side=forward_is_body, chrom=chrom, splice_context=splice_context
+        sp1 = (
+            _flank_spliced(body_full_pos, anchor=pos, body_side=forward_is_body, length=L)
+            if sp_body_full
+            else False
         )
-        out_pos, sp2 = _project_flank(
-            pos,
-            strand,
-            L,
-            body_side=not forward_is_body,
-            chrom=chrom,
-            splice_context=splice_context,
+        sp2 = (
+            _flank_spliced(out_full_pos, anchor=pos, body_side=not forward_is_body, length=L)
+            if sp_out_full
+            else False
         )
         flank_spliced = flank_spliced or sp1 or sp2
-        body_med, _, _ = _codon_levels(coverage, body_pos)
-        out_med, _, _ = _codon_levels(coverage, out_pos)
+        b_vals = (
+            body_full_vals[:L] if forward_is_body else body_full_vals[len(body_full_vals) - L :]
+        )
+        o_vals = out_full_vals[len(out_full_vals) - L :] if forward_is_body else out_full_vals[:L]
+        if both_zero:
+            n_b = len(b_vals) // 3
+            n_o = len(o_vals) // 3
+            empty3 = _np.zeros((0, 3))
+            z_b = _np.zeros(n_b, dtype=float)
+            z_o = _np.zeros(n_o, dtype=float)
+            measurements.append(
+                _boundary_window_row_from_vals(b_vals, z_b, empty3, body_side, L, sp1)
+            )
+            measurements.append(
+                _boundary_window_row_from_vals(o_vals, z_o, empty3, out_side, L, sp2)
+            )
+            rises[L] = 0.0
+            axes_by_flank[L] = {
+                "periodicity_body": None,
+                "periodicity_outer": None,
+                "periodicity_delta": None,
+                "peakiness_body": 0.0,
+                "peakiness_outer": 0.0,
+                "gini_body": None,
+                "gini_outer": None,
+                "gini_body_inframe": None,
+                "gini_outer_inframe": None,
+                "breadth_body": 0.0,
+                "breadth_outer": 0.0,
+                "periodicity_p": None,
+                "body_share_consistency_p": None,
+            }
+            continue
+
+        n_b = len(b_vals) // 3
+        n_o = len(o_vals) // 3
+        b_codons = b_vals[: n_b * 3].reshape(n_b, 3) if n_b else _np.zeros((0, 3))
+        o_codons = o_vals[: n_o * 3].reshape(n_o, 3) if n_o else _np.zeros((0, 3))
+        b_sums = b_codons.sum(axis=1) if n_b else _np.zeros(0, dtype=float)
+        o_sums = o_codons.sum(axis=1) if n_o else _np.zeros(0, dtype=float)
+        b_total = float(b_vals.sum())
+        o_total = float(o_vals.sum())
+        body_med = float(_np.median(b_sums)) if n_b else b_total
+        out_med = float(_np.median(o_sums)) if n_o else o_total
+        out_max = float(o_sums.max()) if n_o else o_total
+        if L == refL:
+            ref_out_med = out_med
+            ref_out_max = out_max
+        if L == minL:
+            min_body_total = b_total
+
+        measurements.append(
+            _boundary_window_row_from_vals(b_vals, b_sums, b_codons, body_side, L, sp1)
+        )
+        measurements.append(
+            _boundary_window_row_from_vals(o_vals, o_sums, o_codons, out_side, L, sp2)
+        )
         rises[L] = math.log2((body_med + alpha) / (out_med + alpha))
-        axes_by_flank[L] = _boundary_axes_for_flank(
-            coverage, body_pos, out_pos, min_codons=min_codons
+        axes_by_flank[L] = _boundary_axes_from_bins(
+            b_sums, b_codons[:, 0], o_sums, o_codons[:, 0], min_codons=min_codons
         )
     vals = list(rises.values())
     consensus = statistics.median(vals)
     stability = (max(vals) - min(vals)) if len(vals) > 1 else 0.0
-    refL = sorted(flanks)[len(flanks) // 2]
-    out_pos_ref, _ = _project_flank(
-        pos, strand, refL, body_side=not forward_is_body, chrom=chrom, splice_context=splice_context
+    flank_peakiness = (
+        (ref_out_max / ref_out_med)
+        if ref_out_med > 0
+        else (float("inf") if ref_out_max > 0 else 0.0)
     )
-    out_med, out_max, _ = _codon_levels(coverage, out_pos_ref)
-    flank_peakiness = (out_max / out_med) if out_med > 0 else (float("inf") if out_max > 0 else 0.0)
-    body_pos_min, _ = _project_flank(
-        pos,
-        strand,
-        min(flanks),
-        body_side=forward_is_body,
-        chrom=chrom,
-        splice_context=splice_context,
-    )
-    n_reads = _codon_levels(coverage, body_pos_min)[2]
     return {
         "rise_by_flank": rises,
         "consensus_rise": consensus,
         "stability": stability,
         "flank_peakiness": flank_peakiness,
-        "n_reads": n_reads,
+        "n_reads": min_body_total,
         "flank_spliced": flank_spliced,
         "boundary_axes_by_flank": axes_by_flank,
+        "measurements": measurements,
     }
 
 
-_DEFAULT_THR = ScoreThresholds()
+_DEFAULT_PARAMS = MeasurementParams()
 
 
 def score_initiation_event(
@@ -488,8 +654,8 @@ def score_initiation_event(
     strand: int,
     coverage: Dict[int, float],
     *,
-    flanks: Sequence[int] = (9, 18, 30, 60),
-    thr: ScoreThresholds = _DEFAULT_THR,
+    flanks: Optional[Sequence[int]] = None,
+    params: MeasurementParams = _DEFAULT_PARAMS,
     chrom: Optional[str] = None,
     splice_context: Optional[SpliceContext] = None,
 ) -> dict:
@@ -499,23 +665,25 @@ def score_initiation_event(
 
     `chrom`/`splice_context`: when given, the leader flank is projected
     across a nearby intron instead of read as raw flanking genomic bases —
-    see _project_flank. Omit for the legacy flat-genomic behaviour.
+    see project_flank. Omit for the legacy flat-genomic behaviour.
     """
+    flanks = tuple(params.boundary_flanks_nt if flanks is None else flanks)
     s = _step_score(
         start_pos,
         strand,
         coverage,
         flanks,
-        thr.min_reads,
-        thr.step_pseudocount,
+        params.step_pseudocount,
         forward_is_body=True,
         chrom=chrom,
         splice_context=splice_context,
-        min_codons=thr.periodicity_min_codons,
+        min_codons=params.periodicity_min_codons,
     )
     s["metric"] = s["consensus_rise"]
     s["metric_name"] = "init_rise"
-    s["eligibility"], s["call"] = _decide_step(s, rise_thr=thr.init_rise, thr=thr)
+    s["measurements"] += site_peak_rows(
+        start_pos, strand, coverage, flanks, chrom=chrom, splice_context=splice_context
+    )
     return s
 
 
@@ -524,8 +692,8 @@ def score_termination_event(
     strand: int,
     coverage: Dict[int, float],
     *,
-    flanks: Sequence[int] = (9, 18, 30, 60),
-    thr: ScoreThresholds = _DEFAULT_THR,
+    flanks: Optional[Sequence[int]] = None,
+    params: MeasurementParams = _DEFAULT_PARAMS,
     chrom: Optional[str] = None,
     splice_context: Optional[SpliceContext] = None,
 ) -> dict:
@@ -535,44 +703,93 @@ def score_termination_event(
 
     `chrom`/`splice_context`: when given, the UTR flank is projected across a
     nearby intron instead of read as raw flanking genomic bases — see
-    _project_flank. Omit for the legacy flat-genomic behaviour.
+    project_flank. Omit for the legacy flat-genomic behaviour.
     """
+    flanks = tuple(params.boundary_flanks_nt if flanks is None else flanks)
+    # The step is measured across the boundary AFTER the stop codon — the
+    # base following term_pos in transcript order — so every window starts
+    # on codon position 1 and the stop codon is the last upstream codon.
+    # Anchoring at term_pos itself put codon position 3 at index 0 of every
+    # window, so the frame-resolved axes read the wrong base.
+    boundary = project_flank(
+        term_pos, strand, 2, body_side=True, chrom=chrom, splice_context=splice_context
+    )[0][1]
     s = _step_score(
-        term_pos,
+        boundary,
         strand,
         coverage,
         flanks,
-        thr.min_reads,
-        thr.step_pseudocount,
+        params.step_pseudocount,
         forward_is_body=False,
         chrom=chrom,
         splice_context=splice_context,
-        min_codons=thr.periodicity_min_codons,
+        min_codons=params.periodicity_min_codons,
     )
     s["metric"] = s["consensus_rise"]
     s["metric_name"] = "term_drop"
-    s["eligibility"], s["call"] = _decide_step(s, rise_thr=thr.term_drop, thr=thr)
-    s["dropoff"] = _dropoff_at(
-        term_pos, strand, coverage, chrom=chrom, splice_context=splice_context
-    )
-    s["dropoff_significance_p"] = _dropoff_significance(
-        term_pos,
-        strand,
-        coverage,
-        chrom=chrom,
-        splice_context=splice_context,
-        min_codons=thr.periodicity_min_codons,
-    )
-    s["dropoff_continuity_p"] = _dropoff_continuity(
-        term_pos,
-        strand,
-        coverage,
-        chrom=chrom,
-        splice_context=splice_context,
-        min_codons=thr.periodicity_min_codons,
-    )
-    s["dropoff_after_share"] = _dropoff_after_share(
-        term_pos, strand, coverage, chrom=chrom, splice_context=splice_context
+    window = _dropoff_window_positions(term_pos, strand, chrom=chrom, splice_context=splice_context)
+    if window is None:
+        s["dropoff"] = None
+        s["dropoff_significance_p"] = None
+        s["dropoff_continuity_p"] = None
+        s["dropoff_after_share"] = None
+        s["measurements"].append(
+            {
+                "feature_family": "dropoff_window",
+                "window_side": "stop",
+                "window_nt": DROPOFF_WINDOW_NT,
+                "measurable": False,
+                "testability_reason": "window_outside_sequence",
+            }
+        )
+    else:
+        win_vals = _np.fromiter(
+            (coverage.get(p, 0.0) for p in window), dtype=float, count=DROPOFF_WINDOW_NT
+        )
+        before_codons = win_vals[:18].reshape(6, 3)
+        after_codons = win_vals[18:].reshape(5, 3)
+        before_total = before_codons.sum(axis=1)
+        before_frame0 = before_codons[:, 0]
+        after_total = after_codons.sum(axis=1)
+        after_frame0 = after_codons[:, 0]
+        s["dropoff"] = dropoff(win_vals)
+        s["dropoff_significance_p"] = _periodicity_significance(
+            before_total,
+            before_frame0,
+            after_total,
+            after_frame0,
+            min_codons=params.periodicity_min_codons,
+        )
+        far_pos, _ = project_flank(
+            window[0], strand, 18, body_side=False, chrom=chrom, splice_context=splice_context
+        )
+        if len(far_pos) == 18:
+            far_vals = _np.fromiter((coverage.get(p, 0.0) for p in far_pos), dtype=float, count=18)
+            far_codons = far_vals.reshape(6, 3)
+            s["dropoff_continuity_p"] = _periodicity_significance(
+                before_total,
+                before_frame0,
+                far_codons.sum(axis=1),
+                far_codons[:, 0],
+                min_codons=params.periodicity_min_codons,
+            )
+        else:
+            s["dropoff_continuity_p"] = None
+        s["dropoff_after_share"] = _periodicity(after_total, after_frame0)
+        s["measurements"].append(
+            {
+                "feature_family": "dropoff_window",
+                "window_side": "stop",
+                "window_nt": DROPOFF_WINDOW_NT,
+                "before_in_frame": float(before_frame0.sum()),
+                "after_in_frame": float(after_frame0.sum()),
+            }
+        )
+    stop_codon_first = project_flank(
+        term_pos, strand, 2, body_side=False, chrom=chrom, splice_context=splice_context
+    )[0][0]
+    s["measurements"] += site_peak_rows(
+        stop_codon_first, strand, coverage, flanks, chrom=chrom, splice_context=splice_context
     )
     return s
 
@@ -611,7 +828,7 @@ def _dropoff_at(
     rather than truncating, and a truncated window would silently change which
     positions are in frame.
     """
-    before, _ = _project_flank(
+    before, _ = project_flank(
         term_pos,
         strand,
         DROPOFF_UPSTREAM_NT,
@@ -619,7 +836,7 @@ def _dropoff_at(
         chrom=chrom,
         splice_context=splice_context,
     )
-    after, _ = _project_flank(
+    after, _ = project_flank(
         term_pos,
         strand,
         DROPOFF_DOWNSTREAM_NT + 1,  # includes term_pos itself at index 0
@@ -646,7 +863,7 @@ def _dropoff_window_positions(
     reference's exact frame alignment (index 17 == the terminal stop
     nucleotide) instead of re-deriving it from a truncated flank, which is
     not itself codon-boundary-aligned (17 is not a multiple of 3)."""
-    before, _ = _project_flank(
+    before, _ = project_flank(
         term_pos,
         strand,
         DROPOFF_UPSTREAM_NT,
@@ -654,7 +871,7 @@ def _dropoff_window_positions(
         chrom=chrom,
         splice_context=splice_context,
     )
-    after, _ = _project_flank(
+    after, _ = project_flank(
         term_pos,
         strand,
         DROPOFF_DOWNSTREAM_NT + 1,
@@ -692,8 +909,8 @@ def _dropoff_significance(
     if window is None:
         return None
     before_pos, after_pos = window[:18], window[18:]
-    before_total, before_frame0 = _codon_bins(coverage, before_pos)
-    after_total, after_frame0 = _codon_bins(coverage, after_pos)
+    before_total, before_frame0 = codon_bins(coverage, before_pos)
+    after_total, after_frame0 = codon_bins(coverage, after_pos)
     return _periodicity_significance(
         before_total, before_frame0, after_total, after_frame0, min_codons=min_codons
     )
@@ -727,13 +944,13 @@ def _dropoff_continuity(
     if window is None:
         return None
     near_pos = window[:18]
-    far_pos, _ = _project_flank(
+    far_pos, _ = project_flank(
         near_pos[0], strand, extend_nt, body_side=False, chrom=chrom, splice_context=splice_context
     )
     if len(far_pos) != extend_nt:
         return None
-    near_total, near_frame0 = _codon_bins(coverage, near_pos)
-    far_total, far_frame0 = _codon_bins(coverage, far_pos)
+    near_total, near_frame0 = codon_bins(coverage, near_pos)
+    far_total, far_frame0 = codon_bins(coverage, far_pos)
     return _periodicity_significance(
         near_total, near_frame0, far_total, far_frame0, min_codons=min_codons
     )
@@ -759,44 +976,38 @@ def _dropoff_after_share(
     window = _dropoff_window_positions(term_pos, strand, chrom=chrom, splice_context=splice_context)
     if window is None:
         return None
-    after_total, after_frame0 = _codon_bins(coverage, window[18:])
+    after_total, after_frame0 = codon_bins(coverage, window[18:])
     return _periodicity(after_total, after_frame0)
+
+
+def _dropoff_row(
+    term_pos: int,
+    strand: int,
+    coverage: Dict[int, float],
+    *,
+    chrom: Optional[str] = None,
+    splice_context: Optional[SpliceContext] = None,
+) -> dict:
+    """``dropoff_window`` measurement: in-frame signal before and after the stop
+    over the frame-locked 33-nt window (``signature.dropoff``'s two sums)."""
+    row = {
+        "feature_family": "dropoff_window",
+        "window_side": "stop",
+        "window_nt": DROPOFF_WINDOW_NT,
+    }
+    window = _dropoff_window_positions(term_pos, strand, chrom=chrom, splice_context=splice_context)
+    if window is None:
+        return {**row, "measurable": False, "testability_reason": "window_outside_sequence"}
+    return {
+        **row,
+        "before_in_frame": float(sum(coverage.get(window[i], 0.0) for i in _DROPOFF_BEFORE)),
+        "after_in_frame": float(sum(coverage.get(window[i], 0.0) for i in _DROPOFF_AFTER)),
+    }
 
 
 # ---------------------------------------------------------------------------
 # Elongation
 # ---------------------------------------------------------------------------
-
-
-def _elong_frame_chisq(full_by_frame: Sequence[float]) -> Optional[float]:
-    """Chi-square goodness-of-fit of the 3-way frame tally against uniform
-    1/3 (docs/significance_testing_plan.md §2, "Level" lens).
-
-    `full_by_frame` is every covered position's read count binned by
-    genomic ``p % 3`` across the whole span (contended and clean together --
-    unlike `cont_by_frame`, which is contended-only). Preferred over a plain
-    frame-0-vs-rest binomial test because it also catches signal split
-    unevenly between the two non-frame-0 positions, which a binomial test
-    against frame-0 alone cannot distinguish from a real uniform null.
-
-    None when there is no signal, when any expected cell would be zero
-    (chisquare's degenerate case), or when scipy is unavailable -- same
-    honesty convention as `_periodicity_significance`.
-    """
-    total = float(sum(full_by_frame))
-    if total <= 0:
-        return None
-    try:
-        from scipy.stats import chisquare
-    except ImportError:
-        return None
-    try:
-        _, p = chisquare(list(full_by_frame))
-    except ValueError:
-        return None
-    if not math.isfinite(p):
-        return None
-    return float(p)
 
 
 def _elong_body_uniformity(vec: _np.ndarray, *, min_codons: int = 5) -> Optional[float]:
@@ -810,7 +1021,7 @@ def _elong_body_uniformity(vec: _np.ndarray, *, min_codons: int = 5) -> Optional
     (small p, halves differ); genuine elongation should look similar
     throughout (large p). None when either half has fewer than `min_codons`
     codons after dropping zero-signal ones, or on an odd number of trailing
-    nt (dropped, matching `_codon_bins`).
+    nt (dropped, matching `codon_bins`).
 
     Thin wrapper over `_split_half_consistency` (the same split+test
     initiation's `body_share_consistency_p` uses) after binning `vec` into
@@ -826,6 +1037,283 @@ def _elong_body_uniformity(vec: _np.ndarray, *, min_codons: int = 5) -> Optional
     return _split_half_consistency(total, frame0, min_codons=min_codons)
 
 
+def _longest_run(mask: _np.ndarray) -> int:
+    arr = _np.asarray(mask, dtype=bool)
+    if arr.size == 0 or not arr.any():
+        return 0
+    if arr.all():
+        return int(arr.size)
+    padded = _np.empty(arr.size + 2, dtype=_np.int8)
+    padded[0] = 0
+    padded[1:-1] = arr
+    padded[-1] = 0
+    diff = _np.diff(padded)
+    starts = _np.flatnonzero(diff == 1)
+    ends = _np.flatnonzero(diff == -1)
+    return int((ends - starts).max()) if starts.size else 0
+
+
+def _runs(mask: _np.ndarray) -> List[int]:
+    arr = _np.asarray(mask, dtype=bool)
+    if arr.size == 0 or not arr.any():
+        return []
+    if arr.all():
+        return [int(arr.size)]
+    padded = _np.empty(arr.size + 2, dtype=_np.int8)
+    padded[0] = 0
+    padded[1:-1] = arr
+    padded[-1] = 0
+    diff = _np.diff(padded)
+    starts = _np.flatnonzero(diff == 1)
+    ends = _np.flatnonzero(diff == -1)
+    return (ends - starts).tolist()
+
+
+def codon_profile(vec: _np.ndarray, *, long_gap_codons: int = 10) -> dict:
+    """Codon-level shape of a transcript-ordered, codon-aligned signal vector:
+    how many codons carry any / candidate-frame signal, how concentrated the
+    signal is, and the gaps (scoring/registry.py, frame_composition)."""
+    n = len(vec) // 3
+    if n == 0:
+        return {
+            "n_codons": 0,
+            "n_codons_any": 0,
+            "n_codons_candidate_frame": 0,
+            "top_codon_reads": 0.0,
+            "top3_codon_reads": 0.0,
+            "top5pct_codon_reads": 0.0,
+            "longest_zero_signal_gap_codons": 0,
+            "longest_no_candidate_frame_gap_codons": 0,
+            "n_codons_in_long_zero_gaps": 0,
+        }
+    codons = vec[: n * 3].reshape(-1, 3)
+    totals = codons.sum(axis=1)
+    candidate = codons[:, 0]
+    ranked = _np.sort(totals)[::-1]
+    zero_runs = _runs(totals == 0)
+    return {
+        "n_codons": int(n),
+        "n_codons_any": int((totals > 0).sum()),
+        "n_codons_candidate_frame": int((candidate > 0).sum()),
+        "top_codon_reads": float(ranked[0]),
+        "top3_codon_reads": float(ranked[:3].sum()),
+        # the highest-signal 5% of codons, at least one
+        "top5pct_codon_reads": float(ranked[: max(1, math.ceil(0.05 * n))].sum()),
+        "longest_zero_signal_gap_codons": max(zero_runs, default=0),
+        "longest_no_candidate_frame_gap_codons": _longest_run(candidate == 0),
+        "n_codons_in_long_zero_gaps": int(sum(r for r in zero_runs if r >= long_gap_codons)),
+    }
+
+
+def frame_window_row(vec: _np.ndarray, window_codons: int) -> dict:
+    """``frame_windows`` row: frame composition in consecutive windows of
+    ``window_codons`` codons along a block, in transcript order (the last
+    window may be shorter). Kept per window, not summarised, so local frame
+    stability is a view (``derived.local_frame_stability``)."""
+    n = len(vec) // 3
+    codons = vec[: n * 3].reshape(-1, 3) if n else _np.zeros((0, 3))
+    starts = range(0, n, window_codons)
+    return {
+        "feature_family": "frame_windows",
+        "window_side": "whole",
+        "window_nt": 3 * window_codons,
+        "n_windows": len(starts),
+        "window_n_codons": [int(min(window_codons, n - i)) for i in starts],
+        "window_candidate_frame_reads": [
+            float(codons[i : i + window_codons, 0].sum()) for i in starts
+        ],
+        "window_alt_frame_1_reads": [float(codons[i : i + window_codons, 1].sum()) for i in starts],
+        "window_alt_frame_2_reads": [float(codons[i : i + window_codons, 2].sum()) for i in starts],
+    }
+
+
+def elongation_measurements(
+    frame_totals: Sequence[float],
+    contended_frames: Sequence[float],
+    a_e: int,
+    strand: int,
+    *,
+    covered: int,
+    span_nt: int,
+    contended_nt: int,
+    profile: dict,
+    competitor_frames: Optional[Dict[int, int]] = None,
+    vec: Optional[_np.ndarray] = None,
+    fragment: Optional[dict] = None,
+    window_codons: int = 20,
+) -> List[dict]:
+    """``frame_composition`` rows for one block — ``whole``, ``clean`` and
+    ``contended`` — from per-genomic-residue sums, with frames relative to the
+    candidate: alt frame 1 is one nucleotide 3' of its codon position 1 in
+    transcript orientation (genomic +1 on the plus strand, -1 on the minus).
+    The ``contended`` row also counts the competing candidates in each
+    alternative frame (bleed inputs, docs/evidence_architecture.md §17.7);
+    ``competitor_frames`` maps competitor event id to its genomic frame.
+    With ``vec`` (the block's codon-aligned signal vector) a ``frame_windows``
+    row follows."""
+    alt1, alt2 = ((a_e + 1) % 3, (a_e + 2) % 3) if strand > 0 else ((a_e + 2) % 3, (a_e + 1) % 3)
+    comp = list((competitor_frames or {}).values())
+
+    def relative(frames: Sequence[float]) -> dict:
+        f = [float(x) for x in frames]
+        return {
+            "candidate_frame_reads": f[a_e],
+            "alt_frame_1_reads": f[alt1],
+            "alt_frame_2_reads": f[alt2],
+            "total_reads": sum(f),
+        }
+
+    clean = [float(t) - float(c) for t, c in zip(frame_totals, contended_frames)]
+    family = {"feature_family": "frame_composition"}
+    rows = [
+        {
+            **family,
+            "window_side": "whole",
+            "window_nt": span_nt,
+            **relative(frame_totals),
+            "n_positions_covered": covered,
+            **profile,
+        },
+        {**family, "window_side": "clean", "window_nt": span_nt - contended_nt, **relative(clean)},
+        {
+            **family,
+            "window_side": "contended",
+            "window_nt": contended_nt,
+            **relative(contended_frames),
+            "n_competitors": len(comp),
+            "competitors_in_alt_frame_1": sum(1 for f in comp if f == alt1),
+            "competitors_in_alt_frame_2": sum(1 for f in comp if f == alt2),
+        },
+    ]
+    if vec is not None:
+        rows.append(frame_window_row(vec, window_codons))
+    if fragment is not None:
+        rows.append(
+            {
+                "feature_family": "cif_block_fragment",
+                "window_side": "whole",
+                "window_nt": span_nt,
+                "fragment_json": json.dumps(fragment, separators=(",", ":")),
+            }
+        )
+    return rows
+
+
+def zero_elongation_profile_stats(
+    n_codons: int, params: MeasurementParams, *, count_units: bool = True
+) -> dict:
+    """Exact :func:`elongation_profile_stats` for an all-zero codon vector."""
+    nc = max(int(n_codons), 0)
+    if nc == 0:
+        profile = {
+            "n_codons": 0,
+            "n_codons_any": 0,
+            "n_codons_candidate_frame": 0,
+            "top_codon_reads": 0.0,
+            "top3_codon_reads": 0.0,
+            "top5pct_codon_reads": 0.0,
+            "longest_zero_signal_gap_codons": 0,
+            "longest_no_candidate_frame_gap_codons": 0,
+            "n_codons_in_long_zero_gaps": 0,
+        }
+        return {
+            "cif_value": None,
+            "n_codons": None,
+            "cif_significance": None,
+            "cif_contiguity": None,
+            "body_uniformity_p": None,
+            "codon_profile": profile,
+            "count_statistics_unavailable": None if count_units else "non_count_units",
+        }
+    sig_mask = [False] * nc
+    sig: Optional[dict] = (
+        {
+            "frac_significant": None,
+            "n_testable": 0,
+            "n_codons": nc,
+            "sig_mask": sig_mask,
+        }
+        if count_units
+        else None
+    )
+    profile = {
+        "n_codons": nc,
+        "n_codons_any": 0,
+        "n_codons_candidate_frame": 0,
+        "top_codon_reads": 0.0,
+        "top3_codon_reads": 0.0,
+        "top5pct_codon_reads": 0.0,
+        "longest_zero_signal_gap_codons": nc,
+        "longest_no_candidate_frame_gap_codons": nc,
+        "n_codons_in_long_zero_gaps": nc if nc >= params.long_gap_codons else 0,
+    }
+    return {
+        "cif_value": 0.0,
+        "n_codons": nc,
+        "cif_significance": sig,
+        "cif_contiguity": cif_codon_contiguity(sig_mask) if sig is not None else None,
+        "body_uniformity_p": None,
+        "codon_profile": profile,
+        "count_statistics_unavailable": None if count_units else "non_count_units",
+    }
+
+
+def zero_frame_window_row(n_codons: int, window_codons: int) -> dict:
+    """Exact :func:`frame_window_row` for an all-zero codon vector."""
+    nc = max(int(n_codons), 0)
+    starts = range(0, nc, window_codons)
+    n_win = len(starts)
+    zeros = [0.0] * n_win
+    return {
+        "feature_family": "frame_windows",
+        "window_side": "whole",
+        "window_nt": 3 * window_codons,
+        "n_windows": n_win,
+        "window_n_codons": [int(min(window_codons, nc - i)) for i in starts],
+        "window_candidate_frame_reads": list(zeros),
+        "window_alt_frame_1_reads": list(zeros),
+        "window_alt_frame_2_reads": list(zeros),
+    }
+
+
+def elongation_profile_stats(
+    vec: _np.ndarray, params: MeasurementParams, *, count_units: bool = True
+) -> dict:
+    """Profile-derived elongation evidence, shared by the scalar and batch scorers.
+
+    ``vec`` is the event's transcript-ordered, codon-aligned signal vector
+    (``primitives.orf_signal_vector``). Returns the keyword arguments
+    ``evidence.elongation_evidence`` takes for CIF, its per-codon significance
+    and contiguity and the body-uniformity test, so both scorers compute them
+    in one place.
+
+    The per-codon binomial test needs read counts. On other units (bigWig and
+    bedGraph track values, ``count_units=False``) it is not computed and
+    ``count_statistics_unavailable`` says why (docs/evidence_architecture.md
+    §7); rank-based and descriptive statistics are unit-free and always kept.
+    Whole-block frame significance is a view over stored frame counts
+    (``derived.frame_fractions``' ``candidate_vs_best_decoy_p``).
+    """
+    sig = (
+        cif_codon_significance(
+            vec, min_reads=params.codon_test_min_reads, alpha=params.codon_test_alpha
+        )
+        if count_units
+        else None
+    )
+    return {
+        "cif_value": cif(vec),
+        "n_codons": (len(vec) // 3) if len(vec) else None,
+        "cif_significance": sig,
+        "cif_contiguity": cif_codon_contiguity(sig["sig_mask"]) if sig else None,
+        "body_uniformity_p": _elong_body_uniformity(
+            vec, min_codons=params.elong_uniformity_min_codons
+        ),
+        "codon_profile": codon_profile(vec, long_gap_codons=params.long_gap_codons),
+        "count_statistics_unavailable": None if count_units else "non_count_units",
+    }
+
+
 def score_elongation_event(
     start: int,
     end: int,
@@ -834,7 +1322,8 @@ def score_elongation_event(
     coverage: Dict[int, float],
     overlaps: Optional[List[Tuple[int, int, int, int]]] = None,
     *,
-    thr: ScoreThresholds = _DEFAULT_THR,
+    params: MeasurementParams = _DEFAULT_PARAMS,
+    count_units: bool = True,
 ) -> dict:
     """Score one elongation event.
 
@@ -842,7 +1331,7 @@ def score_elongation_event(
     for every competing event sharing genomic span in a different frame.
 
     Returns clean vs contended in-frame fractions, per-overlap identifiability,
-    and per-competitor signal shares via _elong_evidence.
+    and per-competitor signal shares via elongation_evidence.
     """
     overlaps = overlaps or []
     a_e = abs_frame(phase, strand)
@@ -878,12 +1367,9 @@ def score_elongation_event(
     _cov_pos = _np.array([p for p in range(start, end) if coverage.get(p)], dtype=_np.int64)
     _cov_cnt = _np.array([float(coverage[int(p)]) for p in _cov_pos], dtype=float)
     _vec = orf_signal_vector(_cov_pos, _cov_cnt, start, end, a_e, strand)
-    _cif_sig = cif_codon_significance(
-        _vec, min_reads=thr.cif_codon_min_reads, alpha=thr.periodicity_significance_alpha
-    )
-    _cif_contig = cif_codon_contiguity(_cif_sig["sig_mask"]) if _cif_sig else None
+    _fragment = orf_signal_fragment(_cov_pos, _cov_cnt, start, end, a_e, strand)
 
-    return _elong_evidence(
+    ev = elongation_evidence(
         n,
         covered,
         clean_tot,
@@ -894,14 +1380,23 @@ def score_elongation_event(
         comp_frame,
         len(contended),
         end - start,
-        thr,
-        cif_value=cif(_vec),
-        n_codons=(len(_vec) // 3) if len(_vec) else None,
-        frame_chisq_p=_elong_frame_chisq(full_by_frame),
-        cif_significance=_cif_sig,
-        cif_contiguity=_cif_contig,
-        body_uniformity_p=_elong_body_uniformity(_vec, min_codons=thr.elong_uniformity_min_codons),
+        **elongation_profile_stats(_vec, params, count_units=count_units),
     )
+    ev["measurements"] = elongation_measurements(
+        full_by_frame,
+        cont_by_frame,
+        a_e,
+        strand,
+        covered=covered,
+        span_nt=end - start,
+        contended_nt=len(contended),
+        profile=ev["codon_profile"],
+        competitor_frames=comp_frame,
+        vec=_vec,
+        fragment=_fragment,
+        window_codons=params.frame_window_codons,
+    )
+    return ev
 
 
 # ---------------------------------------------------------------------------
@@ -914,7 +1409,7 @@ def _frame_total_and_hits(
 ) -> Tuple[float, float]:
     """(total signal, signal at genomic positions with p % 3 == target_frame)
     over an arbitrary position list -- no codon-boundary alignment required,
-    unlike `_codon_bins`. Used where the target frame is already known from
+    unlike `codon_bins`. Used where the target frame is already known from
     annotation (a block's own `phase`) rather than inferred from where a
     window happens to start."""
     total = hits = 0.0
@@ -972,7 +1467,7 @@ def junction_internal_consistency(
     per-block `phase`, carried through `feature_event` -- see the comment
     there). A junction event can in principle be shared by translons that
     reach it at different phases; the caller picks one (see run.py), same
-    "follows exactly one path" precedent as `_project_flank`'s own splice
+    "follows exactly one path" precedent as `project_flank`'s own splice
     handling for an ambiguous/shared route.
 
     Two lenses:
@@ -998,10 +1493,10 @@ def junction_internal_consistency(
     d_frame = abs_frame(donor_phase, strand)
     a_frame = abs_frame(acceptor_phase, strand)
 
-    donor_near, _ = _project_flank(
+    donor_near, _ = project_flank(
         donor_pos, strand, near_nt, body_side=False, chrom=chrom, splice_context=splice_context
     )
-    acceptor_near, _ = _project_flank(
+    acceptor_near, _ = project_flank(
         acceptor_pos, strand, near_nt, body_side=True, chrom=chrom, splice_context=splice_context
     )
     d_total, d_hits = _frame_total_and_hits(coverage, donor_near, d_frame)
@@ -1026,7 +1521,6 @@ def junction_internal_consistency(
 def score_junction_event(
     support: dict,
     *,
-    thr: ScoreThresholds = _DEFAULT_THR,
     donor_pos: Optional[int] = None,
     acceptor_pos: Optional[int] = None,
     strand: Optional[int] = None,
@@ -1059,22 +1553,23 @@ def score_junction_event(
     unspl = float(support.get("unspliced", 0.0))
     spanning = conf + short
     psi = (spanning / (spanning + unspl)) if (spanning + unspl) > 0 else None
-    if conf >= thr.junc_min_spanning:
-        elig, call = "ELIGIBLE", "SUPPORTED"
-    elif spanning >= thr.junc_min_spanning:
-        elig, call = "ELIGIBLE", "AMBIGUOUS"
-    else:
-        elig, call = "INSUFFICIENT", None
     out = {
         "n_reads": spanning,
         "metric": conf,
         "metric_name": "junc_confident_spanning",
+        "measurements": [
+            {
+                "feature_family": "junction_reads",
+                "window_side": "junction",
+                "span_conf": conf,
+                "span_short": short,
+                "unspliced": unspl,
+            }
+        ],
         "confident_spanning": conf,
         "short_spanning": short,
         "unspliced": unspl,
         "psi": psi,
-        "eligibility": elig,
-        "call": call,
     }
     # Explicit per-name checks rather than `None not in (...)`: the tuple form
     # reads well but tells a type checker nothing, so every argument below stays

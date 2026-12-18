@@ -302,7 +302,7 @@ def _sparse(d):
 
 
 def test_plus_strand_vector_starts_on_a_codon_boundary():
-    from TranslonScorer.scoring.signature import orf_signal_vector
+    from TranslonScorer.scoring.primitives import orf_signal_vector
 
     # Span [10,19), frame-0 residue 1 -> frame-0 genomic positions 10,13,16.
     cov = {10: 9.0, 11: 1.0, 12: 1.0, 13: 9.0, 14: 1.0, 15: 1.0, 16: 9.0, 17: 1.0, 18: 1.0}
@@ -321,7 +321,7 @@ def test_minus_strand_vector_is_reversed_so_codons_group_correctly():
     the vector must come back 9,1,1 repeated -- if the reversal or the offset
     were wrong, the 9s would land at index 1 or 2 and CIF would collapse.
     """
-    from TranslonScorer.scoring.signature import orf_signal_vector
+    from TranslonScorer.scoring.primitives import orf_signal_vector
 
     cov = {18: 9.0, 17: 1.0, 16: 1.0, 15: 9.0, 14: 1.0, 13: 1.0, 12: 9.0, 11: 1.0, 10: 1.0}
     pos, cnt = _sparse(cov)
@@ -331,7 +331,7 @@ def test_minus_strand_vector_is_reversed_so_codons_group_correctly():
 
 
 def test_vector_is_trimmed_to_whole_codons_at_both_ends():
-    from TranslonScorer.scoring.signature import orf_signal_vector
+    from TranslonScorer.scoring.primitives import orf_signal_vector
 
     # Span starts one base before the first frame-0 position and ends two late.
     cov = {p: 1.0 for p in range(10, 22)}
@@ -342,7 +342,7 @@ def test_vector_is_trimmed_to_whole_codons_at_both_ends():
 
 
 def test_uncovered_positions_inside_the_orf_become_zero():
-    from TranslonScorer.scoring.signature import orf_signal_vector
+    from TranslonScorer.scoring.primitives import orf_signal_vector
 
     pos, cnt = _sparse({10: 5.0, 16: 5.0})
     v = orf_signal_vector(pos, cnt, 10, 19, expected_frame=10 % 3, strand=1)
@@ -352,7 +352,7 @@ def test_uncovered_positions_inside_the_orf_become_zero():
 
 
 def test_empty_span_returns_empty_vector():
-    from TranslonScorer.scoring.signature import orf_signal_vector
+    from TranslonScorer.scoring.primitives import orf_signal_vector
 
     pos, cnt = _sparse({10: 1.0})
     assert orf_signal_vector(pos, cnt, 10, 10, expected_frame=1, strand=1).size == 0
@@ -410,18 +410,18 @@ def test_flank_fallback_and_splice_aware_agree_on_order():
     """The fallback must be the splice-aware path's order, not its reverse.
 
     They diverged on the minus strand: fallback ascending genomic, splice-aware
-    descending (transcript order). No score moved, because _codon_levels bins
+    descending (transcript order). No score moved, because codon_levels bins
     in 3s and every flank length is a multiple of 3, so the bin set was
     identical -- but any frame-locked consumer would have read the window
     backwards.
     """
-    from TranslonScorer.scoring.aspects import _project_flank
+    from TranslonScorer.scoring.primitives import project_flank
 
     far_intron = {("chr1", "+"): [(50_000, 50_100)], ("chr1", "-"): [(50_000, 50_100)]}
     for strand in (1, -1):
         for body_side in (True, False):
-            fallback, _ = _project_flank(1000, strand, 9, body_side=body_side)
-            aware, _ = _project_flank(
+            fallback, _ = project_flank(1000, strand, 9, body_side=body_side)
+            aware, _ = project_flank(
                 1000, strand, 9, body_side=body_side, chrom="chr1", splice_context=far_intron
             )
             assert fallback == aware, f"strand={strand} body_side={body_side}"

@@ -111,52 +111,25 @@ def test_apply_policy_empty():
 
 
 # ---------------------------------------------------------------------------
-# §6: confidence-weighted tier_confidence (significance_testing_plan.md §6)
+# No universal confidence score (docs/evidence_architecture.md §28)
 # ---------------------------------------------------------------------------
 
 
-def _scores_with_confidence(init_confidence: float) -> pl.DataFrame:
-    return pl.DataFrame(
+def test_tier_confidence_is_the_supported_fraction_of_testable_chain_aspects():
+    """A confidence column left on old score rows no longer weights anything."""
+    scores = pl.DataFrame(
         {
             "event_id": [1, 2, 3],
             "aspect": ["init", "elongation", "term"],
-            "call": ["SUPPORTED", "SUPPORTED", "SUPPORTED"],
-            "eligibility": ["ELIGIBLE"] * 3,
+            "call": ["SUPPORTED", "SUPPORTED", "UNSUPPORTED"],
             "n_reads": [30.0, 25.0, 22.0],
-            "metric": [1.8, 0.9, 1.4],
-            "confidence": [init_confidence, 1.0, 1.0],
-            "group": ["g"] * 3,
-            "tier": ["aggregate"] * 3,
+            "metric": [1.8, 0.9, -0.2],
+            "confidence": [0.1, 1.0, 1.0],
         }
     )
-
-
-def _fe() -> pl.DataFrame:
-    return pl.DataFrame(
+    fe = pl.DataFrame(
         {"feature_id": ["t"] * 3, "event_id": [1, 2, 3], "role": ["init", "elongation", "term"]}
     )
-
-
-def test_compose_report_carries_per_aspect_confidence():
-    out = compose_report(_scores_with_confidence(0.5), _fe())
-    assert out["init_confidence"][0] == pytest.approx(0.5)
-    assert out["elongation_confidence"][0] == pytest.approx(1.0)
-
-
-def test_tier_confidence_weights_by_aspect_confidence():
-    """All three chain aspects SUPPORTED either way -- a flat mean-of-SUPPORTED
-    would give tier_confidence=1.0 regardless of how confident each call was.
-    Weighting by confidence should pull it below 1.0 when one aspect's own
-    battery barely agreed."""
-    low = apply_policy(compose_report(_scores_with_confidence(0.1), _fe()))
-    high = apply_policy(compose_report(_scores_with_confidence(1.0), _fe()))
-    assert high["tier_confidence"][0] == pytest.approx(1.0)
-    assert low["tier_confidence"][0] < high["tier_confidence"][0]
-
-
-def test_tier_confidence_falls_back_to_equal_weight_without_confidence_column():
-    """No confidence column at all (pre-§6 reports) -- exactly the original
-    flat mean-of-SUPPORTED behaviour."""
-    scores = _scores_with_confidence(0.1).drop("confidence")
-    out = apply_policy(compose_report(scores, _fe()))
-    assert out["tier_confidence"][0] == pytest.approx(1.0)
+    rep = compose_report(scores, fe)
+    assert not [c for c in rep.columns if c.endswith("_confidence")]
+    assert apply_policy(rep)["tier_confidence"][0] == pytest.approx(2 / 3)

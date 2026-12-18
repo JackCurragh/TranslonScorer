@@ -10,10 +10,17 @@ read-weighting `metric` already uses elsewhere.
 
 from __future__ import annotations
 
+import json
+
 import polars as pl
 import pytest
 
-from TranslonScorer.report import compose_block_detail, compose_report
+from TranslonScorer.report import compose_block_detail, compose_exact_cif, compose_report
+from TranslonScorer.scoring.primitives import (
+    codon_signal_fragment,
+    compose_cif_fragments,
+    orf_signal_fragment,
+)
 
 
 def _scores() -> pl.DataFrame:
@@ -96,3 +103,76 @@ def test_cif_approx_absent_for_non_elongation_aspects():
     assert "elongation_cif_approx" in report.columns
     assert "init_cif_approx" not in report.columns
     assert "term_cif_approx" not in report.columns
+
+
+@pytest.mark.parametrize(
+    "blocks",
+    [
+        [[10.0, 0.0], [0.0, 10.0, 0.0, 0.0]],
+        [[0.0, 10.0, 0.0, 0.0], [10.0]],
+        [[10.0, 0.0, 0.0], [0.0, 10.0], [0.0, 0.0, 10.0, 0.0]],
+    ],
+)
+def test_cross_block_cif_composition_matches_concatenated_signal(blocks):
+    """Boundary-spanning codons are retained, not dropped per block."""
+    fragments = [codon_signal_fragment(block) for block in blocks]
+    expected_signal = [value for block in blocks for value in block]
+    expected = codon_signal_fragment(expected_signal)["phase_summaries"][0]
+    expected_cif = expected["dominant_codons"] / expected["n_codons"]
+    assert compose_cif_fragments(fragments) == pytest.approx(expected_cif)
+
+
+def test_cross_block_cif_ignores_trailing_partial_codon():
+    fragments = [codon_signal_fragment([10.0]), codon_signal_fragment([0.0])]
+    assert compose_cif_fragments(fragments) is None
+
+
+def test_cross_block_cif_honours_first_block_frame_offset():
+    signal = [99.0, 88.0, 10.0, 0.0, 0.0, 10.0, 0.0]
+    first = codon_signal_fragment(signal[:4])
+    first["frame_offset"] = 2
+    second = codon_signal_fragment(signal[4:])
+    expected = codon_signal_fragment(signal[2:])
+    phase = expected["phase_summaries"][0]
+    assert compose_cif_fragments([first, second]) == pytest.approx(
+        phase["dominant_codons"] / phase["n_codons"]
+    )
+
+
+def test_orf_signal_fragment_retains_phase_and_edge_signal():
+    fragment = orf_signal_fragment(
+        pl.Series([10, 11, 12, 13]).to_numpy(),
+        pl.Series([1.0, 2.0, 3.0, 4.0]).to_numpy(),
+        10,
+        14,
+        expected_frame=12,
+        strand=1,
+    )
+    assert fragment["frame_offset"] == 2
+    assert fragment["prefix"] == [1.0, 2.0, 3.0, 4.0]
+
+
+def test_report_composes_exact_cif_only_from_complete_ranked_fragments():
+    fragments = pl.DataFrame(
+        {
+            "event_id": pl.Series([1, 2], dtype=pl.UInt64),
+            "feature_family": ["cif_block_fragment", "cif_block_fragment"],
+            "fragment_json": [
+                json.dumps(codon_signal_fragment([10.0, 0.0])),
+                json.dumps(codon_signal_fragment([0.0, 0.0, 10.0, 0.0])),
+            ],
+        }
+    )
+    exact = compose_exact_cif(_scores(), _feature_event(), fragments)
+    row = exact.row(0, named=True)
+    assert row["elongation_cif_exact_status"] == "COMPOSED"
+    assert row["elongation_cif_exact_n_blocks"] == 2
+    assert row["elongation_cif_exact"] == pytest.approx(1 / 2)
+
+    incomplete = compose_exact_cif(
+        _scores(),
+        _feature_event(),
+        fragments.filter(pl.col("event_id") == 1),
+    ).row(0, named=True)
+    assert incomplete["elongation_cif_exact_status"] == "INCOMPLETE"
+    assert incomplete["elongation_cif_exact"] is None

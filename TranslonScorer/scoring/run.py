@@ -8,50 +8,46 @@ scoring path shipping.
 
 Public API
 ----------
-DEFAULT_THRESHOLDS      — default ScoreThresholds instance
+DEFAULT_PARAMS          — default MeasurementParams instance
+measure_initiation_sites — start-codon peak rows on an initiation-enriched assay (LTM, HARR)
 score_elongation_batch  — batched elongation: prefix sums → {event_id: dict}
 score_events            — score an event table against coverage → pl.DataFrame
 """
 
 from __future__ import annotations
 
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Sequence
 
 import numpy as _np
 import polars as pl
 
 from TranslonScorer.events import SpliceContext
-from TranslonScorer.model import ScoreThresholds
+from TranslonScorer.model import MeasurementParams
 from TranslonScorer.scoring.aspects import (
-    _elong_body_uniformity,
-    _elong_frame_chisq,
+    elongation_measurements,
+    elongation_profile_stats,
     score_initiation_event,
     score_junction_event,
     score_termination_event,
+    site_peak_rows,
+    zero_elongation_profile_stats,
+    zero_frame_window_row,
 )
-from TranslonScorer.scoring.attribution import compose_confidence
 from TranslonScorer.scoring.evidence import (
     _RECORD_SCHEMA,
-    _elong_evidence,
+    elongation_evidence,
     event_record,
 )
-from TranslonScorer.scoring.signature import (
-    cif,
-    cif_codon_contiguity,
-    cif_codon_significance,
-    orf_signal_vector,
+from TranslonScorer.scoring.primitives import (
+    orf_signal_vector_and_fragment,
+    prefix_sums,
+    range_sums,
+    zero_signal_fragment,
 )
+from TranslonScorer.scoring.registry import FAMILIES
 
-DEFAULT_THRESHOLDS = ScoreThresholds()
+DEFAULT_PARAMS = MeasurementParams()
 
-
-# ---------------------------------------------------------------------------
-# Prefix-sum helpers — canonical implementation in coverage/profile.py
-# ---------------------------------------------------------------------------
-from TranslonScorer.coverage.psite_profile import (  # noqa: E402, F401
-    _prefix_sums,
-    _range_sums,
-)
 
 # ---------------------------------------------------------------------------
 # Vectorised elongation kernel
@@ -93,14 +89,14 @@ def _accumulate_contended_coverage(
                 pl.col("other_event_id").cast(pl.UInt64),
             ]
         )
-        .filter(pl.col("event_id").is_in(elong["event_id"].cast(pl.UInt64)))
+        .filter(pl.col("event_id").is_in(elong["event_id"].cast(pl.UInt64).implode()))
         .sort(["event_id", "overlap_start"])
     )
     if overlaps.is_empty():
         return contended_total, contended_frame, contended_nt, competitor_frames
 
     # Merge each event's overlap intervals, collecting flat (start, end, row)
-    # segments to sum in one vectorised _range_sums call.
+    # segments to sum in one vectorised range_sums call.
     seg_starts: List[int] = []
     seg_ends: List[int] = []
     seg_rows: List[int] = []
@@ -129,7 +125,7 @@ def _accumulate_contended_coverage(
     seg_start = _np.array(seg_starts, dtype=_np.int64)
     seg_end = _np.array(seg_ends, dtype=_np.int64)
     seg_row = _np.array(seg_rows)
-    seg_total, seg_frame, _ = _range_sums(pos_sorted, cum_total, cum_by_frame, seg_start, seg_end)
+    seg_total, seg_frame, _ = range_sums(pos_sorted, cum_total, cum_by_frame, seg_start, seg_end)
     _np.add.at(contended_total, seg_row, seg_total)
     _np.add.at(contended_frame, seg_row, seg_frame)
     _np.add.at(contended_nt, seg_row, (seg_end - seg_start))
@@ -141,14 +137,16 @@ def score_elongation_batch(
     overlaps_df: Optional[pl.DataFrame],
     cov_pos: "_np.ndarray",
     cov_cnt: "_np.ndarray",
-    thr: ScoreThresholds = DEFAULT_THRESHOLDS,
+    params: MeasurementParams = DEFAULT_PARAMS,
+    *,
+    count_units: bool = True,
 ) -> Dict[int, dict]:
     """Vectorised elongation: per-event per-frame sums via coverage prefix sums,
-    then shared _elong_evidence. Identical decision logic to the scalar path;
+    then shared elongation_evidence. Identical evidence to the scalar path;
     only the summation is vectorised."""
     if elong.is_empty():
         return {}
-    pos_sorted, cum_total, cum_by_frame = _prefix_sums(cov_pos, cov_cnt)
+    pos_sorted, cum_total, cum_by_frame = prefix_sums(cov_pos, cov_cnt)
     # cum_total is a prefix array (len n+1, [0] = 0), so this recovers the
     # sorted counts without a second argsort. Needed because CIF is per-codon
     # and cannot be derived from event-level frame sums.
@@ -160,9 +158,13 @@ def score_elongation_batch(
     strand = elong["strand"].to_numpy().astype(_np.int64)
     expected_frame = _np.where(strand > 0, _np.mod(-phase, 3), _np.mod(phase, 3))
 
-    total_reads, frame_reads, covered_positions = _range_sums(
-        pos_sorted, cum_total, cum_by_frame, starts, ends
+    lo_idx = _np.searchsorted(pos_sorted, starts, side="left")
+    hi_idx = _np.searchsorted(pos_sorted, ends, side="left")
+    total_reads = cum_total[hi_idx] - cum_total[lo_idx]
+    frame_reads = _np.stack(
+        [cum_by_frame[f][hi_idx] - cum_by_frame[f][lo_idx] for f in range(3)], axis=-1
     )
+    covered_positions = hi_idx - lo_idx
     row_of_event = {int(e): i for i, e in enumerate(event_ids)}
 
     (
@@ -183,44 +185,118 @@ def score_elongation_batch(
 
     out: Dict[int, dict] = {}
     for row, event_id in enumerate(event_ids):
+        s_i = int(starts[row])
+        e_i = int(ends[row])
+        ef_i = int(expected_frame[row])
+        st_i = int(strand[row])
+        lo_i = int(lo_idx[row])
+        hi_i = int(hi_idx[row])
+        span_nt = e_i - s_i
         clean_total = float(total_reads[row] - contended_total[row])
-        clean_in_frame = float(
-            frame_reads[row][expected_frame[row]] - contended_frame[row][expected_frame[row]]
-        )
-        vec = orf_signal_vector(
+        clean_in_frame = float(frame_reads[row][ef_i] - contended_frame[row][ef_i])
+        if hi_i <= lo_i:
+            frame_offset = (e_i - 1 - ef_i) % 3 if st_i < 0 else (ef_i - s_i) % 3
+            n_cod = max(span_nt - frame_offset, 0) // 3 if span_nt > 0 else 0
+            fragment = zero_signal_fragment(span_nt, frame_offset)
+            profile_stats = zero_elongation_profile_stats(n_cod, params, count_units=count_units)
+            ev = elongation_evidence(
+                float(total_reads[row]),
+                int(covered_positions[row]),
+                clean_total,
+                clean_in_frame,
+                float(contended_total[row]),
+                list(map(float, contended_frame[row])),
+                ef_i,
+                competitor_frames.get(row, {}),
+                int(contended_nt[row]),
+                span_nt,
+                **profile_stats,
+            )
+            meas = elongation_measurements(
+                frame_reads[row].tolist(),
+                list(map(float, contended_frame[row])),
+                ef_i,
+                st_i,
+                covered=int(covered_positions[row]),
+                span_nt=span_nt,
+                contended_nt=int(contended_nt[row]),
+                profile=ev["codon_profile"],
+                competitor_frames=competitor_frames.get(row, {}),
+                vec=None,
+                fragment=fragment,
+                window_codons=params.frame_window_codons,
+            )
+            # Insert exact frame_windows row right before cif_block_fragment to match vec!=None order
+            meas.insert(-1, zero_frame_window_row(n_cod, params.frame_window_codons))
+            ev["measurements"] = meas
+            out[int(event_id)] = ev
+            continue
+
+        vec, fragment = orf_signal_vector_and_fragment(
             pos_sorted,
             cnt_sorted,
-            int(starts[row]),
-            int(ends[row]),
-            int(expected_frame[row]),
-            int(strand[row]),
+            s_i,
+            e_i,
+            ef_i,
+            st_i,
+            lo=lo_i,
+            hi=hi_i,
         )
-        cif_sig = cif_codon_significance(
-            vec, min_reads=thr.cif_codon_min_reads, alpha=thr.periodicity_significance_alpha
-        )
-        cif_contig = cif_codon_contiguity(cif_sig["sig_mask"]) if cif_sig else None
-        out[int(event_id)] = _elong_evidence(
+        ev = elongation_evidence(
             float(total_reads[row]),
             int(covered_positions[row]),
             clean_total,
             clean_in_frame,
             float(contended_total[row]),
             list(map(float, contended_frame[row])),
-            int(expected_frame[row]),
+            ef_i,
             competitor_frames.get(row, {}),
             int(contended_nt[row]),
-            int(ends[row] - starts[row]),
-            thr,
-            cif_value=cif(vec),
-            n_codons=(len(vec) // 3) if len(vec) else None,
-            frame_chisq_p=_elong_frame_chisq(frame_reads[row].tolist()),
-            cif_significance=cif_sig,
-            cif_contiguity=cif_contig,
-            body_uniformity_p=_elong_body_uniformity(
-                vec, min_codons=thr.elong_uniformity_min_codons
-            ),
+            span_nt,
+            **elongation_profile_stats(vec, params, count_units=count_units),
         )
+        ev["measurements"] = elongation_measurements(
+            frame_reads[row].tolist(),
+            list(map(float, contended_frame[row])),
+            ef_i,
+            st_i,
+            covered=int(covered_positions[row]),
+            span_nt=span_nt,
+            contended_nt=int(contended_nt[row]),
+            profile=ev["codon_profile"],
+            competitor_frames=competitor_frames.get(row, {}),
+            vec=vec,
+            fragment=fragment,
+            window_codons=params.frame_window_codons,
+        )
+        out[int(event_id)] = ev
     return out
+
+
+# ---------------------------------------------------------------------------
+# Sites
+# ---------------------------------------------------------------------------
+
+# Which ribosomal site each aspect reads (docs/evidence_architecture.md §39,
+# Phase 3): an initiating ribosome has the start codon in its P-site, a
+# terminating one the stop codon in its A-site, and elongation is read at the
+# A-site with termination so the block and its stop agree.
+ASPECT_SITE = {"init": "P", "elongation": "A", "term": "A"}
+
+# A-site = P-site + one codon, 3' in transcript orientation.
+_SITE_SHIFT = {("P", "A"): 3, ("A", "P"): -3}
+
+
+def site_coverage(cov_df: pl.DataFrame, coverage_site: str, site: str, strand: int) -> pl.DataFrame:
+    """``cov_df`` (recorded at ``coverage_site``) moved to ``site`` for events
+    on ``strand``: one codon along the transcript, genomic +3 on the plus
+    strand and -3 on the minus strand for P → A. The shift is genomic, as the
+    BAM provider's own A-site is: a P-site within the last three bases of an
+    exon puts its A-site in the intron."""
+    nt = _SITE_SHIFT.get((coverage_site, site), 0)
+    if not nt:
+        return cov_df
+    return cov_df.with_columns(pl.col("pos") + (nt if strand > 0 else -nt))
 
 
 # ---------------------------------------------------------------------------
@@ -236,11 +312,18 @@ def score_events(
     junction_support: Optional[Dict[int, dict]] = None,
     group: str = "aggregate",
     tier: str = "aggregate",
-    thr: ScoreThresholds = DEFAULT_THRESHOLDS,
+    params: MeasurementParams = DEFAULT_PARAMS,
     splice_context: Optional[SpliceContext] = None,
     map_track: Optional[Dict[int, dict]] = None,
+    measurement_sink: Optional[List[dict]] = None,
+    junctions_measurable: bool = True,
+    signal_unit: str = "raw_count",
+    coverage_site: str = "P",
+    assay: str = "elongating_riboseq",
 ) -> pl.DataFrame:
-    """Score every event in `events` → granular long-form table.
+    """Score every event in `events` → granular long-form table of evidence.
+
+    No calls: apply ``policy.apply_aspect_calls`` to the result for those.
 
     The one scorer. Elongation is batched through prefix sums (where the volume
     is); init/term/junction are a plain per-event loop (far fewer point events,
@@ -254,22 +337,57 @@ def score_events(
         events.build_splice_context). When given (and events carries a
         `chrom` column), init/term leader/UTR flanks are projected across
         nearby introns instead of read as raw flanking genomic bases.
-    map_track: optional {event_id → {"map_track_mean": float, "map_track_low":
-        bool}} (see workflows._map_track_for_chrom) — a region-context
-        mappability annotation, merged into every event type uniformly. Never
-        affects eligibility/call.
+    measurement_sink: when given, every measurement row (scoring/registry.py)
+        is appended to it, stamped with event, group, tier and aspect.
+    junctions_measurable: False when the coverage source cannot count
+        junction reads; junction rows then say so instead of scoring zero.
+    signal_unit: ``raw_count`` or ``track_units``; count-based tests run on
+        raw counts only.
+    coverage_site: the site ``cov_df`` records, ``P`` or ``A``. Each aspect
+        reads its own site (``ASPECT_SITE``): initiation at the P-site,
+        elongation and termination at the A-site, derived one codon away.
+    map_track: optional {event_id → {"map_track_mean": float}} (see
+        workflows._map_track_for_chrom) — a region-context
+        mappability annotation, merged into every event type uniformly.
 
     An independent scalar implementation lives in ``tests/reference_scorer.py``
     and is diffed against this one on every run; it is not product code.
     """
+    if coverage_site not in ("P", "A"):
+        raise ValueError(f"coverage_site must be 'P' or 'A', got {coverage_site!r}")
     junction_support = junction_support or {}
     map_track = map_track or {}
-    coverage = dict(zip(cov_df["pos"].to_list(), cov_df["count"].to_list()))
-    cov_pos = cov_df["pos"].to_numpy()
-    cov_cnt = cov_df["count"].to_numpy()
+    count_units = signal_unit == "raw_count"
+    frames: Dict[tuple, pl.DataFrame] = {}
+    dicts: Dict[tuple, Dict[int, float]] = {}
+
+    def view(site: str, strand: int) -> pl.DataFrame:
+        key = (site, 1 if strand > 0 else -1)
+        if key not in frames:
+            frames[key] = site_coverage(cov_df, coverage_site, site, key[1])
+        return frames[key]
+
+    def lookup(site: str, strand: int) -> Dict[int, float]:
+        key = (site, 1 if strand > 0 else -1)
+        if key not in dicts:
+            df = view(site, strand)
+            dicts[key] = dict(zip(df["pos"].to_list(), df["count"].to_list()))
+        return dicts[key]
 
     elong = events.filter(pl.col("type") == "elongation")
-    elong_raw = score_elongation_batch(elong, overlaps_df, cov_pos, cov_cnt, thr)
+    elong_raw: Dict[int, dict] = {}
+    for strand_val in elong["strand"].unique().to_list():
+        a_cov = view(ASPECT_SITE["elongation"], strand_val)
+        elong_raw.update(
+            score_elongation_batch(
+                elong.filter(pl.col("strand") == strand_val),
+                overlaps_df,
+                a_cov["pos"].to_numpy(),
+                a_cov["count"].to_numpy(),
+                params,
+                count_units=count_units,
+            )
+        )
 
     rows: List[dict] = []
     for r in events.iter_rows(named=True):
@@ -282,8 +400,8 @@ def score_events(
             raw = score_initiation_event(
                 r["start"],
                 r["strand"],
-                coverage,
-                thr=thr,
+                lookup(ASPECT_SITE["init"], r["strand"]),
+                params=params,
                 chrom=r.get("chrom"),
                 splice_context=splice_context,
             )
@@ -291,19 +409,100 @@ def score_events(
             raw = score_termination_event(
                 r["start"],
                 r["strand"],
-                coverage,
-                thr=thr,
+                lookup(ASPECT_SITE["term"], r["strand"]),
+                params=params,
                 chrom=r.get("chrom"),
                 splice_context=splice_context,
             )
         elif t == "junction":
-            raw = score_junction_event(junction_support.get(eid, {}), thr=thr)
+            raw = score_junction_event(junction_support.get(eid, {}))
         else:
             continue
+        unmeasured = t == "junction" and not junctions_measurable
+        if unmeasured:
+            raw = {**raw, "unavailable_reason": "provider_cannot_measure"}
+        measurements = raw.pop("measurements", [])
+        if measurement_sink is not None:
+            for m in measurements:
+                row = {
+                    "event_id": int(eid),
+                    "group": group,
+                    "tier": tier,
+                    "aspect": t,
+                    "family_version": FAMILIES[m["feature_family"]].version,
+                    "assay": assay,
+                    "signal_unit": signal_unit,
+                    "site": ASPECT_SITE.get(t),
+                    "measurable": True,
+                    "testability_reason": None,
+                    **m,
+                }
+                if unmeasured:
+                    row["measurable"] = False
+                    row["testability_reason"] = "provider_cannot_measure"
+                measurement_sink.append(row)
         if eid in map_track:
             raw = {**raw, **map_track[eid]}
-        raw = {**raw, "confidence": compose_confidence(t, raw, thr)}
-        rows.append(event_record(eid, t, group, tier, raw, thr.version))
+        rows.append(event_record(eid, t, group, tier, raw, params.version))
     return (
         pl.from_dicts(rows, schema=_RECORD_SCHEMA) if rows else pl.DataFrame(schema=_RECORD_SCHEMA)
     )
+
+
+def measure_initiation_sites(
+    events: pl.DataFrame,
+    cov_df: pl.DataFrame,
+    *,
+    assay: str,
+    group: str = "aggregate",
+    tier: str = "aggregate",
+    coverage_site: str = "P",
+    flanks: Sequence[int] = (6, 9, 18, 30, 60),
+    splice_context: Optional[SpliceContext] = None,
+    signal_unit: str = "raw_count",
+) -> List[dict]:
+    """``site_peak`` rows for every start (``init`` event) on an
+    initiation-enriched assay — lactimidomycin (LTM) or harringtonine (HARR),
+    docs/evidence_architecture.md §16.5 — read at the P-site, where
+    drug-arrested initiating ribosomes sit: candidate-codon signal, local
+    background, rank, displacement to the local peak and its width, and the
+    candidate codon's frame composition, at each window size.
+
+    Every row carries ``assay``. LTM and HARR rows are never pooled with each
+    other or with elongating evidence, and nothing here feeds a shared
+    initiation score. Elongation, stop and junction events are not measured:
+    these assays do not inform them.
+    """
+    if coverage_site not in ("P", "A"):
+        raise ValueError(f"coverage_site must be 'P' or 'A', got {coverage_site!r}")
+    version = FAMILIES["site_peak"].version
+    rows: List[dict] = []
+    starts = events.filter(pl.col("type") == "init")
+    for strand_val in starts["strand"].unique().to_list():
+        p_cov = site_coverage(cov_df, coverage_site, "P", strand_val)
+        lookup = dict(zip(p_cov["pos"].to_list(), p_cov["count"].to_list()))
+        for r in starts.filter(pl.col("strand") == strand_val).iter_rows(named=True):
+            for m in site_peak_rows(
+                r["start"],
+                r["strand"],
+                lookup,
+                flanks,
+                chrom=r.get("chrom"),
+                splice_context=splice_context,
+            ):
+                rows.append(
+                    {
+                        "event_id": int(r["event_id"]),
+                        "group": group,
+                        "tier": tier,
+                        "aspect": "init",
+                        "assay": assay,
+                        "family_version": version,
+                        "signal_unit": signal_unit,
+                        "site": "P",
+                        "measurable": True,
+                        "testability_reason": None,
+                        **m,
+                    }
+                )
+    return rows

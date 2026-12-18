@@ -15,17 +15,17 @@ Capabilities (duck-typed; see coverage/base.py)
 coverage(…, site="P"|"A", …)  — per-position P/A-site coverage
 size_factors()                — per-sample depth factors
 junction_support()            — spanning-read counts per junction
-mappability_ledger()          — per-event unique/multimapper accounting (stub)
+    mappability_ledger()      — sequence/alignment-level unique/multimapper accounting
 """
 
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
 import polars as pl
 
-from TranslonScorer.coverage.base import MAPPABILITY_LEDGER_SCHEMA
+from TranslonScorer.coverage.base import MAPPABILITY_LEDGER_SCHEMA, file_identity
 from TranslonScorer.model import Region
 
 PathLike = Union[str, Path]
@@ -53,6 +53,9 @@ class MatrixProvider:
                       (junction_support only — coverage reads pre-built
                       Parquet shards directly, no scanning).
     """
+
+    capabilities = frozenset({"coverage", "strand", "read_length", "junctions"})
+    signal_unit = "raw_count"
 
     def __init__(
         self,
@@ -117,9 +120,85 @@ class MatrixProvider:
             group_level="sample" if by_sample else "aggregate",
         )
 
+    def chromosomes(self) -> Set[str]:
+        """Chromosomes with a shard in the P-site index."""
+        from TranslonScorer.matrix.psite_index import available_chroms
+
+        return set(available_chroms(self._psite_index_dir))
+
+    def describe(self) -> dict:
+        """Inputs and settings that identify this coverage source (run provenance)."""
+        index = self._psite_index_dir
+        return {
+            "provider": "matrix",
+            "psite_index": str(index),
+            "index_files": [
+                file_identity(index / "samples.parquet"),
+                file_identity(index / "offsets_numeric.parquet"),
+            ],
+            "n_partitions": len(self._dirs),
+            "sample_names": self._sample_names,
+        }
+
     def size_factors(self) -> Dict[str, float]:
-        """Per-sample library-size factors (stub: all 1.0 until ledger is built)."""
-        return {}
+        """Return metadata-backed per-sample depth factors.
+
+        ``build-psite-index`` records the matrix-wide ``total_reads`` value in
+        ``qc_per_sample.parquet``.  Use the median library as the reference,
+        matching the score normalisation contract.  Reading this small QC file
+        is intentionally separate from coverage queries and does not scan the
+        indexed shards.  Older indexes without QC metadata retain the explicit
+        neutral factors rather than inventing totals from a partial index.
+        """
+        sample_names = self._sample_names
+        qc_path = self._psite_index_dir / "qc_per_sample.parquet"
+        if not qc_path.is_file():
+            if sample_names:
+                return {str(name): 1.0 for name in sample_names}
+            return {}
+
+        qc = pl.read_parquet(qc_path)
+        if "sample_id" not in qc.columns or "total_reads" not in qc.columns:
+            if sample_names:
+                return {str(name): 1.0 for name in sample_names}
+            return {}
+
+        names_by_id: dict[str, str] = {}
+        samples_path = self._psite_index_dir / "samples.parquet"
+        if samples_path.is_file():
+            samples = pl.read_parquet(samples_path)
+            if {"sample_id", "sample_name"} <= set(samples.columns):
+                names_by_id = {
+                    str(row["sample_id"]): str(row["sample_name"])
+                    for row in samples.select(["sample_id", "sample_name"]).iter_rows(named=True)
+                }
+
+        totals: dict[str, float] = {}
+        for row in qc.select(["sample_id", "total_reads"]).iter_rows(named=True):
+            raw_total: Any = row["total_reads"]
+            total = float(str(raw_total)) if raw_total is not None else 0.0
+            if total > 0:
+                key = names_by_id.get(str(row["sample_id"]), str(row["sample_id"]))
+                totals[key] = total
+        if not totals:
+            if sample_names:
+                return {str(name): 1.0 for name in sample_names}
+            return {}
+
+        raw_reference: Any = pl.Series(list(totals.values())).median()
+        reference = float(str(raw_reference)) if raw_reference is not None else 1.0
+        if reference <= 0:
+            reference = 1.0
+        factors = {name: total / reference for name, total in totals.items()}
+        if sample_names:
+            missing = [str(name) for name in sample_names if str(name) not in factors]
+            if missing:
+                raise ValueError(
+                    "P-site QC metadata has no positive total_reads for sample(s): "
+                    + ", ".join(missing)
+                )
+            return {str(name): factors[str(name)] for name in sample_names}
+        return factors
 
     # ------------------------------------------------------------------
     # SupportsJunctions
@@ -158,5 +237,29 @@ class MatrixProvider:
     # ------------------------------------------------------------------
 
     def mappability_ledger(self, events: pl.DataFrame) -> pl.DataFrame:
-        """Return empty mappability ledger (full implementation deferred to T12)."""
-        return pl.DataFrame(schema=MAPPABILITY_LEDGER_SCHEMA)
+        """Return alignment-level mappability across all matrix partitions.
+
+        Matrix count Parquets contain abundance by sample, while the provider
+        contract's ledger has no sample/count dimension. The returned ledger
+        therefore describes the sequence-collapsed ``unique_reads`` BAMs at
+        alignment level, not abundance-weighted library support. This method is
+        diagnostic and opt-in; normal matrix scoring never scans these BAMs.
+        """
+        if events.is_empty():
+            return pl.DataFrame(schema=MAPPABILITY_LEDGER_SCHEMA)
+        from TranslonScorer.io.matrix import _discover_bam
+
+        bams: List[PathLike] = [
+            bam for partition in self._dirs if (bam := _discover_bam(partition)) is not None
+        ]
+        if not bams:
+            raise NotImplementedError(
+                "Matrix mappability requires unique_reads.*.bam files in the "
+                "partition directories; sparse count Parquets alone do not retain mapping loci"
+            )
+        from TranslonScorer.coverage.bam import BamSetProvider
+        from TranslonScorer.model import OffsetParams
+
+        return BamSetProvider(bams, offsets=OffsetParams(method="global")).mappability_ledger(
+            events
+        )

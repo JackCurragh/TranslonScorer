@@ -135,8 +135,7 @@ def build_cds_blocks_from_bigbed(bigbed_path: str) -> pl.DataFrame:
         import pyBigWig
     except ImportError as exc:
         raise ImportError(
-            "build_cds_blocks_from_bigbed requires pyBigWig "
-            "(pip install 'TranslonScorer[bigwig]')"
+            "build_cds_blocks_from_bigbed requires pyBigWig (pip install 'TranslonScorer[bigwig]')"
         ) from exc
 
     bb = pyBigWig.open(bigbed_path)
@@ -337,7 +336,9 @@ def getexons_and_cds(
         [
             pl.struct(["tran_start", "_lens"])
             .map_elements(
-                lambda s: [int(ts) + int(length) for ts, length in zip(s["tran_start"], s["_lens"])],
+                lambda s: [
+                    int(ts) + int(length) for ts, length in zip(s["tran_start"], s["_lens"])
+                ],
                 return_dtype=pl.List(pl.Int64),
             )
             .alias("tran_stop")

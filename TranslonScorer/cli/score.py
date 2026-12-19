@@ -69,7 +69,9 @@ from ._common import _effective_batch_rows, _progress_callback, progress_options
     show_default=True,
     help="BAM mode: fixed P-site offset for --offset-method global.",
 )
-@click.option("--offsets-file", help="BAM mode: CSV with read_length,offset for --offset-method file.")
+@click.option(
+    "--offsets-file", help="BAM mode: CSV with read_length,offset for --offset-method file."
+)
 @click.option(
     "--multimap",
     type=click.Choice(["unique"]),

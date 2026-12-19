@@ -40,187 +40,86 @@ provider** changes:
 
 | source | provider | command |
 |---|---|---|
-| 1–20 genome/transcriptome BAMs | `BamSetProvider` | `score-bams` |
-| 1–N bigWigs (coverage only) | `BigwigSetProvider` | `score-bigwig` |
-| annotation-scale sparse matrix | `MatrixProvider` | `score-matrix` |
+| 1–20 genome/transcriptome BAMs | `BamSetProvider` | `translonscorer score --bam ...` |
+| 1–N bigWigs (coverage only) | `BigwigSetProvider` | `translonscorer score --forward-bigwig ... --reverse-bigwig ...` |
 
-All three feed one scoring core and produce the same `fact_event_score` store
-and per-translon report, and all three run under `pipeline` as a single call.
+Both feed one scoring core and produce the same `fact_event_score` store,
+per-translon report, and annotation outputs. *(Cohort-scale sparse matrix
+indexing and rollup were extracted into the standalone `ribomatrix` repository
+in `v0.5.0`.)*
 
 **bigWig is the simplest source and the most lossy.** No offsets to calibrate
 and no index to build, but per-base depth carries no read-level splice
 information — so **junction events cannot be scored at all** and come back
 `INSUFFICIENT` with a null call (unassessable, *not* unsupported). The run warns
-with the count. Score junctions with `--bam` or matrix mode.
+with the count. Score junctions with `--bam`.
 
 The **feature source** (what to score) and the **coverage source** (the reads)
-are independent — mix any of them: e.g. score GTF CDSs against your BAMs, or your
-own BED12 ORFs against the matrix.
+are independent — mix any of them: e.g. score GTF CDSs or sequence-derived
+candidates against BAMs or BigWigs.
 
-**You do not need a pre-built annotation database.** `extract-events` builds the
+**You do not need a pre-built annotation database.** `events extract` builds the
 features to score from whatever you have — a GTF/GFF (score annotated CDSs), a
-BED12/bigBed (your own ORF set), a FASTA (de-novo ORF finding), or the
-annotation sqlite:
+BED12/bigBed (your own ORF set), a FASTA (de-novo ORF finding), a sequence
+candidate directory (`events candidates`), or the annotation sqlite:
 
 ```sh
-translonscorer extract-events --gtf anno.gtf --feature-type CDS --out-dir run/events  # annotated CDSs
-translonscorer extract-events --bed12 orfs.bed                   --out-dir run/events  # your ORFs
-translonscorer extract-events --fasta contigs.fa --start-codons ATG,CTG --out-dir run/events  # de-novo
-translonscorer extract-events --sqlite anno.translons.sqlite     --out-dir run/events  # annotation DB
+translonscorer events extract --gtf anno.gtf --feature-type CDS --out-dir run/events
+translonscorer events extract --bed12 orfs.bed --out-dir run/events
+translonscorer events extract --fasta contigs.fa --start-codons ATG,CTG --out-dir run/events
+translonscorer events extract --sqlite anno.translons.sqlite --out-dir run/events
 ```
 
-The end-to-end flow is four steps:
+### The 5-command CLI (`v0.5.0`)
 
+```text
+events    extract | candidates | index-models | splice-context
+score     BAM or BigWig scoring (optional --partition for HPC sharding)
+annotate  run | validate-policy | explain
+store     partitions | shard | assemble | validate
+report    translons | consequential | annotation
 ```
-extract-events        feature source (GTF/BED/FASTA/sqlite) ─► genomic event store
-   │
-score-bams / score-bigwig / score-matrix   events + coverage ─► score store
-   │
-report                scores + events ─► per-translon report (+ consequentiality)
-   │
-consequential         re-gate an existing report under a different policy
-```
-
-`pipeline` runs **extract → score → report** in one call (see below).
 
 ---
 
 ## Quick start
 
-### A. Individual files (your own BAMs)
-
-Score annotated CDSs (from a GTF) against a handful of genome-aligned Ribo-seq
-BAMs — no annotation database needed:
-
 ```sh
-# one-shot: feature source = --gtf, coverage source = --bam
-translonscorer pipeline \
-  --gtf annotation.gtf --feature-type CDS \
-  --bam sampleA.bam --bam sampleB.bam \
-  --out-dir results/ \
-  --calibration-gtf annotation.gtf
-
-# results/report.parquet now has one row per translon with per-aspect calls
-```
-
-Swap the feature source freely — `--bed12 my_orfs.bed` to score your own ORF
-set, or `--fasta contigs.fa` to find ORFs de-novo.
-
-Transcriptome-aligned BAMs (reads positioned along the mRNA) are projected to
-genome coordinates — UTRs included, so 5′UTR uORFs land correctly:
-
-```sh
-translonscorer pipeline \
-  --gtf annotation.gtf \
-  --bam tx_aligned.bam --transcriptome --annotation annotation.gtf \
-  --out-dir results/
-```
-
-### B. Coverage tracks (bigWig)
-
-If all you have is coverage, pass bigWigs. Ribo-seq is stranded, so prefer the
-forward/reverse pair — an unstranded track mixes +/- signal at every position:
-
-```sh
-# one-shot: feature source = --gtf, coverage source = stranded bigWig pair
-translonscorer pipeline \
-  --gtf annotation.gtf --feature-type CDS --chrom 12 \
-  --forward-bigwig fwd.bw --reverse-bigwig rev.bw \
-  --sample mysample \
-  --out-dir results/
-```
-
-Repeat `--forward-bigwig`/`--reverse-bigwig` for more samples (Nth pairs with
-Nth). `--bigwig` takes unstranded tracks instead. Junction events are not
-scorable from bigWig — see the caveat above.
-
-### C. The matrix (annotation scale)
-
-The sparse matrix is **one logical matrix sharded into partition directories by
-read sequence**. Reads for any locus are spread across *all* partitions, so the
-matrix must **always be used in full** — there is no single-partition or subset
-usage. You point at the matrix **root** and every partition under it is scanned
-together.
-
-Matrix scoring needs a **P-site index** built once per matrix. It supplies the
-per-(sample, length) P-site offsets: a single flat offset across read lengths
-smears the P-site across frames and collapses in-frame fraction to the ~0.33
-random floor, so the index is required, not optional.
-
-```sh
-# once per matrix — calibrates offsets and bakes the index
-translonscorer build-psite-index \
-  --matrix-dir matrix/global_partitioned \
-  --cds-gtf annotation.gtf --calibration-gtf annotation.gtf \
-  --out-dir matrix/psite_index
-
-translonscorer pipeline \
-  --sqlite annotation.translons.sqlite \
-  --matrix-dir matrix/global_partitioned \
-  --psite-index matrix/psite_index \
-  --chrom chr12 \
-  --out-dir results_chr12/ \
-  --data-version matrix_v1
-```
-
-`--chrom` restricts which **events** are extracted (a tractable scope); it does
-not restrict the matrix — all partitions are still read. Omit it for the whole
-genome.
-
-#### Matrix preparation command roles
-
-The matrix commands have deliberately different roles:
-
-| Command | Role | Required by `score-matrix`? | Main outputs |
-| --- | --- | --- | --- |
-| `build-psite-index` | Required preparation: calibrates offsets and builds offset-corrected genomic coverage | Yes | `offsets.parquet`, `qc_per_sample.parquet`, chromosomal coverage-index Parquets |
-| `build-matrix-cache` | Optional performance optimization: precomputes per-read totals | No | Per-partition read-total cache |
-| `build-cache` | Retained evidence-maintenance utility: builds alignment and raw count tables from partitioned BAMs | No | `alignments/` and `counts/` cache trees |
-| `profiles` | Analysis utility: creates transcript/locus profiles or frame-support inputs | No | Profile Parquet/Zarr outputs (and optional frame-support tables) |
-| `index-from-bam` | Preparation utility for Zarr-backed profile workflows | No | `read_index.parquet` |
-
-Only `build-psite-index` is a scoring prerequisite. The other commands remain
-supported for maintenance or analysis workflows; their outputs are not
-silently required by `score-matrix`.
-
-BAM/bigWig mode needs no index — it calibrates its own offsets per file (see
-`--offset-method`). That is the only difference between the two modes: the
-events, the scorer, the report and the store are identical.
-
-### D. Step by step (full control)
-
-```sh
-# 1. events (once per feature set; reused across all scoring runs).
-#    Source can be --gtf / --bed12 / --bigbed / --fasta / --sqlite / --feature-set.
-translonscorer extract-events --gtf annotation.gtf --feature-type CDS \
+# 1. Build genomic event store (once per candidate/feature set)
+translonscorer events extract --gtf annotation.gtf --feature-type CDS \
     --out-dir run/events --chrom chr12
 
-# 2a. score from BAMs ...
-translonscorer score-bams  --events-dir run/events --bam a.bam --bam b.bam \
-    --store-dir run/scores --data-version v1
-# 2b. ... or from the whole matrix (all partitions under the root).
-#     --psite-index is required; build it once with build-psite-index.
-translonscorer score-matrix --events-dir run/events \
-    --matrix-dir matrix/global_partitioned \
-    --psite-index matrix/psite_index \
+# 2a. Score from genome-aligned BAMs ...
+translonscorer score --events-dir run/events \
+    --bam sampleA.bam --bam sampleB.bam \
+    --calibration-gtf annotation.gtf \
     --store-dir run/scores --data-version v1
 
-# 3. compose the per-translon report (+ default consequentiality)
-translonscorer report --store-dir run/scores --events-dir run/events \
-    --out run/report.parquet --data-version v1
+# 2b. ... or from stranded BigWig tracks (optionally one partition at a time)
+translonscorer score --events-dir run/events \
+    --forward-bigwig fwd.bw --reverse-bigwig rev.bw \
+    --sample mysample --track-site P \
+    --store-dir run/scores --data-version v1
 
-# 4. (optional) re-gate under a stricter policy without re-scoring
-translonscorer consequential --report run/report.parquet \
-    --out run/strict.parquet --min-tier-confidence 1.0
-
-# Optional hand-off/integrity audit (does not run during scoring).
-translonscorer validate-store --store-dir run/scores --events-dir run/events \
+# 3. Validate the score store (optional integrity audit)
+translonscorer store validate --store-dir run/scores --events-dir run/events \
     --data-version v1
 
-# Optional attribution explanation; this never changes event scores.
-translonscorer explain-competition --events-dir run/events --store-dir run/scores \
+# 4. Compose per-translon report (+ default consequentiality)
+translonscorer report translons --store-dir run/scores --events-dir run/events \
+    --out run/report.parquet --data-version v1
+
+# 5. Apply a versioned annotation policy (and optionally explain competition)
+translonscorer annotate run --events-dir run/events --store-dir run/scores \
+    --data-version v1 --strategy density-periodicity --out-dir run/annotation
+
+translonscorer annotate explain --events-dir run/events --store-dir run/scores \
     --data-version v1 --out run/competition.parquet
 ```
+
+For transcriptome-aligned BAMs, pass `--transcriptome --annotation annotation.gtf`
+to `translonscorer score`. To re-gate an existing report under a stricter
+consequentiality policy without re-scoring, run `translonscorer report consequential`.
 
 Key options: `--offset-method {metagene,file,global}` (default metagene, with
 `--calibration-gtf` as the annotated reference), `--global-offset` and

@@ -28,7 +28,6 @@ def list_event_partitions_cmd(events_dir: str) -> None:
         click.echo(f"{item['partition']}\t{item['rows']}")
 
 
-
 @store_group.command("shard")
 @click.option(
     "--events-dir",
@@ -50,7 +49,6 @@ def shard_events_cmd(events_dir: str, partition: str, out_dir: str) -> None:
     click.echo(
         json.dumps(write_event_shard_view(events_dir, partition, out_dir), indent=2, sort_keys=True)
     )
-
 
 
 @store_group.command("assemble")
@@ -89,7 +87,6 @@ def assemble_score_store_cmd(
     click.echo(json.dumps(result, indent=2, sort_keys=True))
 
 
-
 @store_group.command("validate")
 @click.option(
     "--store-dir",
@@ -118,5 +115,3 @@ def validate_store_cmd(
     click.echo(json.dumps(result, indent=2, sort_keys=True))
     if not result["ok"]:
         raise click.exceptions.Exit(1)
-
-

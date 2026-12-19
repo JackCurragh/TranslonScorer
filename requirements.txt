@@ -5,18 +5,13 @@
 polars==1.36.1
 # NumPy <2 avoids ABI mismatches with C extensions (pyBigWig)
 numpy>=1.26,<2
-# pandas >=2.2.3 to satisfy oxbow 0.5.1
 pandas>=2.2.3,<2.3
 pyarrow==21.0.0
 pysam==0.22.1
 pyBigWig>=0.3.22
 pyfaidx==0.8.1.1
 pyahocorasick==2.1.0
-oxbow==0.5.1
 pyranges==0.0.129
-# zarr v3 store layout (zarr.json); numcodecs 0.16 removed APIs we use
-zarr>=3.1,<4
-numcodecs>=0.12,<0.16
 click>=8.1.7,<9
 PyYAML>=6.0,<7
 # pkg_resources for pyranges

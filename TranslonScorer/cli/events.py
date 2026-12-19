@@ -213,7 +213,6 @@ def extract_events_cmd(
         log_info(f"  {t}: {n}")
 
 
-
 @events_group.command("candidates")
 @click.option(
     "--gtf",
@@ -314,7 +313,6 @@ def generate_candidates_cmd(
     click.echo(json.dumps(summary, indent=2, sort_keys=True))
 
 
-
 @events_group.command("index-models")
 @click.option(
     "--gtf",
@@ -335,7 +333,6 @@ def index_transcript_models_cmd(gtf_path: str, out_dir: str) -> None:
 
     summary = build_transcript_model_index(gtf_path, out_dir)
     click.echo(json.dumps(summary, indent=2, sort_keys=True))
-
 
 
 @events_group.command("splice-context")
@@ -359,5 +356,3 @@ def build_splice_context_cmd(gtf_path: str, out_path: str) -> None:
 
     summary = build_splice_context_index(gtf_path, out_path)
     click.echo(json.dumps(summary, indent=2, sort_keys=True))
-
-

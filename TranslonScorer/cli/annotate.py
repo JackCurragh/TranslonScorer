@@ -275,7 +275,6 @@ def run_strategy_cmd(
     click.echo(f"wrote annotation results to {out_dir}")
 
 
-
 @annotate_group.command("validate-policy")
 @click.argument("policy_dir", type=click.Path(exists=True, file_okay=False, path_type=str))
 def validate_annotation_policy_cmd(policy_dir: str) -> None:
@@ -284,7 +283,6 @@ def validate_annotation_policy_cmd(policy_dir: str) -> None:
 
     policy = load_policy(policy_dir)
     click.echo(f"valid: {policy.name} {policy.architecture_version}")
-
 
 
 @annotate_group.command("explain")
@@ -359,5 +357,3 @@ def explain_competition_cmd(
     )
     write_parquet_atomic(out, out_path)
     log_info(f"Competition explanation written: {out_path} ({out.height} features)")
-
-

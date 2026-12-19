@@ -113,7 +113,6 @@ def report_cmd(
     log_info(f"Report written: {out_path} ({rep.height} translons, {n_conseq} consequential)")
 
 
-
 @report_group.command("consequential")
 @click.option(
     "--report", "report_path", required=True, help="Per-translon report Parquet/CSV to label."
@@ -188,7 +187,6 @@ def consequential_cmd(
     log_info(f"Consequentiality labels written: {out_path}")
 
 
-
 @report_group.command("annotation")
 @click.option(
     "--events-dir", required=True, type=click.Path(exists=True, file_okay=False, path_type=str)
@@ -248,5 +246,3 @@ def annotation_report_cmd(
         f"({summary['counts']['unique_events']} unique events, "
         f"{summary['counts']['features']} features)"
     )
-
-

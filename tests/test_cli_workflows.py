@@ -497,9 +497,9 @@ def test_score_workflow_wires_overlaps_df_through(
         str(tmp_path / "scores"),
         data_version="d1",
     )
-    assert (
-        "overlaps_df" in captured
-    ), "score_events was never called -- fixture coverage didn't reach it"
+    assert "overlaps_df" in captured, (
+        "score_events was never called -- fixture coverage didn't reach it"
+    )
     got = captured["overlaps_df"]
     assert got is not None
     by_event = dict(zip(got["event_id"].to_list(), got["comp_phase"].to_list()))

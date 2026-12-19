@@ -16,9 +16,9 @@ nextflow run main.nf --entry ANNOTATE --manifest annotations.tsv --outdir result
 ```
 
 `CHECK` validates paths and writes resolved input/checksum tables. `BUILD`
-extracts events once per candidate set and then scores them. `SCORE` reuses
-existing event stores. `ANNOTATE` calls the existing `translonscorer annotate`
-interface against an existing event/score-store pair.
+extracts events once per candidate set (`translonscorer events extract`) and then
+scores them. `SCORE` reuses existing event stores (`translonscorer score --partition`).
+`ANNOTATE` calls `translonscorer annotate run` against an existing event/score-store pair.
 
 `BUILD` and `SCORE` shard scoring by event-store partition. Each task creates a
 local one-partition event view, writes an isolated score store, and the

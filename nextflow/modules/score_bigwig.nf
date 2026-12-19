@@ -16,12 +16,9 @@ process TS_SCORE_BIGWIG {
     """
     set -euo pipefail
     mkdir -p score_store
-    ${ts} shard-events \\
+    ${ts} score \\
         --events-dir source_events \\
         --partition '${partition}' \\
-        --out-dir shard_events
-    ${ts} score-bigwig \\
-        --events-dir shard_events \\
         --context-gtf '${job.context_gtf}' \\
         --calibration-gtf '${job.calibration_gtf}' \\
         --registration '${registration}' \\

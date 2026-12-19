@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import json
 
-import numpy as np
 import polars as pl
 import pytest
 
@@ -166,16 +165,6 @@ def test_length_qc_reasons():
     assert rows[33]["reason"] == "no_frame_signal"
     assert rows[27]["kept"] and rows[27]["reason"] == "not_judged_too_few_reads"
     assert rows[30]["kept"] and rows[30]["reason"] == "not_judged_too_few_reads"  # no reads
-
-
-def test_matrix_index_drops_reads_without_a_calibrated_offset():
-    from TranslonScorer.matrix.psite_index import _calibrated_offsets
-
-    offsets, keep = _calibrated_offsets(
-        np.array([0, 0, 1]), np.array([29, 33, 29]), {(0, 29): 12, (1, 29): 13}
-    )
-    assert keep.tolist() == [True, False, True]
-    assert offsets.tolist() == [12, 13]
 
 
 # ---------------------------------------------------------------------------

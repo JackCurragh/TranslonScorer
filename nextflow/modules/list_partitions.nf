@@ -12,7 +12,7 @@ process TS_LIST_PARTITIONS {
     def ts = params.translonscorer_bin ?: 'translonscorer'
     """
     set -euo pipefail
-    ${ts} list-event-partitions --events-dir ${events_dir} > partitions.tsv
+    ${ts} store partitions --events-dir ${events_dir} > partitions.tsv
     """
 
     stub:

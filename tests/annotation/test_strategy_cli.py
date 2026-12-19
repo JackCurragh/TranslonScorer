@@ -24,6 +24,7 @@ def test_annotate_cli_writes_results(tmp_path):
         cli,
         [
             "annotate",
+            "run",
             "--profile",
             str(profile),
             "--candidates",
@@ -88,6 +89,7 @@ def test_annotate_cli_adapts_events_and_scores(tmp_path):
         cli,
         [
             "annotate",
+            "run",
             "--events-dir",
             str(events_dir),
             "--store-dir",
@@ -170,6 +172,7 @@ def test_annotate_cli_policy_dir_and_derived_event_test_cache(tmp_path) -> None:
         cli,
         [
             "annotate",
+            "run",
             "--events-dir",
             str(events_dir),
             "--store-dir",
@@ -199,6 +202,7 @@ def test_annotate_cli_policy_dir_and_derived_event_test_cache(tmp_path) -> None:
         cli,
         [
             "annotate",
+            "run",
             "--events-dir",
             str(events_dir),
             "--store-dir",

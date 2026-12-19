@@ -100,7 +100,8 @@ def test_extract_events_progress_off_keeps_stdout_machine_clean(tmp_path):
     result = CliRunner(**runner_kwargs).invoke(
         cli,
         [
-            "extract-events",
+            "events",
+            "extract",
             "--gtf",
             str(gtf),
             "--out-dir",
@@ -112,46 +113,3 @@ def test_extract_events_progress_off_keeps_stdout_machine_clean(tmp_path):
     assert result.exit_code == 0, result.output
     assert result.stdout == ""
     assert result.stderr == ""
-
-
-def test_build_cache_reports_post_phase_shard_counts(tmp_path, monkeypatch):
-    """Preparation progress stays phase-level; counters are emitted after work."""
-    import TranslonScorer.alignments as alignments
-    import TranslonScorer.counts as counts
-
-    def fake_alignments(_partition, out_dir, *_args, **_kwargs):
-        out_dir.mkdir(parents=True, exist_ok=True)
-        (out_dir / "chr1.parquet").write_bytes(b"alignment")
-
-    def fake_counts(_alignment, _partition, out_dir, *_args, **_kwargs):
-        out_dir.mkdir(parents=True, exist_ok=True)
-        (out_dir / "chr1.parquet").write_bytes(b"counts")
-
-    monkeypatch.setattr(alignments, "build_alignments", fake_alignments)
-    monkeypatch.setattr(counts, "build_counts", fake_counts)
-    progress_file = tmp_path / "progress.jsonl"
-    result = CliRunner().invoke(
-        cli,
-        [
-            "build-cache",
-            "--partition-dir",
-            str(tmp_path / "partitions"),
-            "--out-dir",
-            str(tmp_path / "cache"),
-            "--progress",
-            "jsonl",
-            "--progress-file",
-            str(progress_file),
-        ],
-    )
-    assert result.exit_code == 0, result.output
-    records = [json.loads(line) for line in progress_file.read_text().splitlines()]
-    counters = {
-        (record["phase"], record["name"]): record["value"]
-        for record in records
-        if record["event"] == "counter"
-    }
-    assert counters == {
-        ("build_alignments", "parquet_shards"): 1,
-        ("build_counts", "parquet_shards"): 1,
-    }

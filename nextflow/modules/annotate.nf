@@ -13,7 +13,7 @@ process TS_ANNOTATE {
     def ts = params.translonscorer_bin ?: 'translonscorer'
     """
     set -euo pipefail
-    ${ts} annotate \\
+    ${ts} annotate run \\
         --events-dir ${events_dir} \\
         --store-dir ${store_dir} \\
         --data-version '${job.data_version}' \\

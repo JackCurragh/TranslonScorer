@@ -223,16 +223,6 @@ def test_bam_provider_raises_on_an_unreadable_file(tmp_path):
         provider.junction_support([("chr1", 100, 200, 1, 7)])
 
 
-def test_matrix_provider_lists_index_shards(tmp_path):
-    from TranslonScorer.matrix.provider import MatrixProvider
-
-    for chrom in ("chr1", "chrX"):
-        (tmp_path / f"chrom={chrom}").mkdir()
-    provider = MatrixProvider([tmp_path], psite_index_dir=tmp_path)
-    assert provider.chromosomes() == {"chr1", "chrX"}
-    assert provider.capabilities == CAPABILITIES
-
-
 def test_store_reads_rows_written_before_new_columns_existed(tmp_path):
     new = _score(
         _events([(1, "elongation", "chr1", 1, 3000, 3300, 0)]),

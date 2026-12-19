@@ -6,6 +6,28 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-19
+
+### Translation annotation engine consolidation, 5-command CLI, and `ribomatrix` extraction
+
+**Breaking changes (CLI)**
+
+- Collapsed the 35-command flat CLI (`cli.py`, 3,749 lines) into a modular
+  5-command surface under `TranslonScorer/cli/`:
+  - `events {extract, candidates, index-models, splice-context}` (replaces `extract-events`, `generate-candidates`, `index-transcript-models`, `build-splice-context`)
+  - `score` — unified BAM and BigWig scoring with built-in `--partition` support (replaces `score-bams`, `score-bigwig`, and `pipeline`)
+  - `annotate {run, validate-policy, explain}` (replaces `annotate`, `validate-annotation-policy`, `explain-competition`)
+  - `store {partitions, shard, assemble, validate}` (replaces `list-event-partitions`, `shard-events`, `assemble-score-store`, `validate-store`)
+  - `report {translons, consequential, annotation}` (replaces `report`, `consequential`, `annotation-report`)
+- Updated all Nextflow modules in `nextflow/modules/` to the `v0.5` CLI (`score --partition` removes the separate `shard-events` step in `score_bigwig.nf`).
+
+**Removed & Extracted**
+
+- **Extracted `ribomatrix`:** Moved the cohort-scale sparse matrix stack (`matrix/`, `alignments/`, `counts/`, `qc.py`, `io/matrix.py`, and matrix tests/history) into a standalone `ribomatrix` repository. Removed `zarr`, `numcodecs`, and `oxbow` from `TranslonScorer` core dependencies and `requirements.txt`.
+- **Removed dead legacy & research code:** Deleted `frame/`, `frame_support.py`, `orf/`, `legacy_workflow.py`, `assemble.py`, `config.py`, `coverage/cohort_profiles.py`, `coverage/mapped_index.py`, `coverage/index_from_bam.py`, `io/annotation_bundle.py`, `io/inspect.py`, and their CLI groups (`legacy`, `research`, `profiles`, `features`, `inspect`, `process-bam`, `index-from-bam`).
+- **Dissolved `file_handlers/`:** Moved `getexons_and_cds` into `TranslonScorer/io/annotation.py` and deleted `file_handlers/`.
+- **Retained annotation & store compatibility:** Kept `TranslonScorer/annotation/` and `annotation_report.py` inside `TranslonScorer` with full compatibility with `v0.4.0` event and score stores.
+
 ## [0.4.0] - 2026-12-18
 
 ### Streaming scoring, chromosome sharding, sequence candidates, and performance

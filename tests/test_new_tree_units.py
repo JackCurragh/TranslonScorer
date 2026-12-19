@@ -457,18 +457,6 @@ def test_score_events_over_provider_empty_coverage_keeps_every_event():
 
 
 # ===========================================================================
-# io/matrix.py (fixture-backed)
-# ===========================================================================
-
-
-def test_matrix_parse_read_id():
-    from TranslonScorer.io.matrix import _parse_read_id
-
-    assert _parse_read_id("read_7") == 7
-    assert _parse_read_id("junk") is None
-
-
-# ===========================================================================
 # io/annotation.py
 # ===========================================================================
 
@@ -551,73 +539,3 @@ def test_build_gene_spans(tmp_path):
     g1_span = spans[("chr1", "+")][0]
     assert g1_span[0] == 100 and g1_span[1] == 230
     assert set(id_of.values()) == {"G1", "G2"}
-
-
-@pytest.mark.skipif(not HAS_MATRIX, reason="matrix partition fixture not in data/")
-def test_aggregate_fast_path_equals_per_sample(tmp_path, monkeypatch):
-    """region_coverage aggregate (read_id totals fast path) == per-sample summed."""
-    from TranslonScorer.matrix.rollup import region_coverage
-
-    monkeypatch.setenv("TS_MATRIX_CACHE_DIR", str(tmp_path / "cache"))
-    parts = [str(MATRIX_PART)]
-    # a broad region; n_workers=1 keeps it spawn-free under pytest
-    regions = [("chr1", 0, 250_000_000)]
-    agg = region_coverage(parts, regions, group_level="aggregate", n_workers=1).sort(
-        ["strand", "pos"]
-    )
-    per = region_coverage(parts, regions, group_level="sample", n_workers=1)
-    if per.is_empty():
-        pytest.skip("no reads for region in fixture partition")
-    per_agg = (
-        per.group_by(["strand", "pos"])
-        .agg(pl.col("count").sum().alias("count"))
-        .sort(["strand", "pos"])
-    )
-    assert agg.equals(per_agg)
-
-
-@pytest.mark.skipif(not HAS_MATRIX, reason="matrix partition fixture not in data/")
-def test_matrix_manifest_helpers():
-    from TranslonScorer.io.matrix import (
-        _count_parquets,
-        _discover_bam,
-        _manifest,
-        _reads_parquet_path,
-        _samples_df,
-    )
-
-    mp, manifest = _manifest(MATRIX_PART)
-    assert mp.exists() and isinstance(manifest, dict)
-    assert isinstance(_count_parquets(mp, manifest), list)
-    assert "sample" in _samples_df(mp, manifest).columns or _samples_df(mp, manifest).width >= 1
-    assert _reads_parquet_path(mp, manifest).endswith(".parquet")
-    bam = _discover_bam(MATRIX_PART)
-    assert bam is None or bam.suffix == ".bam"
-
-
-# ===========================================================================
-# io/matrix.discover_partitions
-# ===========================================================================
-
-
-def test_discover_partitions(tmp_path):
-    from TranslonScorer.io.matrix import discover_partitions
-
-    root = tmp_path / "matrix"
-    for name in ("AAAA", "AAAC", "AAAG"):
-        d = root / name
-        d.mkdir(parents=True)
-        (d / f"global.{name}_matrix_manifest.json").write_text("{}")
-    (root / "not_a_partition").mkdir()  # no manifest -> excluded
-    parts = discover_partitions(root)
-    assert [p.name for p in parts] == ["AAAA", "AAAC", "AAAG"]
-
-
-def test_discover_partitions_empty_raises(tmp_path):
-    from TranslonScorer.io.matrix import discover_partitions
-
-    (tmp_path / "empty").mkdir()
-    import pytest as _pt
-
-    with _pt.raises(FileNotFoundError):
-        discover_partitions(tmp_path / "empty")

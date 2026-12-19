@@ -28,9 +28,9 @@ def test_pipeline_workflow_requires_exactly_one_mode(tmp_path: Path):
 
     out = str(tmp_path / "out")
     with pytest.raises(ValueError):
-        pipeline_workflow(out)  # neither matrix nor bams
+        pipeline_workflow(out)  # neither bigwigs nor bams
     with pytest.raises(ValueError):
-        pipeline_workflow(out, partition_dirs=["p"], bams=["b"])  # both coverage modes
+        pipeline_workflow(out, bigwigs=["w"], bams=["b"])  # both coverage modes
 
 
 def test_legacy_int128_relationship_partition_uses_safe_reader(tmp_path: Path):
@@ -55,129 +55,78 @@ def test_legacy_int128_relationship_partition_uses_safe_reader(tmp_path: Path):
 
 
 @pytest.mark.parametrize(
+    "cmd_path",
+    [
+        ["events", "extract"],
+        ["events", "candidates"],
+        ["events", "index-models"],
+        ["events", "splice-context"],
+        ["score"],
+        ["annotate", "run"],
+        ["annotate", "validate-policy"],
+        ["annotate", "explain"],
+        ["store", "partitions"],
+        ["store", "shard"],
+        ["store", "assemble"],
+        ["store", "validate"],
+        ["report", "translons"],
+        ["report", "consequential"],
+        ["report", "annotation"],
+    ],
+)
+def test_new_subcommands_registered(cmd_path):
+    runner = CliRunner()
+    result = runner.invoke(cli, [*cmd_path, "--help"])
+    assert result.exit_code == 0, result.output
+
+
+@pytest.mark.parametrize(
     "name",
     [
-        "extract-events",
-        "score-matrix",
-        "score-bams",
-        "score-bigwig",
-        "report",
-        "annotate",
-        "consequential",
-        "validate-annotation-policy",
-        "shard-events",
-        "list-event-partitions",
-        "assemble-score-store",
-        "pipeline",
-    ],
-)
-def test_new_subcommands_registered(name):
-    runner = CliRunner()
-    result = runner.invoke(cli, [name, "--help"])
-    assert result.exit_code == 0, result.output
-    assert name in cli.commands
-
-
-@pytest.mark.parametrize(
-    "name", ["score-orfs", "feature-metrics", "orf-composite", "all", "find-orfs"]
-)
-def test_deprecated_commands_removed(name):
-    """The deprecated ORF-composite/legacy-pipeline commands are gone."""
-    assert name not in cli.commands
-
-
-# ---------------------------------------------------------------------------
-# Command grouping: the top level is the workflow; research/legacy are grouped
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    "group,name",
-    [
-        ("research", "compare-read-assignment"),
-        ("research", "validate-panel"),
-        ("research", "export-rdg-flux"),
-        ("legacy", "orfs-import"),
-        ("legacy", "assemble"),
-        ("legacy", "map-orfs"),
-    ],
-)
-def test_grouped_commands_moved_not_deleted(group, name):
-    """Grouped commands left the top level but still run.
-
-    The point of the grouping is to shrink the advertised surface without
-    losing anything, so assert BOTH halves: gone from the top level, present
-    and invokable under its group.
-    """
-    assert name not in cli.commands, f"{name} should no longer be top-level"
-    assert name in cli.commands[group].commands
-
-    runner = CliRunner()
-    result = runner.invoke(cli, [group, name, "--help"])
-    assert result.exit_code == 0, result.output
-
-
-def test_top_level_is_the_workflow():
-    """Top level holds the scoring path + build/inspect infra, nothing else."""
-    expected = {
-        # the workflow
-        "pipeline",
-        "extract-events",
-        "score-matrix",
-        "score-bams",
-        "score-bigwig",
-        "report",
-        "annotate",
-        "annotation-report",
-        "consequential",
-        "validate-annotation-policy",
-        "validate-store",
-        "shard-events",
-        "list-event-partitions",
-        "assemble-score-store",
-        "explain-competition",
-        "index-transcript-models",
-        "build-splice-context",
-        "generate-candidates",
-        # build/inspect infrastructure the workflow depends on
+        "score-orfs",
+        "feature-metrics",
+        "orf-composite",
+        "all",
+        "find-orfs",
+        "research",
+        "legacy",
+        "process-bam",
+        "profiles",
+        "features",
+        "inspect",
+        "index-from-bam",
         "build-cache",
         "build-matrix-cache",
         "build-psite-index",
-        "features",
-        "index-from-bam",
-        "inspect",
-        "process-bam",
-        "profiles",
-        # the two groups
-        "research",
-        "legacy",
-    }
+        "score-matrix",
+        "score-bams",
+        "score-bigwig",
+        "pipeline",
+        "extract-events",
+    ],
+)
+def test_deprecated_commands_removed(name):
+    """The deprecated/extracted/legacy flat commands are gone."""
+    assert name not in cli.commands
+
+
+def test_top_level_is_the_workflow():
+    """Top level exposes only the 5 domain commands: events, score, annotate, store, report."""
+    expected = {"events", "score", "annotate", "store", "report"}
     assert set(cli.commands) == expected
-
-
-def test_process_bam_top_level_alias_is_explicitly_deprecated():
-    runner = CliRunner()
-    result = runner.invoke(cli, ["process-bam", "--help"])
-    assert result.exit_code == 0, result.output
-    assert "process-bam" in cli.commands["legacy"].commands
 
 
 @pytest.mark.parametrize(
     ("name", "required_args"),
     [
         (
-            "score-matrix",
-            ["--events-dir", "e", "--store-dir", "s", "--data-version", "v", "--psite-index", "p"],
-        ),
-        (
-            "score-bams",
+            "score",
             ["--events-dir", "e", "--store-dir", "s", "--data-version", "v", "--bam", "b"],
         ),
         (
-            "score-bigwig",
+            "score",
             ["--events-dir", "e", "--store-dir", "s", "--data-version", "v", "--bigwig", "b"],
         ),
-        ("pipeline", ["--out-dir", "o", "--gtf", "g", "--bigwig", "b"]),
     ],
 )
 def test_batch_chrom_and_batch_rows_are_mutually_exclusive(name, required_args):
@@ -548,9 +497,9 @@ def test_score_workflow_wires_overlaps_df_through(
         str(tmp_path / "scores"),
         data_version="d1",
     )
-    assert (
-        "overlaps_df" in captured
-    ), "score_events was never called -- fixture coverage didn't reach it"
+    assert "overlaps_df" in captured, (
+        "score_events was never called -- fixture coverage didn't reach it"
+    )
     got = captured["overlaps_df"]
     assert got is not None
     by_event = dict(zip(got["event_id"].to_list(), got["comp_phase"].to_list()))
@@ -612,7 +561,7 @@ def test_consequential_cmd_roundtrip(tmp_path: Path):
 
     runner = CliRunner()
     result = runner.invoke(
-        cli, ["consequential", "--report", str(report_path), "--out", str(out_path)]
+        cli, ["report", "consequential", "--report", str(report_path), "--out", str(out_path)]
     )
     assert result.exit_code == 0, result.output
     out = pl.read_parquet(out_path)
@@ -853,7 +802,7 @@ def test_score_bigwig_cmd_rejects_both_plain_and_stranded(tmp_path: Path):
     result = runner.invoke(
         cli,
         [
-            "score-bigwig",
+            "score",
             "--events-dir",
             str(tmp_path / "events"),
             "--store-dir",
@@ -869,7 +818,7 @@ def test_score_bigwig_cmd_rejects_both_plain_and_stranded(tmp_path: Path):
         ],
     )
     assert result.exit_code != 0
-    assert "not both, not neither" in result.output
+    assert "not both" in result.output
 
 
 def test_score_bigwig_cmd_rejects_neither_mode(tmp_path: Path):
@@ -877,7 +826,7 @@ def test_score_bigwig_cmd_rejects_neither_mode(tmp_path: Path):
     result = runner.invoke(
         cli,
         [
-            "score-bigwig",
+            "score",
             "--events-dir",
             str(tmp_path / "events"),
             "--store-dir",
@@ -895,7 +844,7 @@ def test_score_bigwig_cmd_rejects_mismatched_strand_pair_counts(tmp_path: Path):
     result = runner.invoke(
         cli,
         [
-            "score-bigwig",
+            "score",
             "--events-dir",
             str(tmp_path / "events"),
             "--store-dir",
@@ -912,96 +861,3 @@ def test_score_bigwig_cmd_rejects_mismatched_strand_pair_counts(tmp_path: Path):
     )
     assert result.exit_code != 0
     assert "counts must match" in result.output
-
-
-# ---------------------------------------------------------------------------
-# --psite-index is the only matrix coverage strategy: required, and forwarded
-# ---------------------------------------------------------------------------
-
-
-def test_score_matrix_cmd_requires_psite_index(tmp_path: Path):
-    """Omitting --psite-index is a usage error, not a silent fall back to a
-    flat offset (which would pin elong_in_frame to the ~0.33 random floor)."""
-    runner = CliRunner()
-    result = runner.invoke(
-        cli,
-        [
-            "score-matrix",
-            "--events-dir",
-            str(tmp_path / "events"),
-            "--matrix-dir",
-            str(tmp_path / "matrix"),
-            "--store-dir",
-            str(tmp_path / "scores"),
-            "--data-version",
-            "d1",
-        ],
-    )
-    assert result.exit_code != 0
-    assert "psite-index" in result.output
-
-
-def test_score_matrix_cmd_forwards_psite_index(monkeypatch, tmp_path: Path):
-    import TranslonScorer.io.matrix as io_matrix
-    import TranslonScorer.workflows as workflows_mod
-
-    monkeypatch.setattr(io_matrix, "discover_partitions", lambda matrix_dir: ["p1"])
-    captured = {}
-
-    def _fake_score_matrix_workflow(*args, **kwargs):
-        captured.update(kwargs)
-        return "fake_store"
-
-    monkeypatch.setattr(workflows_mod, "score_matrix_workflow", _fake_score_matrix_workflow)
-
-    runner = CliRunner()
-    result = runner.invoke(
-        cli,
-        [
-            "score-matrix",
-            "--events-dir",
-            str(tmp_path / "events"),
-            "--matrix-dir",
-            str(tmp_path / "matrix"),
-            "--store-dir",
-            str(tmp_path / "scores"),
-            "--data-version",
-            "d1",
-            "--psite-index",
-            str(tmp_path / "psite"),
-        ],
-    )
-    assert result.exit_code == 0, result.output
-    assert captured["psite_index_dir"] == str(tmp_path / "psite")
-
-
-def test_pipeline_cmd_forwards_psite_index_dir(monkeypatch, tmp_path: Path):
-    import TranslonScorer.io.matrix as io_matrix
-    import TranslonScorer.workflows as workflows_mod
-
-    monkeypatch.setattr(io_matrix, "discover_partitions", lambda matrix_dir: ["p1"])
-    captured = {}
-
-    def _fake_pipeline_workflow(*args, **kwargs):
-        captured.update(kwargs)
-        return {"events": "e", "scores": "s", "report": "r"}
-
-    monkeypatch.setattr(workflows_mod, "pipeline_workflow", _fake_pipeline_workflow)
-
-    runner = CliRunner()
-    result = runner.invoke(
-        cli,
-        [
-            "pipeline",
-            "--out-dir",
-            str(tmp_path / "out"),
-            "--sqlite",
-            str(tmp_path / "annot.sqlite"),
-            "--matrix-dir",
-            str(tmp_path / "matrix"),
-            "--psite-index",
-            str(tmp_path / "psite"),
-        ],
-    )
-    assert result.exit_code == 0, result.output
-    assert captured["psite_index_dir"] == str(tmp_path / "psite")

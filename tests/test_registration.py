@@ -129,7 +129,7 @@ def test_skip_records_that_no_check_ran(synthetic_dataset, events_dir, tmp_path)
     assert _provenance(tmp_path, "v") == {"status": "skipped"}
 
 
-@pytest.mark.parametrize("command", ["score-bams", "score-bigwig", "score-matrix", "pipeline"])
+@pytest.mark.parametrize("command", ["score"])
 def test_cli_exposes_the_preflight(command):
     from TranslonScorer.cli import cli
 

@@ -140,6 +140,33 @@ def loci_for_events(
     ).cast(schema)
 
 
+def _normalise_total_count(matrix: np.ndarray) -> np.ndarray:
+    """Normalise each row to reads-per-million; zero rows stay zero."""
+    out = matrix.astype(float).copy()
+    totals = out.sum(axis=1, keepdims=True)
+    nz = totals.ravel() > 0
+    out[nz] = out[nz] / totals[nz] * 1e6
+    return out
+
+
+def _cluster_cosine_average(X: np.ndarray, *, distance_threshold: float) -> np.ndarray:
+    """Agglomerative average-linkage clustering on pairwise cosine distance."""
+    from scipy.cluster.hierarchy import fcluster, linkage
+    from scipy.spatial.distance import squareform
+
+    if X.shape[0] <= 1:
+        return np.zeros(X.shape[0], dtype=int)
+    norms = np.linalg.norm(X, axis=1, keepdims=True)
+    norms[norms == 0] = 1.0
+    X_unit = X / norms
+    sim = np.clip(X_unit @ X_unit.T, -1.0, 1.0)
+    dist = np.clip(1.0 - sim, 0.0, 2.0)
+    np.fill_diagonal(dist, 0.0)
+    condensed = squareform(dist, checks=False)
+    Z = linkage(condensed, method="average")
+    return fcluster(Z, t=distance_threshold, criterion="distance").astype(int) - 1
+
+
 def cluster_locus(per_sample: pl.DataFrame, params: ClusterParams) -> List[dict]:
     """Accepted cluster groups at one locus.
 
@@ -150,8 +177,6 @@ def cluster_locus(per_sample: pl.DataFrame, params: ClusterParams) -> List[dict]
     ``min_samples`` samples with ``min_locus_reads``, or only one accepted
     cluster (which would repeat the aggregate).
     """
-    from TranslonScorer.matrix.clustering import cluster_locus_profiles, normalise_profiles
-
     if per_sample.is_empty():
         return []
     totals = per_sample.group_by("sample").agg(pl.col("count").sum())
@@ -168,25 +193,14 @@ def cluster_locus(per_sample: pl.DataFrame, params: ClusterParams) -> List[dict]
     raw = np.zeros((len(keep), len(positions)))
     np.add.at(raw, (rows, pos_index), sub["count"].to_numpy().astype(float))
 
-    result = cluster_locus_profiles(
-        normalise_profiles(raw, method="total_count"),
-        keep,
-        pl.DataFrame({"sample_name": keep, "qc_pass": [True] * len(keep)}),
-        method=params.method,
+    labels = _cluster_cosine_average(
+        _normalise_total_count(raw),
         distance_threshold=params.distance_threshold,
-        min_cluster_size=params.min_cluster_size,
-    )
-    labels = np.asarray(result.sample_labels["cluster_id"].to_list())
-    summary = result.cluster_summary
-    weak = (
-        set(summary.filter(pl.col("low_confidence"))["cluster_id"].to_list())
-        if not summary.is_empty() and "low_confidence" in summary.columns
-        else set()
     )
     groups = []
     for cid in sorted(set(labels[labels >= 0].tolist())):
         members = labels == cid
-        if cid in weak or members.sum() < params.min_cluster_size:
+        if members.sum() < params.min_cluster_size:
             continue
         profile = raw[members].sum(axis=0)
         nonzero = profile > 0

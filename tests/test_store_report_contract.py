@@ -372,7 +372,7 @@ def test_nothing_testable_is_never_consequential():
 
 
 def test_scored_rows_lead_back_to_their_run_manifest(synthetic_dataset, tmp_path):
-    from TranslonScorer.alignments.provenance import ScoreRunKey
+    from TranslonScorer.utils.provenance import ScoreRunKey
     from TranslonScorer.workflows import extract_events_workflow, score_bigwigs_workflow
 
     ds = synthetic_dataset

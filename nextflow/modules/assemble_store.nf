@@ -14,7 +14,7 @@ process TS_ASSEMBLE_SCORE_STORE {
     def store_args = score_stores.collect { "--shard-store ${it}" }.join(' ')
     """
     set -euo pipefail
-    ${ts} assemble-score-store \\
+    ${ts} store assemble \\
         ${store_args} \\
         --out-dir score_store \\
         --events-dir events \\

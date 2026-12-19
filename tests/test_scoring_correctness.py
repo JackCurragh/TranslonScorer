@@ -4,25 +4,6 @@ import numpy as np
 import polars as pl
 
 from TranslonScorer.coverage.psite_profile import size_factors
-from TranslonScorer.frame.hmm import smooth_posteriors
-
-
-def test_smooth_posteriors_bridges_uncovered_codons() -> None:
-    """A single uncovered codon ([0, 0, 0]) must not zero out posteriors for the transcript."""
-    S = np.array(
-        [
-            [10.0, 0.0, 0.0],
-            [10.0, 0.0, 0.0],
-            [0.0, 0.0, 0.0],
-            [10.0, 0.0, 0.0],
-            [10.0, 0.0, 0.0],
-        ],
-        dtype=float,
-    )
-    P, path = smooth_posteriors(S, lambda_switch=2.0)
-    assert np.allclose(P.sum(axis=1), 1.0)
-    assert np.all(P[:, 0] > 0.8)
-    assert path.tolist() == [0, 0, 0, 0, 0]
 
 
 def test_size_factors_aligns_with_unsorted_sample_order() -> None:

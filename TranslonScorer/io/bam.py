@@ -13,11 +13,13 @@ import polars as pl
 
 from TranslonScorer.utils.narrow import as_int
 
-ox: Any  # module or None -- optional fast BAM reader
+ox: Any = None  # module or None -- optional fast BAM reader
 try:
-    import oxbow as ox  # noqa: F811
+    import oxbow as _oxbow
 except Exception:
-    ox = None
+    pass
+else:
+    ox = _oxbow
 
 from ..utils.logging import log_info, log_warning
 

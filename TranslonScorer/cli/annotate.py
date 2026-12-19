@@ -186,9 +186,23 @@ def run_strategy_cmd(
     else:
         if events_dir is None or store_dir is None:
             raise click.UsageError("--events-dir and --store-dir must be supplied together")
-        events = read_events(events_dir)
-        feature_event = read_feature_event(events_dir)
-        scores = read_scores(store_dir, data_version=data_version, tier=score_tier)
+        events = read_events(events_dir, columns=["event_id", "chrom", "strand", "start", "end"])
+        feature_event = read_feature_event(events_dir, columns=["feature_id", "event_id", "role"])
+        scores = read_scores(
+            store_dir,
+            data_version=data_version,
+            tier=score_tier,
+            columns=[
+                "event_id",
+                "aspect",
+                "group",
+                "tier",
+                "metric",
+                "n_reads",
+                "evidence",
+                "unavailable_reason",
+            ],
+        )
         if score_group and "group" in scores.columns:
             scores = scores.filter(pl.col("group") == score_group)
         measurement_version = data_version
@@ -206,6 +220,19 @@ def run_strategy_cmd(
             store_dir,
             data_version=measurement_version or "",
             family="boundary_window",
+            columns=[
+                "event_id",
+                "aspect",
+                "group",
+                "tier",
+                "window_side",
+                "window_nt",
+                "signal",
+                "n_codons",
+                "frame_0",
+                "codon_signal_sumsq",
+                "signal_unit",
+            ],
         )
         if score_group and "group" in measurements.columns:
             measurements = measurements.filter(pl.col("group") == score_group)

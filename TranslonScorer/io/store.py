@@ -20,13 +20,10 @@ class ScoreStoreConflict(RuntimeError):
 
 
 def _atomic_write_parquet(frame: pl.DataFrame, path: Path, *, statistics: bool = True) -> None:
-    """Write one Parquet file without exposing a partial final path.
-
-    Uses ZSTD (level 6) for compact on-disk stores without changing schemas.
-    """
+    """Write one Parquet file without exposing a partial final path."""
     tmp = path.with_name(f".{path.name}.tmp-{uuid.uuid4().hex[:12]}")
     try:
-        frame.write_parquet(tmp, compression="zstd", compression_level=6, statistics=statistics)
+        frame.write_parquet(tmp, statistics=statistics)
         os.replace(tmp, path)
     finally:
         tmp.unlink(missing_ok=True)
@@ -223,6 +220,15 @@ def persist_measurements(
     return written
 
 
+def _read_parquet_projected(path: Path, columns: Optional[List[str]]) -> pl.DataFrame:
+    """Read a Parquet file, projecting to the intersection of requested and present columns."""
+    if columns is None:
+        return pl.read_parquet(path)
+    present = set(pl.read_parquet_schema(path).keys())
+    keep = [c for c in columns if c in present]
+    return pl.read_parquet(path, columns=keep) if keep else pl.DataFrame()
+
+
 def read_measurements(
     store_dir: str,
     *,
@@ -235,11 +241,7 @@ def read_measurements(
     files = sorted(d.glob("*.parquet")) if d.is_dir() else []
     if not files:
         return pl.DataFrame()
-    if columns is not None:
-        return pl.concat(
-            [pl.read_parquet(f, columns=columns) for f in files], how="diagonal_relaxed"
-        )
-    return pl.concat([pl.read_parquet(f) for f in files], how="diagonal_relaxed")
+    return pl.concat([_read_parquet_projected(f, columns) for f in files], how="diagonal_relaxed")
 
 
 def list_data_versions(store_dir: str) -> List[str]:
@@ -759,28 +761,37 @@ def read_scores(
     *,
     data_version: Optional[str] = None,
     tier: Optional[str] = None,
+    columns: Optional[List[str]] = None,
 ) -> pl.DataFrame:
-    """Read event scores from the fact_event_score store, optionally filtered."""
+    """Read event scores from the fact_event_score store, pruning partitions and columns."""
     root = Path(store_dir)
-    # Score shards only: data_version=*/tier=*/ (or tier=*/ when pointed at one
-    # version) — never provenance or profile-group tables beside them.
-    shards = list(root.glob("data_version=*/tier=*/*.parquet")) + list(
-        root.glob("tier=*/*.parquet")
+    dv_glob = f"data_version={data_version}" if data_version is not None else "data_version=*"
+    tier_glob = f"tier={tier}" if tier is not None else "tier=*"
+    shards = list(root.glob(f"{dv_glob}/{tier_glob}/*.parquet")) + list(
+        root.glob(f"{tier_glob}/*.parquet")
     )
-    paths = [str(p) for p in sorted(shards)]
+    paths = sorted(shards)
     if not paths:
         return pl.DataFrame()
+    read_cols = list(columns) if columns is not None else None
+    if read_cols is not None:
+        if data_version is not None and "data_version" not in read_cols:
+            read_cols.append("data_version")
+        if tier is not None and "tier" not in read_cols:
+            read_cols.append("tier")
     # Stores written by earlier versions lack newer columns (confidence,
     # unavailable_reason); a diagonal concat reads them together with nulls.
-    df = pl.concat([pl.read_parquet(p) for p in paths], how="diagonal_relaxed")
-    if data_version is not None:
+    df = pl.concat([_read_parquet_projected(p, read_cols) for p in paths], how="diagonal_relaxed")
+    if data_version is not None and "data_version" in df.columns:
         df = df.filter(pl.col("data_version") == data_version)
-    if tier is not None:
+    if tier is not None and "tier" in df.columns:
         df = df.filter(pl.col("tier") == tier)
     return df
 
 
-def _read_event_subdir(base: str, subdir: str) -> pl.DataFrame:
+def _read_event_subdir(
+    base: str, subdir: str, *, columns: Optional[List[str]] = None
+) -> pl.DataFrame:
     """Read one event-store sub-tree (one Parquet per chrom).
 
     Accepts either the sub-tree itself (``.../events``) or the extract-events
@@ -794,7 +805,7 @@ def _read_event_subdir(base: str, subdir: str) -> pl.DataFrame:
     paths = sorted(root.glob("*.parquet"))
     if not paths:
         return pl.DataFrame()
-    frames = [pl.read_parquet(str(p)) for p in paths]
+    frames = [_read_parquet_projected(p, columns) for p in paths]
     # Polars may infer large integer IDs differently when one chromosome has
     # no rows or only a narrow value range (e.g. Int128 vs UInt64).  Event IDs
     # are semantically one unsigned integer key; normalise later partitions to
@@ -817,9 +828,9 @@ def _read_event_subdir(base: str, subdir: str) -> pl.DataFrame:
     return pl.concat(normalised)
 
 
-def read_events(events_dir: str) -> pl.DataFrame:
+def read_events(events_dir: str, *, columns: Optional[List[str]] = None) -> pl.DataFrame:
     """Read events Parquet (events/, one file per chrom)."""
-    return _read_event_subdir(events_dir, "events")
+    return _read_event_subdir(events_dir, "events", columns=columns)
 
 
 def iter_event_partitions(base: str, subdir: str = "events") -> Iterator[Tuple[str, pl.DataFrame]]:
@@ -860,9 +871,11 @@ def iter_event_batches(
                 yield path.stem, frame
 
 
-def read_feature_event(feature_event_dir: str) -> pl.DataFrame:
+def read_feature_event(
+    feature_event_dir: str, *, columns: Optional[List[str]] = None
+) -> pl.DataFrame:
     """Read feature_event Parquet (feature_event/, one file per chrom)."""
-    return _read_event_subdir(feature_event_dir, "feature_event")
+    return _read_event_subdir(feature_event_dir, "feature_event", columns=columns)
 
 
 def read_candidate_relationships(events_dir: str) -> pl.DataFrame:

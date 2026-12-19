@@ -2,15 +2,79 @@
 
 from __future__ import annotations
 
+import os
 import tempfile
+from concurrent.futures import ProcessPoolExecutor
 from contextlib import ExitStack
-from typing import Optional, Sequence, Union, cast
+from typing import Any, Optional, Sequence, Union, cast
 
 import click
 
 from ..utils.logging import log_info, setup_logging
 from ..utils.progress import ProgressMode, ProgressReporter
 from ._common import _effective_batch_rows, _progress_callback, progress_options
+
+
+def _score_one_partition_worker(payload: dict[str, Any]) -> str:
+    """Worker entrypoint: score a single event partition into an isolated shard store."""
+    from ..shards import write_event_shard_view
+
+    shard_events = os.path.join(payload["work_root"], f"events_{payload['partition']}")
+    shard_store = os.path.join(payload["work_root"], f"store_{payload['partition']}")
+    write_event_shard_view(payload["events_dir"], payload["partition"], shard_events)
+
+    if payload["has_bams"]:
+        from ..model import OffsetParams
+        from ..workflows import score_bams_workflow
+
+        exon_df = None
+        if payload["transcriptome"] and payload["annotation"]:
+            from ..io.annotation import build_exon_blocks
+
+            exon_df = build_exon_blocks(payload["annotation"])
+        score_bams_workflow(
+            shard_events,
+            payload["bams"],
+            shard_store,
+            data_version=payload["data_version"],
+            annotation_version=payload["annotation_version"],
+            offsets=OffsetParams(
+                method=payload["offset_method"],
+                global_offset=payload["global_offset"],
+                offsets_file=payload["offsets_file"],
+            ),
+            sample_names=payload["sample_names"],
+            multimap=payload["multimap"],
+            transcriptome=payload["transcriptome"],
+            exon_df=exon_df,
+            context_gtf=payload["context_gtf"],
+            mappability_bigwig=payload["mappability_bigwig"],
+            calibration_gtf=payload["calibration_gtf"],
+            registration=payload["registration"],
+            cluster_profiles=payload["cluster_profiles"],
+            batch_rows=payload["batch_rows"],
+        )
+    else:
+        from ..workflows import score_bigwigs_workflow
+
+        score_bigwigs_workflow(
+            shard_events,
+            payload["entries"],
+            shard_store,
+            data_version=payload["data_version"],
+            annotation_version=payload["annotation_version"],
+            sample_names=payload["sample_names"],
+            stranded=payload["stranded"],
+            track_site=payload["track_site"],
+            context_gtf=payload["context_gtf"],
+            mappability_bigwig=payload["mappability_bigwig"],
+            calibration_gtf=payload["calibration_gtf"],
+            registration=payload["registration"],
+            cluster_profiles=payload["cluster_profiles"],
+            batch_rows=payload["batch_rows"],
+            resume=payload["resume"],
+        )
+    return shard_store
 
 
 @click.command("score")
@@ -146,6 +210,13 @@ from ._common import _effective_batch_rows, _progress_callback, progress_options
     default=False,
     help="BigWig mode: resume an interrupted partitioned run from its atomic checkpoint.",
 )
+@click.option(
+    "--workers",
+    type=click.IntRange(min=1),
+    default=1,
+    show_default=True,
+    help="Parallel worker processes across chromosome partitions (>1 uses shard-and-assemble).",
+)
 @progress_options
 def score_cmd(
     events_dir: str,
@@ -173,6 +244,7 @@ def score_cmd(
     batch_rows: Optional[int],
     batch_chrom: bool,
     resume: bool,
+    workers: int,
     progress: str,
     progress_file: Optional[str],
     heartbeat_seconds: float,
@@ -224,6 +296,68 @@ def score_cmd(
             reporter.phase_started("validate_inputs")
             reporter.phase_completed("validate_inputs")
             reporter.phase_started("score_evidence")
+
+            if workers > 1 and not partition:
+                from ..shards import assemble_score_stores, event_partition_inventory
+
+                parts = [item["partition"] for item in event_partition_inventory(events_dir)]
+                if len(parts) > 1:
+                    if has_bams and transcriptome and not annotation:
+                        raise click.BadParameter(
+                            "--transcriptome requires --annotation (GTF) for projection."
+                        )
+                    work_root = stack.enter_context(tempfile.TemporaryDirectory(prefix="ts_par_"))
+                    entries_list: list[Union[str, dict[str, str]]] = (
+                        [
+                            {"forward": f, "reverse": r}
+                            for f, r in zip(forward_bigwigs, reverse_bigwigs)
+                        ]
+                        if has_stranded_bw
+                        else list(bigwigs)
+                    )
+                    payloads = [
+                        {
+                            "work_root": work_root,
+                            "events_dir": events_dir,
+                            "partition": p,
+                            "has_bams": has_bams,
+                            "bams": list(bams),
+                            "entries": entries_list,
+                            "stranded": has_stranded_bw,
+                            "data_version": data_version,
+                            "annotation_version": annotation_version,
+                            "sample_names": list(sample_names) or None,
+                            "offset_method": offset_method,
+                            "global_offset": global_offset,
+                            "offsets_file": offsets_file,
+                            "multimap": multimap,
+                            "transcriptome": transcriptome,
+                            "annotation": annotation,
+                            "track_site": track_site,
+                            "context_gtf": context_gtf,
+                            "mappability_bigwig": mappability_bigwig,
+                            "calibration_gtf": calibration_gtf,
+                            "registration": registration,
+                            "cluster_profiles": cluster_profiles,
+                            "batch_rows": batch_rows,
+                            "resume": resume,
+                        }
+                        for p in parts
+                    ]
+                    with ProcessPoolExecutor(max_workers=min(workers, len(parts))) as pool:
+                        shard_stores = list(pool.map(_score_one_partition_worker, payloads))
+                    assemble_score_stores(
+                        shard_stores,
+                        store_dir,
+                        data_version=data_version,
+                        events_dir=events_dir,
+                    )
+                    written = store_dir
+                    reporter.phase_completed("score_evidence")
+                    reporter.phase_started("write_outputs")
+                    reporter.phase_completed("write_outputs")
+                    log_info(f"Scores written (parallel, {len(parts)} partitions): {written}")
+                    return
 
             if has_bams:
                 from ..model import OffsetParams

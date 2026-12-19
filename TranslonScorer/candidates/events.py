@@ -179,19 +179,13 @@ def _finalise_chrom_events(
         links = pl.read_parquet(links_path)
         overlap = _contention(events.filter(pl.col("type") == "elongation"))
         relationships, contention = candidate_relationships(events, links)
-        overlap.write_parquet(
-            overlap_dir / f"{chrom}.parquet", compression="zstd", compression_level=6
-        )
+        overlap.write_parquet(overlap_dir / f"{chrom}.parquet")
         rel_dir = out / "candidate_relationships"
         cont_dir = out / "feature_contention"
         rel_dir.mkdir(parents=True, exist_ok=True)
         cont_dir.mkdir(parents=True, exist_ok=True)
-        relationships.write_parquet(
-            rel_dir / f"{chrom}.parquet", compression="zstd", compression_level=6
-        )
-        contention.write_parquet(
-            cont_dir / f"{chrom}.parquet", compression="zstd", compression_level=6
-        )
+        relationships.write_parquet(rel_dir / f"{chrom}.parquet")
+        contention.write_parquet(cont_dir / f"{chrom}.parquet")
         result["event_overlap"] = overlap.height
         result["candidate_relationships"] = relationships.height
         result["feature_contention"] = contention.height
@@ -203,7 +197,7 @@ def _finalise_chrom_events(
                 "overlap_start": pl.Int64,
                 "overlap_end": pl.Int64,
             }
-        ).write_parquet(overlap_dir / f"{chrom}.parquet", compression="zstd", compression_level=6)
+        ).write_parquet(overlap_dir / f"{chrom}.parquet")
         result["event_overlap"] = 0
     return result
 
@@ -272,12 +266,8 @@ def extract_events_from_candidates(
                 context_flank=context_flank,
                 compute_overlap=False,
             )
-            events.write_parquet(
-                ev_part_dir / f"part-{idx:06d}.parquet", compression="zstd", compression_level=6
-            )
-            feature_event.write_parquet(
-                fe_part_dir / f"part-{idx:06d}.parquet", compression="zstd", compression_level=6
-            )
+            events.write_parquet(ev_part_dir / f"part-{idx:06d}.parquet")
+            feature_event.write_parquet(fe_part_dir / f"part-{idx:06d}.parquet")
 
         final = _finalise_chrom_events(out, chrom, include_overlap=include_overlap)
         chrom_summaries[chrom] = final

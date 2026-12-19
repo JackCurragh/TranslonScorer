@@ -20,18 +20,18 @@ def ensure_dir_for_file(path: str) -> str:
 
 
 def write_parquet_safe(df: Any, path: str) -> str:
-    """Create parent dir then write a Polars DataFrame to Parquet (ZSTD level 6)."""
+    """Create parent dir then write a Polars DataFrame to Parquet."""
     ensure_dir_for_file(path)
-    df.write_parquet(path, compression="zstd", compression_level=6)
+    df.write_parquet(path)
     return path
 
 
 def write_parquet_atomic(df: Any, path: str) -> str:
-    """Write Parquet (ZSTD level 6) through a same-directory atomic rename."""
+    """Write Parquet through a same-directory atomic rename."""
     ensure_dir_for_file(path)
     tmp = f"{path}.tmp-{uuid.uuid4().hex[:12]}"
     try:
-        df.write_parquet(tmp, compression="zstd", compression_level=6)
+        df.write_parquet(tmp)
         os.replace(tmp, path)
     finally:
         try:

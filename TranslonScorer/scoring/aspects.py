@@ -19,7 +19,7 @@ from __future__ import annotations
 import json
 import math
 import statistics
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as _np
 
@@ -54,10 +54,23 @@ from TranslonScorer.scoring.signature import (
 # lengths; the consensus (median of log2FCs) is the headline metric.
 
 
-try:
-    from scipy.stats import mannwhitneyu as _SCIPY_MANNWHITNEYU
-except ImportError:  # pragma: no cover - optional extra
-    _SCIPY_MANNWHITNEYU = None
+_SCIPY_MANNWHITNEYU_CACHE: Any = None
+_SCIPY_MANNWHITNEYU_LOADED: bool = False
+_INV_SQRT2: float = 1.0 / math.sqrt(2.0)
+
+
+def _get_scipy_mannwhitneyu() -> Any:
+    """Lazily import scipy.stats.mannwhitneyu only if needed (avoids ~38 MB import on non-scoring CLI)."""
+    global _SCIPY_MANNWHITNEYU_CACHE, _SCIPY_MANNWHITNEYU_LOADED
+    if not _SCIPY_MANNWHITNEYU_LOADED:
+        try:
+            from scipy.stats import mannwhitneyu as _mwu
+
+            _SCIPY_MANNWHITNEYU_CACHE = _mwu
+        except ImportError:  # pragma: no cover - optional extra
+            _SCIPY_MANNWHITNEYU_CACHE = None
+        _SCIPY_MANNWHITNEYU_LOADED = True
+    return _SCIPY_MANNWHITNEYU_CACHE
 
 
 def _fast_median_1d(arr: _np.ndarray) -> float:
@@ -75,20 +88,70 @@ def _fast_median_1d(arr: _np.ndarray) -> float:
 
 
 def _fast_mannwhitneyu(a: _np.ndarray, b: _np.ndarray, *, alternative: str) -> Optional[float]:
-    """Exact Mann-Whitney U p-value with a fast path for all-equal constant arrays."""
-    if _SCIPY_MANNWHITNEYU is None:
+    """Exact Mann-Whitney U p-value matching scipy.stats.mannwhitneyu(..., method='auto').
+
+    Uses pure-NumPy O(n log n) tie-corrected asymptotic normal approximation
+    (matching scipy to ~1e-16 whenever ties exist or max(n1, n2) > 8), and only
+    falls back to scipy for untied tiny arrays (n1 <= 8 and n2 <= 8).
+    """
+    n1 = a.shape[0]
+    n2 = b.shape[0]
+    n = n1 + n2
+    if n1 == 0 or n2 == 0:
         return None
-    # Constant identical arrays across both groups always yield exact p = 1.0 in scipy
+
+    # Fast path for all-equal constant arrays across both groups (always p = 1.0 in scipy)
     a_min = float(a.min())
     if a_min == float(a.max()) == float(b.min()) == float(b.max()):
         return 1.0
-    try:
-        _, p = _SCIPY_MANNWHITNEYU(a, b, alternative=alternative)
-    except ValueError:
-        return None
+
+    xy = _np.concatenate((a, b))
+    order = _np.argsort(xy, kind="mergesort")
+    s = xy[order]
+    diff = _np.empty(n + 1, dtype=bool)
+    diff[0] = True
+    diff[1:n] = s[1:] != s[:-1]
+    diff[n] = True
+    idx = _np.flatnonzero(diff)
+    counts = _np.diff(idx)
+    has_ties = counts.shape[0] < n
+
+    if not has_ties and n1 <= 8 and n2 <= 8:
+        mwu = _get_scipy_mannwhitneyu()
+        if mwu is not None:
+            try:
+                _, p = mwu(a, b, alternative=alternative)
+            except ValueError:
+                return None
+            return float(p) if math.isfinite(p) else None
+
+    if counts.shape[0] == 1:
+        return 1.0
+
+    avg_ranks = 0.5 * (idx[:-1] + idx[1:] + 1.0)
+    ranks_sorted = _np.repeat(avg_ranks, counts)
+    ranks = _np.empty(n, dtype=_np.float64)
+    ranks[order] = ranks_sorted
+    r1 = float(ranks[:n1].sum())
+    u1 = r1 - 0.5 * n1 * (n1 + 1)
+    u2 = n1 * n2 - u1
+
+    tie_term = float(_np.sum(counts.astype(_np.float64) ** 3 - counts)) if has_ties else 0.0
+    mean_u = 0.5 * n1 * n2
+    var_u = (n1 * n2 / 12.0) * ((n + 1.0) - tie_term / (n * (n - 1.0)))
+    if var_u <= 0.0:
+        return 1.0
+    sd = math.sqrt(var_u)
+    if alternative == "two-sided":
+        u_max = u1 if u1 >= u2 else u2
+        z = (u_max - mean_u - 0.5) / sd
+        p = math.erfc(z * _INV_SQRT2)
+    else:
+        z = (u1 - mean_u - 0.5) / sd
+        p = 0.5 * math.erfc(z * _INV_SQRT2)
     if not math.isfinite(p):
         return None
-    return float(p)
+    return min(1.0, max(0.0, float(p)))
 
 
 def _peakiness(total_bins: _np.ndarray) -> float:

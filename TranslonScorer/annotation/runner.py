@@ -330,7 +330,7 @@ def cached_boundary_event_tests(
             measurements, scores=scores, test_alpha=test_alpha
         )
         entry_dir.mkdir(parents=True, exist_ok=True)
-        event_tests.write_parquet(parquet_path, compression="zstd", compression_level=6)
+        event_tests.write_parquet(parquet_path)
         meta_path.write_text(json.dumps(info, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         return event_tests, info
 
@@ -348,20 +348,12 @@ def write_strategy_run(
     """Write stable, narrow decision outputs for one annotation run."""
     destination = Path(out_dir)
     destination.mkdir(parents=True, exist_ok=True)
-    run.locus_decisions.write_parquet(
-        destination / "locus_decisions.parquet", compression="zstd", compression_level=6
-    )
-    run.candidate_decisions.write_parquet(
-        destination / "candidate_decisions.parquet", compression="zstd", compression_level=6
-    )
+    run.locus_decisions.write_parquet(destination / "locus_decisions.parquet")
+    run.candidate_decisions.write_parquet(destination / "candidate_decisions.parquet")
     if not run.metrics.is_empty():
-        run.metrics.write_parquet(
-            destination / "strategy_metrics.parquet", compression="zstd", compression_level=6
-        )
+        run.metrics.write_parquet(destination / "strategy_metrics.parquet")
     if event_tests is not None and not event_tests.is_empty():
-        event_tests.write_parquet(
-            destination / "event_tests.parquet", compression="zstd", compression_level=6
-        )
+        event_tests.write_parquet(destination / "event_tests.parquet")
     if provenance is not None:
         (destination / "annotation_provenance.json").write_text(
             json.dumps(provenance, indent=2, sort_keys=True) + "\n", encoding="utf-8"

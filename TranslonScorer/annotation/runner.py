@@ -13,6 +13,7 @@ import polars as pl
 
 from .policy import AnnotationPolicy
 from .strategies import (
+    BATCH_SAFE_STRATEGIES,
     StrategyResult,
     body_frame_dominance_strategy,
     body_frame_stop_dropoff_strategy,
@@ -24,6 +25,7 @@ from .strategies import (
     density_frame_uniformity_strategy,
     frame_and_periodicity_strategy,
     full_evidence_strategy,
+    multi_locus_mode,
     periodicity_boundary_strategy,
     policy_depth_calibrated_strategy,
     policy_global_cutoff_strategy,
@@ -169,6 +171,16 @@ def run_strategy_tables(
     metric_rows: list[pl.DataFrame] = []
 
     if not candidates.is_empty():
+        base_fn = strategy.func if isinstance(strategy, partial) else strategy
+        if base_fn in BATCH_SAFE_STRATEGIES:
+            sorted_cands = candidates.sort("locus_id", maintain_order=True)
+            with multi_locus_mode():
+                batch_res: StrategyResult = strategy(profile, sorted_cands, metrics)
+            return StrategyRun(
+                batch_res.locus,
+                batch_res.candidates,
+                batch_res.metrics.unique() if not batch_res.metrics.is_empty() else pl.DataFrame(),
+            )
         cand_parts = candidates.partition_by("locus_id", as_dict=True)
         has_prof_locus = "locus_id" in profile.columns
         prof_parts = profile.partition_by("locus_id", as_dict=True) if has_prof_locus else {}

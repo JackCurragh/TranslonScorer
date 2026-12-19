@@ -13,10 +13,25 @@ use simulator truth, or own calibration.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Callable, Optional
+from typing import Callable, Iterator, Optional
 
 import polars as pl
+
+_MULTI_LOCUS_MODE: ContextVar[bool] = ContextVar("_MULTI_LOCUS_MODE", default=False)
+
+
+@contextmanager
+def multi_locus_mode() -> Iterator[None]:
+    """Allow `_score_table` to evaluate all loci in one whole-table pass."""
+    token = _MULTI_LOCUS_MODE.set(True)
+    try:
+        yield
+    finally:
+        _MULTI_LOCUS_MODE.reset(token)
+
 
 CandidateScore = Callable[[dict], Optional[float]]
 CandidateDecision = Callable[[dict, Optional[float]], tuple[bool, str]]
@@ -66,6 +81,109 @@ def _score_table(
     decision: CandidateDecision | None = None,
     evidence_tested: tuple[str, ...] = (),
 ) -> StrategyResult:
+    if _MULTI_LOCUS_MODE.get():
+        if candidates.height == 0:
+            raise ValueError("candidates must contain at least one row")
+        if metrics is None:
+            metric_table = candidates.select("candidate_id")
+        elif "candidate_id" not in metrics.columns:
+            raise ValueError("metrics must contain candidate_id")
+        else:
+            metric_table = metrics
+        joined = candidates.join(metric_table, on="candidate_id", how="left", suffix="_metric")
+        ev_list = list(evidence_tested)
+        scored = []
+        locus_stats: dict[str, tuple[list[str], int, bool, bool]] = {}
+        for row in joined.iter_rows(named=True):
+            value = score(row)
+            if decision is None:
+                selected = value is not None and value >= threshold
+                decision_reason = reason if value is not None else "metric_unavailable"
+            else:
+                selected, decision_reason = decision(row, value)
+            locus_support = _locus_support(row)
+            attribution_status = str(row.get("attribution_status") or "UNASSESSED")
+            if locus_support == "INCONCLUSIVE":
+                release_category = "residual_low_observability"
+            elif selected and attribution_status == "OBSERVABLE":
+                release_category = "translated_locus_model_resolved"
+            else:
+                release_category = "observed_signal_chain_unresolved"
+            lid = str(row["locus_id"])
+            cid = str(row["candidate_id"])
+            scored.append(
+                {
+                    "locus_id": row["locus_id"],
+                    "candidate_id": row["candidate_id"],
+                    "score": value,
+                    "selected": selected,
+                    "decision_reason": decision_reason,
+                    "evidence_tested": ev_list,
+                    "locus_support": locus_support,
+                    "start_attribution": attribution_status,
+                    "release_category": release_category,
+                }
+            )
+            st = locus_stats.get(lid)
+            is_inc = ("inconclusive" in decision_reason) or ("no_measurement" in decision_reason)
+            has_res = release_category == "translated_locus_model_resolved"
+            has_unres = release_category == "observed_signal_chain_unresolved"
+            if st is None:
+                locus_stats[lid] = (
+                    [cid] if selected else [],
+                    1 if is_inc else 0,
+                    has_res,
+                    has_unres,
+                )
+            else:
+                sel_ids, inc_n, prev_res, prev_unres = st
+                if selected:
+                    sel_ids.append(cid)
+                locus_stats[lid] = (
+                    sel_ids,
+                    inc_n + (1 if is_inc else 0),
+                    prev_res or has_res,
+                    prev_unres or has_unres,
+                )
+        candidate_decisions = pl.DataFrame(scored)
+        l_ids: list[str] = []
+        l_states: list[str] = []
+        l_counts: list[int] = []
+        l_starts: list[list[str]] = []
+        l_cats: list[str] = []
+        for lid in sorted(locus_stats):
+            sel_ids, inc_n, has_res, has_unres = locus_stats[lid]
+            if not sel_ids:
+                state = "unresolved" if inc_n else "no_supported_start"
+            elif len(sel_ids) == 1:
+                state = "one_supported_start"
+            else:
+                state = "multiple_supported_starts"
+            rcat = (
+                "translated_locus_model_resolved"
+                if has_res
+                else (
+                    "observed_signal_chain_unresolved"
+                    if has_unres
+                    else "residual_low_observability"
+                )
+            )
+            l_ids.append(lid)
+            l_states.append(state)
+            l_counts.append(len(sel_ids))
+            l_starts.append(sel_ids)
+            l_cats.append(rcat)
+        locus_decision = pl.DataFrame(
+            {
+                "locus_id": l_ids,
+                "state": l_states,
+                "n_supported_starts": l_counts,
+                "supported_starts": l_starts,
+                "release_category": l_cats,
+            }
+        )
+        return StrategyResult(locus_decision, candidate_decisions, metric_table)
+
     locus_id, joined, metric_table = _inputs(profile, candidates, metrics)
     scored = []
     for row in joined.iter_rows(named=True):
@@ -704,3 +822,23 @@ def winner_with_margin_strategy(
         }
     )
     return StrategyResult(locus_decision, candidate_decisions, metric_table)
+
+
+BATCH_SAFE_STRATEGIES = frozenset(
+    {
+        density_boundary_strategy,
+        periodicity_boundary_strategy,
+        body_frame_dominance_strategy,
+        body_frame_uniformity_strategy,
+        body_frame_stop_dropoff_strategy,
+        density_and_frame_strategy,
+        density_frame_uniformity_strategy,
+        density_frame_stop_strategy,
+        frame_and_periodicity_strategy,
+        full_evidence_strategy,
+        policy_global_cutoff_strategy,
+        policy_depth_calibrated_strategy,
+        policy_v1_fixed_strategy,
+        density_and_periodicity_strategy,
+    }
+)

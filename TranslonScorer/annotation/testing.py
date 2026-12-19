@@ -271,61 +271,68 @@ def evaluate_boundary_measurements(
     missing = required - set(measurements.columns)
     if missing:
         raise ValueError(f"boundary measurements missing columns: {', '.join(sorted(missing))}")
-    for (event_id, aspect), event_rows in measurements.filter(
+
+    bd = measurements.filter(
         pl.col("aspect").is_in(["init", "term"])
-    ).group_by(["event_id", "aspect"], maintain_order=True):
-        event_id = int(event_id)
-        aspect = str(aspect)
-        pairs = (
-            event_rows.group_by("window_nt")
-            .agg(pl.col("window_side").unique().alias("sides"))
-            .filter(
-                pl.col("sides").list.contains("upstream")
-                & pl.col("sides").list.contains("downstream")
+        & pl.col("window_side").is_in(["upstream", "downstream"])
+    )
+    if not bd.is_empty():
+        max_win = (
+            bd.group_by(["event_id", "aspect", "window_nt"], maintain_order=True)
+            .agg(pl.col("window_side").n_unique().alias("_n_sides"))
+            .filter(pl.col("_n_sides") == 2)
+            .group_by(["event_id", "aspect"], maintain_order=True)
+            .agg(pl.col("window_nt").max().alias("window_nt"))
+        )
+        selected = bd.join(max_win, on=["event_id", "aspect", "window_nt"], how="semi")
+        grouped: dict[tuple[int, str], tuple[int, dict[str, dict[str, Any]]]] = {}
+        for row in selected.iter_rows(named=True):
+            key = (int(row["event_id"]), str(row["aspect"]))
+            w_nt = int(row["window_nt"])
+            entry = grouped.get(key)
+            if entry is None:
+                grouped[key] = (w_nt, {str(row["window_side"]): row})
+            else:
+                entry[1][str(row["window_side"])] = row
+        for (event_id, aspect), (window_nt, by_side) in grouped.items():
+            body_side, outer_side = (
+                ("downstream", "upstream") if aspect == "init" else ("upstream", "downstream")
             )
-            .sort("window_nt", descending=True)
-        )
-        if pairs.is_empty():
-            continue
-        window_nt = int(pairs["window_nt"][0])
-        window = event_rows.filter(pl.col("window_nt") == window_nt)
-        by_side = {str(row["window_side"]): row for row in window.iter_rows(named=True)}
-        body_side, outer_side = (
-            ("downstream", "upstream") if aspect == "init" else ("upstream", "downstream")
-        )
-        body = by_side[body_side]
-        outer = by_side[outer_side]
-        signal_unit = str(body.get("signal_unit") or outer.get("signal_unit") or "")
-        density = evaluate_density_change(
-            body.get("signal", 0.0),
-            outer.get("signal", 0.0),
-            body.get("n_codons", 0),
-            outer.get("n_codons", 0),
-            test_alpha=test_alpha,
-            body_sumsq=body.get("codon_signal_sumsq"),
-            outer_sumsq=outer.get("codon_signal_sumsq"),
-            signal_unit=signal_unit,
-        )
-        periodicity = evaluate_periodicity_change(
-            body.get("frame_0", 0.0),
-            body.get("signal", 0.0),
-            outer.get("frame_0", 0.0),
-            outer.get("signal", 0.0),
-            test_alpha=test_alpha,
-            signal_unit=signal_unit,
-            stored_p_value=score_periodicity_p.get((event_id, aspect)),
-        )
-        rows.append(
-            {
-                "event_id": event_id,
-                "aspect": aspect,
-                "test_window_nt": window_nt,
-                "signal_unit": signal_unit,
-                **density,
-                **periodicity,
-            }
-        )
-        seen.add((event_id, aspect))
+            body = by_side.get(body_side)
+            outer = by_side.get(outer_side)
+            if body is None or outer is None:
+                continue
+            signal_unit = str(body.get("signal_unit") or outer.get("signal_unit") or "")
+            density = evaluate_density_change(
+                body.get("signal", 0.0),
+                outer.get("signal", 0.0),
+                body.get("n_codons", 0),
+                outer.get("n_codons", 0),
+                test_alpha=test_alpha,
+                body_sumsq=body.get("codon_signal_sumsq"),
+                outer_sumsq=outer.get("codon_signal_sumsq"),
+                signal_unit=signal_unit,
+            )
+            periodicity = evaluate_periodicity_change(
+                body.get("frame_0", 0.0),
+                body.get("signal", 0.0),
+                outer.get("frame_0", 0.0),
+                outer.get("signal", 0.0),
+                test_alpha=test_alpha,
+                signal_unit=signal_unit,
+                stored_p_value=score_periodicity_p.get((event_id, aspect)),
+            )
+            rows.append(
+                {
+                    "event_id": event_id,
+                    "aspect": aspect,
+                    "test_window_nt": window_nt,
+                    "signal_unit": signal_unit,
+                    **density,
+                    **periodicity,
+                }
+            )
+            seen.add((event_id, aspect))
     if scores is not None and not scores.is_empty():
         for score in scores.filter(pl.col("aspect").is_in(["init", "term"])).iter_rows(named=True):
             key = (int(score["event_id"]), str(score["aspect"]))

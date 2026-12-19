@@ -20,23 +20,18 @@ def ensure_dir_for_file(path: str) -> str:
 
 
 def write_parquet_safe(df: Any, path: str) -> str:
-    """Create parent dir then write a Polars DataFrame to Parquet."""
+    """Create parent dir then write a Polars DataFrame to Parquet (ZSTD level 6)."""
     ensure_dir_for_file(path)
-    df.write_parquet(path)
+    df.write_parquet(path, compression="zstd", compression_level=6)
     return path
 
 
 def write_parquet_atomic(df: Any, path: str) -> str:
-    """Write Parquet through a same-directory atomic rename.
-
-    The temporary file is deliberately not fsynced: this protects readers from
-    partial output without putting a durability barrier in ordinary scoring or
-    reporting runs.
-    """
+    """Write Parquet (ZSTD level 6) through a same-directory atomic rename."""
     ensure_dir_for_file(path)
     tmp = f"{path}.tmp-{uuid.uuid4().hex[:12]}"
     try:
-        df.write_parquet(tmp)
+        df.write_parquet(tmp, compression="zstd", compression_level=6)
         os.replace(tmp, path)
     finally:
         try:

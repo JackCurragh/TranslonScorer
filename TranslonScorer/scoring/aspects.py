@@ -54,12 +54,49 @@ from TranslonScorer.scoring.signature import (
 # lengths; the consensus (median of log2FCs) is the headline metric.
 
 
+try:
+    from scipy.stats import mannwhitneyu as _SCIPY_MANNWHITNEYU
+except ImportError:  # pragma: no cover - optional extra
+    _SCIPY_MANNWHITNEYU = None
+
+
+def _fast_median_1d(arr: _np.ndarray) -> float:
+    """Fast exact median for 1D float/int arrays without np.median's _ureduce overhead."""
+    n = arr.shape[0]
+    if n == 0:
+        return 0.0
+    if n == 1:
+        return float(arr[0])
+    s = _np.sort(arr)
+    mid = n >> 1
+    if n & 1:
+        return float(s[mid])
+    return 0.5 * (float(s[mid - 1]) + float(s[mid]))
+
+
+def _fast_mannwhitneyu(a: _np.ndarray, b: _np.ndarray, *, alternative: str) -> Optional[float]:
+    """Exact Mann-Whitney U p-value with a fast path for all-equal constant arrays."""
+    if _SCIPY_MANNWHITNEYU is None:
+        return None
+    # Constant identical arrays across both groups always yield exact p = 1.0 in scipy
+    a_min = float(a.min())
+    if a_min == float(a.max()) == float(b.min()) == float(b.max()):
+        return 1.0
+    try:
+        _, p = _SCIPY_MANNWHITNEYU(a, b, alternative=alternative)
+    except ValueError:
+        return None
+    if not math.isfinite(p):
+        return None
+    return float(p)
+
+
 def _peakiness(total_bins: _np.ndarray) -> float:
     """max/median codon-bin ratio -- the existing flank_peakiness formula,
     generalised to any bin array instead of one fixed reference flank."""
     if len(total_bins) == 0:
         return 0.0
-    med = float(_np.median(total_bins))
+    med = _fast_median_1d(total_bins)
     mx = float(_np.max(total_bins))
     return (mx / med) if med > 0 else (float("inf") if mx > 0 else 0.0)
 
@@ -113,17 +150,7 @@ def _periodicity_significance(
     out_share = out_share[_np.isfinite(out_share)]
     if len(body_share) < min_codons or len(out_share) < min_codons:
         return None
-    try:
-        from scipy.stats import mannwhitneyu
-    except ImportError:
-        return None
-    try:
-        _, p = mannwhitneyu(body_share, out_share, alternative="greater")
-    except ValueError:
-        return None
-    if not math.isfinite(p):
-        return None
-    return float(p)
+    return _fast_mannwhitneyu(body_share, out_share, alternative="greater")
 
 
 def _share_consistency(
@@ -155,17 +182,7 @@ def _share_consistency(
     b_share = b_share[_np.isfinite(b_share)]
     if len(a_share) < min_codons or len(b_share) < min_codons:
         return None
-    try:
-        from scipy.stats import mannwhitneyu
-    except ImportError:
-        return None
-    try:
-        _, p = mannwhitneyu(a_share, b_share, alternative="two-sided")
-    except ValueError:
-        return None
-    if not math.isfinite(p):
-        return None
-    return float(p)
+    return _fast_mannwhitneyu(a_share, b_share, alternative="two-sided")
 
 
 def _split_half_consistency(
@@ -318,7 +335,7 @@ def _boundary_window_row_from_vals(
             "codon_signal_sumsq": 0.0,
             "spliced": bool(spliced),
         }
-    median = float(_np.median(codon_sums))
+    median = _fast_median_1d(codon_sums)
     ranked = _np.sort(codon_sums)[::-1]
     n_signal = int(_np.count_nonzero(codon_sums > 0))
     return {
@@ -607,8 +624,8 @@ def _step_score(
         o_sums = o_codons.sum(axis=1) if n_o else _np.zeros(0, dtype=float)
         b_total = float(b_vals.sum())
         o_total = float(o_vals.sum())
-        body_med = float(_np.median(b_sums)) if n_b else b_total
-        out_med = float(_np.median(o_sums)) if n_o else o_total
+        body_med = _fast_median_1d(b_sums) if n_b else b_total
+        out_med = _fast_median_1d(o_sums) if n_o else o_total
         out_max = float(o_sums.max()) if n_o else o_total
         if L == refL:
             ref_out_med = out_med

@@ -19,17 +19,14 @@ class ScoreStoreConflict(RuntimeError):
     """A write would score an event a second time under the same data version."""
 
 
-def _atomic_write_parquet(frame: pl.DataFrame, path: Path) -> None:
+def _atomic_write_parquet(frame: pl.DataFrame, path: Path, *, statistics: bool = True) -> None:
     """Write one Parquet file without exposing a partial final path.
 
-    The temporary file stays beside the destination so ``os.replace`` is an
-    atomic same-filesystem rename. No fsync is performed: this protects readers
-    from partially written files without putting a durability barrier in the
-    scoring hot path.
+    Uses ZSTD (level 6) for compact on-disk stores without changing schemas.
     """
     tmp = path.with_name(f".{path.name}.tmp-{uuid.uuid4().hex[:12]}")
     try:
-        frame.write_parquet(tmp)
+        frame.write_parquet(tmp, compression="zstd", compression_level=6, statistics=statistics)
         os.replace(tmp, path)
     finally:
         tmp.unlink(missing_ok=True)
@@ -112,7 +109,11 @@ def persist_scores(
         path = d / f"{name}.parquet"
         if path.exists():
             raise ScoreStoreConflict(f"shard {path} already exists; shards are never overwritten")
-        _atomic_write_parquet(scored.filter(pl.col("tier") == tier), path)
+        tier_df = scored.filter(pl.col("tier") == tier)
+        sort_cols = [c for c in ("aspect", "event_id") if c in tier_df.columns]
+        if sort_cols:
+            tier_df = tier_df.sort(sort_cols)
+        _atomic_write_parquet(tier_df, path)
         written.append(str(path))
     return ";".join(written)
 
@@ -193,35 +194,51 @@ def persist_measurements(
         by_family.setdefault(str(row["feature_family"]), []).append(row)
     name = shard or f"part-{uuid.uuid4().hex[:12]}"
     written = []
-    for family in sorted(by_family):
+    for family in sorted(list(by_family)):
+        family_rows = by_family.pop(family)
         # event ids are 64-bit hashes: left to inference, ids past 2**63 become Int128
         part = pl.from_dicts(
-            by_family[family],
+            family_rows,
             infer_schema_length=None,
             schema_overrides={"event_id": pl.UInt64},
         ).with_columns(
             pl.lit(data_version).alias("data_version"),
             pl.lit(run_id, dtype=pl.Utf8).alias("run_id"),
         )
+        del family_rows
         keep = [
             c
             for c in part.columns
             if c in _MEASUREMENT_COMMON or part[c].null_count() < part.height
         ]
+        out_part = part.select(keep)
+        sort_cols = [c for c in ("event_id", "aspect", "window_nt", "window_side") if c in keep]
+        if sort_cols:
+            out_part = out_part.sort(sort_cols)
         d = Path(store_dir) / f"data_version={data_version}" / "measurements" / f"family={family}"
         d.mkdir(parents=True, exist_ok=True)
         path = d / f"{name}.parquet"
-        _atomic_write_parquet(part.select(keep), path)
+        _atomic_write_parquet(out_part, path, statistics=False)
         written.append(str(path))
     return written
 
 
-def read_measurements(store_dir: str, *, data_version: str, family: str) -> pl.DataFrame:
+def read_measurements(
+    store_dir: str,
+    *,
+    data_version: str,
+    family: str,
+    columns: Optional[List[str]] = None,
+) -> pl.DataFrame:
     """One feature family's measurement rows for a data version."""
     d = Path(store_dir) / f"data_version={data_version}" / "measurements" / f"family={family}"
     files = sorted(d.glob("*.parquet")) if d.is_dir() else []
     if not files:
         return pl.DataFrame()
+    if columns is not None:
+        return pl.concat(
+            [pl.read_parquet(f, columns=columns) for f in files], how="diagonal_relaxed"
+        )
     return pl.concat([pl.read_parquet(f) for f in files], how="diagonal_relaxed")
 
 

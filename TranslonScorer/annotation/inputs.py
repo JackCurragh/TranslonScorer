@@ -156,13 +156,26 @@ def candidate_tables_from_evidence(
         if len(test_columns) > 1:
             joined = joined.join(event_tests.select(test_columns), on="event_id", how="left")
 
+    per_feature: dict[str, dict[str, dict[str, Any]]] = {}
+    feature_order: list[str] = []
+    for rec in joined.iter_rows(named=True):
+        fid = str(rec["feature_id"])
+        role = str(rec["role"])
+        bucket = per_feature.get(fid)
+        if bucket is None:
+            bucket = {}
+            per_feature[fid] = bucket
+            feature_order.append(fid)
+        if role in ("init", "term") and role not in bucket:
+            bucket[role] = rec
+
     rows: list[dict[str, Any]] = []
-    for feature_id, feature_rows in joined.group_by("feature_id", maintain_order=True):
-        feature_id = feature_id[0] if isinstance(feature_id, tuple) else feature_id
-        row: dict[str, Any] = {"candidate_id": str(feature_id)}
+    for fid in feature_order:
+        bucket = per_feature[fid]
+        row: dict[str, Any] = {"candidate_id": fid}
         for aspect, prefix in (("init", "init"), ("term", "term")):
-            aspect_rows = feature_rows.filter(pl.col("role") == aspect)
-            if aspect_rows.is_empty():
+            score = bucket.get(aspect)
+            if score is None:
                 row[f"{prefix}_density_delta"] = None
                 row[f"{prefix}_periodicity_delta"] = None
                 row[f"{prefix}_density_test_p"] = None
@@ -170,11 +183,11 @@ def candidate_tables_from_evidence(
                 row[f"{prefix}_periodicity_test_p"] = None
                 row[f"{prefix}_periodicity_test_status"] = None
                 continue
-            score = aspect_rows.row(0, named=True)
             row[f"{prefix}_density_delta"] = score.get("metric")
-            row[f"{prefix}_periodicity_delta"] = _periodicity_delta(score.get("evidence"))
-            if row[f"{prefix}_periodicity_delta"] is None:
-                row[f"{prefix}_periodicity_delta"] = score.get("periodicity_effect")
+            pdelta = _periodicity_delta(score.get("evidence"))
+            if pdelta is None:
+                pdelta = score.get("periodicity_effect")
+            row[f"{prefix}_periodicity_delta"] = pdelta
             row[f"{prefix}_density_test_p"] = score.get("density_p_value")
             row[f"{prefix}_density_test_status"] = score.get("density_test_status")
             row[f"{prefix}_periodicity_test_p"] = score.get("periodicity_p_value")

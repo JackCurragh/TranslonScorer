@@ -167,22 +167,54 @@ def run_strategy_tables(
     locus_rows: list[pl.DataFrame] = []
     candidate_rows: list[pl.DataFrame] = []
     metric_rows: list[pl.DataFrame] = []
-    for locus_id in sorted(candidates["locus_id"].unique().to_list()):
-        locus_candidates = candidates.filter(pl.col("locus_id") == locus_id)
-        locus_profile = (
-            profile.filter(pl.col("locus_id") == locus_id)
-            if "locus_id" in profile.columns
-            else profile
-        )
-        locus_metrics = (
-            metrics.join(locus_candidates.select("candidate_id"), on="candidate_id", how="inner")
-            if metrics is not None
-            else None
-        )
-        result: StrategyResult = strategy(locus_profile, locus_candidates, locus_metrics)
-        locus_rows.append(result.locus)
-        candidate_rows.append(result.candidates)
-        metric_rows.append(result.metrics)
+
+    if not candidates.is_empty():
+        cand_parts = candidates.partition_by("locus_id", as_dict=True)
+        has_prof_locus = "locus_id" in profile.columns
+        prof_parts = profile.partition_by("locus_id", as_dict=True) if has_prof_locus else {}
+        empty_profile = profile.clear()
+
+        metrics_parts: dict[tuple[Any, ...], pl.DataFrame] = {}
+        empty_metrics: pl.DataFrame | None = None
+        if metrics is not None:
+            empty_metrics = metrics.clear()
+            if not metrics.is_empty():
+                metrics_with_locus = metrics.join(
+                    candidates.select(["locus_id", "candidate_id"]).unique(),
+                    on="candidate_id",
+                    how="inner",
+                )
+                if not metrics_with_locus.is_empty():
+                    metrics_parts = {
+                        k: df.drop("locus_id")
+                        for k, df in metrics_with_locus.partition_by(
+                            "locus_id", as_dict=True
+                        ).items()
+                    }
+
+        keys = sorted(cand_parts, key=lambda k: str(k[0]))
+        chunk_loci: list[pl.DataFrame] = []
+        chunk_cands: list[pl.DataFrame] = []
+        chunk_mets: list[pl.DataFrame] = []
+        for idx, key in enumerate(keys, 1):
+            locus_candidates = cand_parts.pop(key)
+            locus_profile = prof_parts.pop(key, empty_profile) if has_prof_locus else profile
+            locus_metrics = metrics_parts.pop(key, empty_metrics) if metrics is not None else None
+            result: StrategyResult = strategy(locus_profile, locus_candidates, locus_metrics)
+            chunk_loci.append(result.locus)
+            chunk_cands.append(result.candidates)
+            chunk_mets.append(result.metrics)
+            if idx % 256 == 0:
+                locus_rows.append(pl.concat(chunk_loci, how="diagonal_relaxed"))
+                candidate_rows.append(pl.concat(chunk_cands, how="diagonal_relaxed"))
+                metric_rows.append(pl.concat(chunk_mets, how="diagonal_relaxed"))
+                chunk_loci.clear()
+                chunk_cands.clear()
+                chunk_mets.clear()
+        if chunk_loci:
+            locus_rows.append(pl.concat(chunk_loci, how="diagonal_relaxed"))
+            candidate_rows.append(pl.concat(chunk_cands, how="diagonal_relaxed"))
+            metric_rows.append(pl.concat(chunk_mets, how="diagonal_relaxed"))
 
     empty_loci = pl.DataFrame(
         schema={
@@ -286,7 +318,7 @@ def cached_boundary_event_tests(
             measurements, scores=scores, test_alpha=test_alpha
         )
         entry_dir.mkdir(parents=True, exist_ok=True)
-        event_tests.write_parquet(parquet_path)
+        event_tests.write_parquet(parquet_path, compression="zstd", compression_level=6)
         meta_path.write_text(json.dumps(info, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         return event_tests, info
 
@@ -304,12 +336,20 @@ def write_strategy_run(
     """Write stable, narrow decision outputs for one annotation run."""
     destination = Path(out_dir)
     destination.mkdir(parents=True, exist_ok=True)
-    run.locus_decisions.write_parquet(destination / "locus_decisions.parquet")
-    run.candidate_decisions.write_parquet(destination / "candidate_decisions.parquet")
+    run.locus_decisions.write_parquet(
+        destination / "locus_decisions.parquet", compression="zstd", compression_level=6
+    )
+    run.candidate_decisions.write_parquet(
+        destination / "candidate_decisions.parquet", compression="zstd", compression_level=6
+    )
     if not run.metrics.is_empty():
-        run.metrics.write_parquet(destination / "strategy_metrics.parquet")
+        run.metrics.write_parquet(
+            destination / "strategy_metrics.parquet", compression="zstd", compression_level=6
+        )
     if event_tests is not None and not event_tests.is_empty():
-        event_tests.write_parquet(destination / "event_tests.parquet")
+        event_tests.write_parquet(
+            destination / "event_tests.parquet", compression="zstd", compression_level=6
+        )
     if provenance is not None:
         (destination / "annotation_provenance.json").write_text(
             json.dumps(provenance, indent=2, sort_keys=True) + "\n", encoding="utf-8"

@@ -477,13 +477,27 @@ def write_events(
             compute_overlap=not scoring_only,
         )
         safe = str(chrom).replace("/", "_")
-        events.write_parquet(out / "events" / f"{safe}.parquet")
-        fe.write_parquet(out / "feature_event" / f"{safe}.parquet")
-        overlap.write_parquet(out / "event_overlap" / f"{safe}.parquet")
+        events.write_parquet(
+            out / "events" / f"{safe}.parquet", compression="zstd", compression_level=6
+        )
+        fe.write_parquet(
+            out / "feature_event" / f"{safe}.parquet", compression="zstd", compression_level=6
+        )
+        overlap.write_parquet(
+            out / "event_overlap" / f"{safe}.parquet", compression="zstd", compression_level=6
+        )
         if not scoring_only:
             relationships, contention = candidate_relationships(events, fe)
-            relationships.write_parquet(out / "candidate_relationships" / f"{safe}.parquet")
-            contention.write_parquet(out / "feature_contention" / f"{safe}.parquet")
+            relationships.write_parquet(
+                out / "candidate_relationships" / f"{safe}.parquet",
+                compression="zstd",
+                compression_level=6,
+            )
+            contention.write_parquet(
+                out / "feature_contention" / f"{safe}.parquet",
+                compression="zstd",
+                compression_level=6,
+            )
         if not scoring_only:
             n_rel += relationships.height
         n_ev += events.height
@@ -557,12 +571,24 @@ def run_extract(
             continue
         events, fe, overlap = extract_events(blocks, trans, annotation_version=annotation_version)
         safe = str(chrom).replace("/", "_")
-        events.write_parquet(out / "events" / f"{safe}.parquet")
-        fe.write_parquet(out / "feature_event" / f"{safe}.parquet")
-        overlap.write_parquet(out / "event_overlap" / f"{safe}.parquet")
+        events.write_parquet(
+            out / "events" / f"{safe}.parquet", compression="zstd", compression_level=6
+        )
+        fe.write_parquet(
+            out / "feature_event" / f"{safe}.parquet", compression="zstd", compression_level=6
+        )
+        overlap.write_parquet(
+            out / "event_overlap" / f"{safe}.parquet", compression="zstd", compression_level=6
+        )
         relationships, contention = candidate_relationships(events, fe)
-        relationships.write_parquet(out / "candidate_relationships" / f"{safe}.parquet")
-        contention.write_parquet(out / "feature_contention" / f"{safe}.parquet")
+        relationships.write_parquet(
+            out / "candidate_relationships" / f"{safe}.parquet",
+            compression="zstd",
+            compression_level=6,
+        )
+        contention.write_parquet(
+            out / "feature_contention" / f"{safe}.parquet", compression="zstd", compression_level=6
+        )
         n_rel += relationships.height
         n_ev += events.height
         n_fe += fe.height

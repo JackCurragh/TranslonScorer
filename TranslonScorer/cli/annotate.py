@@ -228,6 +228,7 @@ def run_strategy_cmd(
             group=score_group,
             tier=score_tier,
         )
+        del events, feature_event, scores, measurements
         profile = (
             read_table(profile_path) if profile_path else pl.DataFrame(schema={"locus_id": pl.Utf8})
         )

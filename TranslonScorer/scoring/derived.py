@@ -222,7 +222,7 @@ def bleed_adjusted_signal(
         cont_cols.append(pl.lit(0).alias("comp_a2"))
 
     contended = frame_composition.filter(pl.col("window_side") == "contended").select(
-        ev_keys + cont_cols
+        [*ev_keys, *cont_cols]
     )
 
     joined = whole.join(clean, on=ev_keys, how="left").join(contended, on=ev_keys, how="left")

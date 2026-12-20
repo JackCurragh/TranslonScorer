@@ -48,9 +48,11 @@ jobs:
         run: |
           tag="${GITHUB_REF_NAME#v}"
           pkg=$(sed -nE 's/^__version__ = "([^"]+)".*/\1/p' TranslonScorer/__init__.py)
+          project=$(sed -nE 's/^version = "([^"]+)".*/\1/p' pyproject.toml)
           cff=$(sed -nE 's/^version: *"?([^"]+)"?$/\1/p' CITATION.cff)
-          echo "tag=$tag package=$pkg citation=$cff"
+          echo "tag=$tag package=$pkg project=$project citation=$cff"
           [ "$tag" = "$pkg" ] || { echo "::error::tag $GITHUB_REF_NAME does not match TranslonScorer.__version__ ($pkg)"; exit 1; }
+          [ "$tag" = "$project" ] || { echo "::error::tag $GITHUB_REF_NAME does not match pyproject.toml version ($project)"; exit 1; }
           [ "$tag" = "$cff" ] || { echo "::error::tag $GITHUB_REF_NAME does not match CITATION.cff version ($cff)"; exit 1; }
 
   gate:

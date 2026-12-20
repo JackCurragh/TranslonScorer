@@ -650,17 +650,6 @@ def _step_score(
         )
         o_vals = out_full_vals[len(out_full_vals) - L :] if forward_is_body else out_full_vals[:L]
         if both_zero:
-            n_b = len(b_vals) // 3
-            n_o = len(o_vals) // 3
-            empty3 = _np.zeros((0, 3))
-            z_b = _np.zeros(n_b, dtype=float)
-            z_o = _np.zeros(n_o, dtype=float)
-            measurements.append(
-                _boundary_window_row_from_vals(b_vals, z_b, empty3, body_side, L, sp1)
-            )
-            measurements.append(
-                _boundary_window_row_from_vals(o_vals, z_o, empty3, out_side, L, sp2)
-            )
             rises[L] = 0.0
             axes_by_flank[L] = {
                 "periodicity_body": None,
@@ -761,9 +750,10 @@ def score_initiation_event(
     )
     s["metric"] = s["consensus_rise"]
     s["metric_name"] = "init_rise"
-    s["measurements"] += site_peak_rows(
-        start_pos, strand, coverage, flanks, chrom=chrom, splice_context=splice_context
-    )
+    if s["n_reads"] > 0.0:
+        s["measurements"] += site_peak_rows(
+            start_pos, strand, coverage, flanks, chrom=chrom, splice_context=splice_context
+        )
     return s
 
 
@@ -856,21 +846,23 @@ def score_termination_event(
         else:
             s["dropoff_continuity_p"] = None
         s["dropoff_after_share"] = _periodicity(after_total, after_frame0)
-        s["measurements"].append(
-            {
-                "feature_family": "dropoff_window",
-                "window_side": "stop",
-                "window_nt": DROPOFF_WINDOW_NT,
-                "before_in_frame": float(before_frame0.sum()),
-                "after_in_frame": float(after_frame0.sum()),
-            }
+        if float(win_vals.sum()) > 0.0:
+            s["measurements"].append(
+                {
+                    "feature_family": "dropoff_window",
+                    "window_side": "stop",
+                    "window_nt": DROPOFF_WINDOW_NT,
+                    "before_in_frame": float(before_frame0.sum()),
+                    "after_in_frame": float(after_frame0.sum()),
+                }
+            )
+    if s["n_reads"] > 0.0:
+        stop_codon_first = project_flank(
+            term_pos, strand, 2, body_side=False, chrom=chrom, splice_context=splice_context
+        )[0][0]
+        s["measurements"] += site_peak_rows(
+            stop_codon_first, strand, coverage, flanks, chrom=chrom, splice_context=splice_context
         )
-    stop_codon_first = project_flank(
-        term_pos, strand, 2, body_side=False, chrom=chrom, splice_context=splice_context
-    )[0][0]
-    s["measurements"] += site_peak_rows(
-        stop_codon_first, strand, coverage, flanks, chrom=chrom, splice_context=splice_context
-    )
     return s
 
 
@@ -1165,12 +1157,25 @@ def codon_profile(vec: _np.ndarray, *, long_gap_codons: int = 10) -> dict:
             "longest_zero_signal_gap_codons": 0,
             "longest_no_candidate_frame_gap_codons": 0,
             "n_codons_in_long_zero_gaps": 0,
+            "active_span_start_frac": None,
+            "active_span_end_frac": None,
+            "active_span_p05_p95_frac": None,
         }
     codons = vec[: n * 3].reshape(-1, 3)
     totals = codons.sum(axis=1)
     candidate = codons[:, 0]
     ranked = _np.sort(totals)[::-1]
     zero_runs = _runs(totals == 0)
+    total_sig = float(totals.sum())
+    if total_sig > 0.0:
+        cumsum = _np.cumsum(totals)
+        i05 = min(int(_np.searchsorted(cumsum, 0.05 * total_sig, side="left")), n - 1)
+        i95 = min(int(_np.searchsorted(cumsum, 0.95 * total_sig, side="left")), n - 1)
+        active_start: Optional[float] = float(i05 / n)
+        active_end: Optional[float] = float((i95 + 1) / n)
+        active_span: Optional[float] = float((i95 - i05 + 1) / n)
+    else:
+        active_start = active_end = active_span = None
     return {
         "n_codons": int(n),
         "n_codons_any": int((totals > 0).sum()),
@@ -1182,6 +1187,9 @@ def codon_profile(vec: _np.ndarray, *, long_gap_codons: int = 10) -> dict:
         "longest_zero_signal_gap_codons": max(zero_runs, default=0),
         "longest_no_candidate_frame_gap_codons": _longest_run(candidate == 0),
         "n_codons_in_long_zero_gaps": int(sum(r for r in zero_runs if r >= long_gap_codons)),
+        "active_span_start_frac": active_start,
+        "active_span_end_frac": active_end,
+        "active_span_p05_p95_frac": active_span,
     }
 
 
@@ -1295,6 +1303,9 @@ def zero_elongation_profile_stats(
             "longest_zero_signal_gap_codons": 0,
             "longest_no_candidate_frame_gap_codons": 0,
             "n_codons_in_long_zero_gaps": 0,
+            "active_span_start_frac": None,
+            "active_span_end_frac": None,
+            "active_span_p05_p95_frac": None,
         }
         return {
             "cif_value": None,
@@ -1326,6 +1337,9 @@ def zero_elongation_profile_stats(
         "longest_zero_signal_gap_codons": nc,
         "longest_no_candidate_frame_gap_codons": nc,
         "n_codons_in_long_zero_gaps": nc if nc >= params.long_gap_codons else 0,
+        "active_span_start_frac": None,
+        "active_span_end_frac": None,
+        "active_span_p05_p95_frac": None,
     }
     return {
         "cif_value": 0.0,

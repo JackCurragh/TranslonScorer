@@ -119,6 +119,17 @@ def events_group() -> None:
     default=False,
     help="Write only events, feature_event, and event_overlap; skip relationship/contention tables.",
 )
+@click.option(
+    "--include-relationships/--no-relationships",
+    "include_relationships",
+    default=True,
+    show_default=True,
+    help=(
+        "Materialise pairwise candidate_relationships/ alongside feature_contention/. "
+        "Pass --no-relationships at whole-chromosome scale to avoid quadratic pairwise blow-up "
+        "while retaining O(|E| log |E|) event_overlap and feature_contention."
+    ),
+)
 @progress_options
 def extract_events_cmd(
     out_dir,
@@ -140,6 +151,7 @@ def extract_events_cmd(
     splice_context_json,
     context_flank,
     scoring_only,
+    include_relationships,
     progress,
     progress_file,
     heartbeat_seconds,
@@ -200,6 +212,7 @@ def extract_events_cmd(
             splice_context_json=splice_context_json or None,
             context_flank=context_flank,
             scoring_only=scoring_only,
+            include_relationships=include_relationships,
         )
         reporter.counter("extract_events", "events", summary["events"], force=True)
         reporter.counter("extract_events", "feature_links", summary["feature_event"], force=True)

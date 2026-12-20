@@ -113,6 +113,7 @@ one row per event, profile group and window. Derived features are views over the
 | `longest_no_candidate_frame_gap_codons` | longest run of codons without candidate-frame signal (`whole` only) |
 | `top5pct_codon_reads` | signal in the highest 5% of codons, at least one (`whole`) |
 | `n_codons_in_long_zero_gaps` | codons in empty runs of at least `long_gap_codons` (10) codons (`whole`) |
+| `active_span_start_frac / _end_frac / _p05_p95_frac` | 5th–95th percentile read-span start, end and width as fractions of block codons (`whole`) |
 | `n_competitors` | competing candidates overlapping in another frame (`contended`) |
 | `competitors_in_alt_frame_1 / _2` | how many of them sit in each alternative frame (`contended`): bleed inputs |
 
@@ -122,11 +123,13 @@ one row per event, profile group and window. Derived features are views over the
 | `frame decoys` | the two alternative frames on the same coverage: best decoy fraction and the candidate's margin over it |
 | `candidate_vs_best_decoy_p` | one-sided binomial p that the candidate frame out-reads the stronger alternative frame (raw counts only; null on track units) |
 | `codon_breadth_candidate_frame` | n_codons_candidate_frame / n_codons |
+| `expected_codon_breadth / obs_exp_breadth_ratio` | uniform-occupancy expected breadth `1 - (1 - 1/L)^N` and observed / expected ratio (`derived.codon_breadth`) |
 | `codon_breadth_any` | n_codons_any / n_codons |
 | `top_codon_fraction` | top_codon_reads / total |
 | `top_5_percent_codons_fraction` | top5pct_codon_reads / total |
 | `fraction_body_in_long_gaps` | n_codons_in_long_zero_gaps / n_codons |
 | `alt_frame_1_bleed / _2_bleed` | per profile group: median alternative-frame fractions among the most candidate-frame-dominant blocks (`derived.bleed_baseline`) |
+| `expected_bleed_reads / bleed_adjusted_in_frame_reads / bleed_adjusted_pif` | empirical +1/+2 competitor bleed subtracted in contended spans (`derived.bleed_adjusted_signal`) |
 | `n_candidate_dominant_groups` | per event: profile groups where the candidate frame out-reads both alternatives, with median and spread (`derived.group_consistency`) |
 
 **Other explanations of the same observation:** frame bleed from an overlapping translated feature; P-site registration and offsets; non-ribosomal footprints (small RNAs, RNPs); multimapping reads and paralogs.

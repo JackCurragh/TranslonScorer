@@ -25,6 +25,7 @@ from_fasta     — de-novo ORFs found in FASTA records (single-block, both stran
 
 from __future__ import annotations
 
+import gzip
 from pathlib import Path
 from typing import List, Optional, Tuple
 
@@ -276,29 +277,147 @@ def _bed12_rows_to_per_tx(rows: List[dict]) -> pl.DataFrame:
     return pl.from_dicts(recs)
 
 
+def _is_gzip_file(path: str) -> bool:
+    with open(path, "rb") as fh:
+        return fh.read(2) == b"\x1f\x8b"
+
+
 def from_bed12(bed_path: str) -> Tuple[pl.DataFrame, pl.DataFrame]:
-    """Build events input from a BED12 file (12 columns; blockSizes/blockStarts
-    define exon structure). Names (col 4) become translon ids."""
-    rows: List[dict] = []
-    with open(bed_path) as fh:
+    """Build events input from a BED12 file (plain or gzip-compressed; 12 columns;
+    blockSizes/blockStarts define exon structure). Names (col 4) become translon ids.
+
+    Parsed directly with Polars without materialising intermediate Python dicts
+    so chromosome-scale BED12 inputs stay bounded in memory.
+    """
+    opener = gzip.open if _is_gzip_file(bed_path) else open
+    skip_rows = 0
+    first_data_line: Optional[str] = None
+    with opener(bed_path, "rt", encoding="utf-8") as fh:
         for line in fh:
-            line = line.rstrip("\n")
-            if not line or line.startswith(("#", "track", "browser")):
+            stripped = line.rstrip("\r\n")
+            if not stripped or stripped.startswith(("#", "track", "browser")):
+                skip_rows += 1
                 continue
-            f = line.split("\t")
-            if len(f) < 12:
-                raise ValueError(f"Not a BED12 line (need 12 columns, got {len(f)}): {line[:60]}")
-            rows.append(
-                {
-                    "chrom": f[0],
-                    "chromStart": f[1],
-                    "name": f[3] or f"{f[0]}:{f[1]}",
-                    "strand": f[5],
-                    "blockSizes": f[10],
-                    "blockStarts": f[11],
-                }
+            first_data_line = stripped
+            break
+
+    if first_data_line is None:
+        return pl.DataFrame(schema=_BLOCKS_SCHEMA), pl.DataFrame(schema=_TRANSLONS_SCHEMA)
+
+    first_fields = first_data_line.split("\t")
+    if len(first_fields) < 12:
+        raise ValueError(
+            f"Not a BED12 line (need 12 columns, got {len(first_fields)}): {first_data_line[:60]}"
+        )
+
+    try:
+        raw = pl.read_csv(
+            bed_path,
+            separator="\t",
+            has_header=False,
+            skip_rows=skip_rows,
+            comment_prefix="#",
+            columns=[0, 1, 3, 5, 10, 11],
+            new_columns=["chrom", "chromStart", "name", "strand", "blockSizes", "blockStarts"],
+            schema_overrides={
+                "chrom": pl.Utf8,
+                "chromStart": pl.Int64,
+                "name": pl.Utf8,
+                "strand": pl.Utf8,
+                "blockSizes": pl.Utf8,
+                "blockStarts": pl.Utf8,
+            },
+            null_values=[],
+            truncate_ragged_lines=False,
+        )
+    except Exception as exc:
+        raise ValueError(f"Failed to parse BED12 file {bed_path}: {exc}") from exc
+
+    if raw.is_empty():
+        return pl.DataFrame(schema=_BLOCKS_SCHEMA), pl.DataFrame(schema=_TRANSLONS_SCHEMA)
+
+    parsed = (
+        raw.with_columns(
+            pl.when(pl.col("name").is_null() | (pl.col("name") == ""))
+            .then(
+                pl.concat_str([pl.col("chrom"), pl.col("chromStart").cast(pl.Utf8)], separator=":")
             )
-    return _explode_per_tx(_bed12_rows_to_per_tx(rows))
+            .otherwise(pl.col("name"))
+            .alias("translon_id"),
+            pl.when(pl.col("strand") == "-")
+            .then(pl.lit(-1, dtype=pl.Int64))
+            .otherwise(pl.lit(1, dtype=pl.Int64))
+            .alias("seq_region_strand"),
+            pl.col("blockSizes")
+            .str.strip_chars(",")
+            .str.split(",")
+            .list.eval(pl.element().cast(pl.Int64, strict=False))
+            .list.drop_nulls()
+            .alias("_sizes"),
+            pl.col("blockStarts")
+            .str.strip_chars(",")
+            .str.split(",")
+            .list.eval(pl.element().cast(pl.Int64, strict=False))
+            .list.drop_nulls()
+            .alias("_starts"),
+        )
+        .select("translon_id", "chrom", "chromStart", "seq_region_strand", "_sizes", "_starts")
+        .filter(
+            (pl.col("_sizes").list.len() > 0)
+            & (pl.col("_sizes").list.len() == pl.col("_starts").list.len())
+        )
+    )
+    del raw
+
+    if parsed.is_empty():
+        return pl.DataFrame(schema=_BLOCKS_SCHEMA), pl.DataFrame(schema=_TRANSLONS_SCHEMA)
+
+    # Build translons directly from list min/max without grouping the exploded frame.
+    translons = parsed.select(
+        "translon_id",
+        pl.col("chrom").alias("bed_chrom"),
+        (pl.col("chromStart") + pl.col("_starts").list.min()).cast(pl.Int64).alias("bed_start"),
+        (
+            pl.col("chromStart")
+            + (
+                pl.col("_starts").list.eval(pl.element()) + pl.col("_sizes").list.eval(pl.element())
+            ).list.max()
+        )
+        .cast(pl.Int64)
+        .alias("bed_end"),
+        "seq_region_strand",
+    )
+
+    # Transcription order: ascending genomic order on '+', reversed on '-'.
+    # Compute 1..k ranks per feature before exploding to avoid a global sort/over().
+    blocks = (
+        parsed.with_columns(
+            pl.when(pl.col("seq_region_strand") < 0)
+            .then(pl.col("_starts").list.reverse())
+            .otherwise(pl.col("_starts"))
+            .alias("_starts"),
+            pl.when(pl.col("seq_region_strand") < 0)
+            .then(pl.col("_sizes").list.reverse())
+            .otherwise(pl.col("_sizes"))
+            .alias("_sizes"),
+            pl.int_ranges(1, pl.col("_sizes").list.len() + 1, dtype=pl.Int64).alias(
+                "translation_block_rank"
+            ),
+        )
+        .explode(["_starts", "_sizes", "translation_block_rank"])
+        .select(
+            "translon_id",
+            "translation_block_rank",
+            pl.col("chrom").alias("bed_chrom"),
+            (pl.col("chromStart") + pl.col("_starts")).cast(pl.Int64).alias("bed_start"),
+            (pl.col("chromStart") + pl.col("_starts") + pl.col("_sizes"))
+            .cast(pl.Int64)
+            .alias("bed_end"),
+            "seq_region_strand",
+            pl.col("_sizes").cast(pl.Int64).alias("block_length_nt"),
+        )
+    )
+    return blocks, translons
 
 
 def from_bigbed(bigbed_path: str) -> Tuple[pl.DataFrame, pl.DataFrame]:

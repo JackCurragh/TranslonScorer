@@ -244,6 +244,10 @@ FAMILIES: Dict[str, FeatureFamily] = {
                     "codons in empty runs of at least `long_gap_codons` (10) codons (`whole`)",
                 ),
                 (
+                    "active_span_start_frac / _end_frac / _p05_p95_frac",
+                    "5th–95th percentile read-span start, end and width as fractions of block codons (`whole`)",
+                ),
+                (
                     "n_competitors",
                     "competing candidates overlapping in another frame (`contended`)",
                 ),
@@ -265,6 +269,10 @@ FAMILIES: Dict[str, FeatureFamily] = {
                     "alternative frame (raw counts only; null on track units)",
                 ),
                 ("codon_breadth_candidate_frame", "n_codons_candidate_frame / n_codons"),
+                (
+                    "expected_codon_breadth / obs_exp_breadth_ratio",
+                    "uniform-occupancy expected breadth `1 - (1 - 1/L)^N` and observed / expected ratio (`derived.codon_breadth`)",
+                ),
                 ("codon_breadth_any", "n_codons_any / n_codons"),
                 ("top_codon_fraction", "top_codon_reads / total"),
                 ("top_5_percent_codons_fraction", "top5pct_codon_reads / total"),
@@ -273,6 +281,10 @@ FAMILIES: Dict[str, FeatureFamily] = {
                     "alt_frame_1_bleed / _2_bleed",
                     "per profile group: median alternative-frame fractions among the most "
                     "candidate-frame-dominant blocks (`derived.bleed_baseline`)",
+                ),
+                (
+                    "expected_bleed_reads / bleed_adjusted_in_frame_reads / bleed_adjusted_pif",
+                    "empirical +1/+2 competitor bleed subtracted in contended spans (`derived.bleed_adjusted_signal`)",
                 ),
                 (
                     "n_candidate_dominant_groups",

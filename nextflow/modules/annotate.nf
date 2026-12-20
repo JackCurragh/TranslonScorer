@@ -1,7 +1,7 @@
 process TS_ANNOTATE {
     tag "${job.id}"
     label 'ts_annotate'
-    publishDir { "${params.outdir}/annotations/${job.id}" }, mode: 'copy'
+    publishDir { "${params.outdir}/annotations/${job.id}" }, mode: (params.publish_mode ?: 'copy')
 
     input:
     tuple val(job_id), val(job), path(events_dir, stageAs: 'events'), path(store_dir, stageAs: 'store')

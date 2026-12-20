@@ -268,11 +268,30 @@ def _feature_contention(elong, fe, overlaps) -> pl.DataFrame:
     )
 
 
+def compute_feature_contention(
+    events: pl.DataFrame,
+    feature_event: pl.DataFrame,
+    *,
+    overlaps: Optional[pl.DataFrame] = None,
+) -> pl.DataFrame:
+    """Compute per-feature geometric contention without materialising pairwise
+    relationship rows (O(|E| log |E|) via sweep-line overlaps).
+
+    Returns ``CONTENTION_SCHEMA`` columns: ``feature_id``, ``elongation_nt``,
+    ``shared_nt``, ``same_frame_overlap_nt``, ``other_frame_overlap_nt``,
+    ``unique_nt``, ``unique_segment_present``, ``fully_contended_other_frame``.
+    """
+    elong, fe = _elongation(events, feature_event)
+    ov = overlaps if overlaps is not None else event_overlaps(elong)
+    return _feature_contention(elong, fe, ov)
+
+
 def candidate_relationships(
     events: pl.DataFrame,
     feature_event: pl.DataFrame,
     *,
     window_nt: int = 60,
+    overlaps: Optional[pl.DataFrame] = None,
 ) -> Tuple[pl.DataFrame, pl.DataFrame]:
     """(relationships, feature_contention) for one event set.
 
@@ -287,16 +306,16 @@ def candidate_relationships(
     can only come from signal it shares with others.
     """
     elong, fe = _elongation(events, feature_event)
-    overlaps = event_overlaps(elong)
+    ov = overlaps if overlaps is not None else event_overlaps(elong)
     relationships = pl.concat(
         [
-            _overlap_relationships(elong, fe, overlaps),
+            _overlap_relationships(elong, fe, ov),
             _nested_relationships(elong, fe),
             _nearby_relationships(events, feature_event, "init", "nearby_start", window_nt),
             _nearby_relationships(events, feature_event, "term", "nearby_stop", window_nt),
         ]
     ).sort(["feature_id", "relation", "other_feature_id"])
-    return relationships, _feature_contention(elong, fe, overlaps)
+    return relationships, _feature_contention(elong, fe, ov)
 
 
 def shared_event_relationships(

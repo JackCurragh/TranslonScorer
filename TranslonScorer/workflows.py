@@ -92,6 +92,7 @@ def extract_events_workflow(
     context_flank: int = 200,
     scoring_only: bool = False,
     include_overlap: bool = True,
+    include_relationships: bool = True,
 ) -> dict:
     """Extract deduplicated genomic events from any feature source.
 
@@ -133,6 +134,7 @@ def extract_events_workflow(
             chroms=chroms,
             context_flank=context_flank,
             include_overlap=include_overlap and not scoring_only,
+            include_relationships=include_relationships,
         )
 
     # sqlite keeps its streaming per-chrom reader (the 8.85M-translon scale).
@@ -171,6 +173,7 @@ def extract_events_workflow(
         context_gtf=context_gtf,
         context_flank=context_flank,
         scoring_only=scoring_only,
+        include_relationships=include_relationships,
     )
 
 
@@ -322,27 +325,15 @@ def _junction_support_for_chrom(provider, ev_chrom: pl.DataFrame) -> Optional[Di
 def _map_track_for_chrom(map_provider, ev_chrom: pl.DataFrame) -> Dict[int, dict]:
     """Region-context mappability annotation for every event on one chromosome.
 
-    Not the BAM-NH-tag SupportsMappability/mappability_ledger concept
-    (coverage/base.py) — that's per-read unique-vs-multimapper accounting.
-    This is a precomputed mappability TRACK (e.g. Umap/GEM-mappability
-    bigwig, values ~0..1) read via the same padded per-event windows as
-    coverage, purely diagnostic: never affects eligibility/call (same
-    "review flag, not a gate" precedent as flank_peakiness/stability).
-
-    map_provider is a BigwigSetProvider (or anything with a matching
-    .coverage(regions, include_zero=True) method) reading the mappability
-    bigwig; None disables this entirely (the common case).
+    Vectorised via sorted prefix sums over the fetched mappability positions so
+    union-scale event tables (~400k events) annotate in milliseconds rather than
+    iterating base-by-base in Python.
 
     A position with no interval in the mappability bigwig (wrong chrom name,
     off-contig, an assembly gap) is unknown, not confirmed-unmappable — those
-    are different claims, and folding the first into the second silently
-    turns a data gap into evidence against a call. `include_zero=True` is
-    what lets an explicit 0.0 (genuinely unmappable) survive alongside a true
-    gap (absent from the result either way) so this function can tell them
-    apart: a position's mean only pools over known values, and an event with
-    NO known value in its window gets `map_track_mean=None` rather than being
-    scored as low mappability. Whether a mean is "low" is policy
-    (``policy.AspectCallPolicy.mappability_low``).
+    are different claims. ``include_zero=True`` keeps explicit 0.0 values
+    alongside absent gaps so each event's mean only pools over known values,
+    and an event with NO known value in its window gets ``map_track_mean=None``.
 
     Returns {event_id: {"map_track_mean": Optional[float]}}.
     """
@@ -355,22 +346,29 @@ def _map_track_for_chrom(map_provider, ev_chrom: pl.DataFrame) -> Dict[int, dict
         ev_chrom["end"].to_list(),
     )
     map_cov = map_provider.coverage(regions, include_zero=True)
+    eids = ev_chrom["event_id"].to_numpy()
     if map_cov.is_empty():
-        vals: Dict[int, float] = {}
-    else:
-        vals = dict(zip(map_cov["pos"].to_list(), map_cov["count"].to_list()))
+        return {int(eid): {"map_track_mean": None} for eid in eids}
+
+    pos = map_cov["pos"].to_numpy().astype(np.int64)
+    cnt = map_cov["count"].to_numpy().astype(np.float64)
+    order = np.argsort(pos, kind="stable")
+    pos_sorted = pos[order]
+    cnt_sorted = cnt[order]
+    cum_val = np.empty(cnt_sorted.size + 1, dtype=np.float64)
+    cum_val[0] = 0.0
+    np.cumsum(cnt_sorted, out=cum_val[1:])
+
+    starts = np.maximum(0, ev_chrom["start"].to_numpy().astype(np.int64) - _EVENT_FLANK_PAD)
+    ends = ev_chrom["end"].to_numpy().astype(np.int64) + _EVENT_FLANK_PAD
+    lo = np.searchsorted(pos_sorted, starts, side="left")
+    hi = np.searchsorted(pos_sorted, ends, side="left")
+    n_known = hi - lo
+    sums = cum_val[hi] - cum_val[lo]
 
     out: Dict[int, dict] = {}
-    for eid, start, end in zip(
-        ev_chrom["event_id"].to_list(), ev_chrom["start"].to_list(), ev_chrom["end"].to_list()
-    ):
-        # Each event's OWN padded window (not the merged query regions, which
-        # can span several nearby events) — same pad as the coverage fetch,
-        # so init/term (single-nt events) get the flank actually read by the
-        # step scorers, not just the start/stop codon's own position.
-        span = range(max(0, start - _EVENT_FLANK_PAD), end + _EVENT_FLANK_PAD)
-        known = [vals[p] for p in span if p in vals]
-        out[int(eid)] = {"map_track_mean": (sum(known) / len(known)) if known else None}
+    for eid, s_val, n_k in zip(eids, sums, n_known):
+        out[int(eid)] = {"map_track_mean": (float(s_val) / int(n_k)) if n_k > 0 else None}
     return out
 
 
@@ -2340,13 +2338,51 @@ def report_workflow(
     else:
         cluster_scores = scores.clear()
     feature_event = read_feature_event(events_dir)
-    cif_fragments = read_measurements(
-        store_dir, data_version=data_version, family="cif_block_fragment"
+    selected_tier = tier or (
+        "aggregate"
+        if "tier" in scores.columns and "aggregate" in scores["tier"].unique().to_list()
+        else None
     )
+
+    def _read_family(family: str) -> pl.DataFrame:
+        df = read_measurements(store_dir, data_version=data_version, family=family)
+        if df.is_empty():
+            return df
+        if selected_tier is not None and "tier" in df.columns:
+            df = df.filter(pl.col("tier") == selected_tier)
+        if "assay" in df.columns and "elongating_riboseq" in df["assay"].unique().to_list():
+            df = df.filter(pl.col("assay") == "elongating_riboseq")
+        return df
+
+    cif_fragments = _read_family("cif_block_fragment")
+    frame_composition = _read_family("frame_composition")
+    frame_windows = _read_family("frame_windows")
+    site_peak = _read_family("site_peak")
+    boundary_window = _read_family("boundary_window")
+    dropoff_window = _read_family("dropoff_window")
+
+    feature_contention: Optional[pl.DataFrame] = None
+    fc_dir = Path(events_dir) / "feature_contention"
+    fc_paths = sorted(fc_dir.glob("*.parquet")) if fc_dir.is_dir() else []
+    if fc_paths:
+        feature_contention = pl.concat([pl.read_parquet(p) for p in fc_paths])
+    elif (Path(events_dir) / "events").is_dir():
+        events_df = read_events(events_dir)
+        if not events_df.is_empty():
+            from TranslonScorer.relationships import compute_feature_contention
+
+            feature_contention = compute_feature_contention(events_df, feature_event)
+
     report = compose_report(
         apply_aspect_calls(scores, aspect_policy),
         feature_event,
         cif_fragments=cif_fragments,
+        frame_composition=frame_composition if not frame_composition.is_empty() else None,
+        frame_windows=frame_windows if not frame_windows.is_empty() else None,
+        site_peak=site_peak if not site_peak.is_empty() else None,
+        boundary_window=boundary_window if not boundary_window.is_empty() else None,
+        dropoff_window=dropoff_window if not dropoff_window.is_empty() else None,
+        feature_contention=feature_contention,
     )
     if not cluster_scores.is_empty():
         report = report.join(

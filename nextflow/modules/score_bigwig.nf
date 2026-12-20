@@ -1,7 +1,7 @@
 process TS_SCORE_BIGWIG {
     tag "${job.id}:${partition}"
     label 'ts_score'
-    publishDir { "${params.outdir}/progress/${job.id}/${partition}" }, mode: 'copy', pattern: 'progress.jsonl'
+    publishDir { "${params.outdir}/progress/${job.id}/${partition}" }, mode: (params.publish_mode ?: 'copy'), pattern: 'progress.jsonl'
 
     input:
     tuple val(job_id), val(job), val(partition), path(events_dir, stageAs: 'source_events')

@@ -1,7 +1,7 @@
 process TS_VALIDATE_INPUTS {
     tag "${mode}:${manifest.baseName}"
     label 'ts_small'
-    publishDir { "${params.outdir}/inputs/${mode}" }, mode: 'copy'
+    publishDir { "${params.outdir}/inputs/${mode}" }, mode: (params.publish_mode ?: 'copy')
 
     input:
     path manifest

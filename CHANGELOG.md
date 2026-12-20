@@ -6,6 +6,56 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-20
+
+### Enriched report metrics, performance & memory bug fixes, and compact Parquet storage
+
+**Added**
+
+- **Enriched per-translon report metrics (`TranslonScorer/report.py`, `scoring/derived.py`):**
+  Surfaced depth/length-expected codon breadth (`elongation_obs_exp_breadth_ratio`),
+  5th–95th percentile active span (`elongation_active_span_p05_p95_frac`),
+  cross-exon density consistency (`elongation_exon_density_cv`,
+  `elongation_exon_min_periodicity`), empirical +1/+2 bleed-adjusted PIF
+  (`elongation_bleed_adjusted_pif`), start/stop site-peak enrichment
+  (`init_site_peak_enrichment_log2`), multi-scale boundary profiles
+  (`init_rise_{9,30}nt`, `term_drop_{9,30}nt`, `term_readthrough_persistence`),
+  and geometric contention (`contention_*`, `overlapping_frame_unresolved`).
+- **Opt-out pairwise relationship materialisation (`--no-relationships`):**
+  Added `--include-relationships/--no-relationships` on `translonscorer events extract`
+  (and `include_relationships` on `extract_events_from_candidates` / `write_events`)
+  plus `compute_feature_contention()` ($O(|E|\log|E|)$) so whole-chromosome
+  extraction retains chromosome-complete `event_overlap` and `feature_contention`
+  without quadratic pairwise `candidate_relationships` memory blow-up.
+- **Configurable Nextflow publish mode & relationship toggle:**
+  Added `params.publish_mode` (default `'copy'`) across `nextflow/modules/*.nf`
+  and `params.include_relationships` in `nextflow/modules/extract_events.nf`.
+
+**Fixed**
+
+- **Vectorized BED12 loading with native `.bed12.gz` support (`io/feature_sources.py`):**
+  Replaced the two-copy Python `list[dict]` BED12 parser with Polars CSV ingestion
+  and in-list strand reversal (~27× faster on 478k translons) and automatic gzip
+  detection (fixes `UnicodeDecodeError` on `.bed12.gz` inputs).
+- **Single-pass chromosome overlap computation (`events.py`, `candidates/events.py`, `relationships.py`):**
+  Eliminated the duplicate `event_overlaps()` sweep-line pass during chromosome
+  finalisation by sharing `overlaps=all_overlaps` across `_contention()`,
+  `candidate_relationships()`, and `compute_feature_contention()`.
+- **Preserve missingness in aspect calling (`policy.py`):**
+  Routed null `metric` (init/term/elongation) and null `breadth` (elongation) on
+  eligible reads to `call_reason="unavailable"` (`eligibility="INSUFFICIENT"`,
+  `call=None`) instead of collapsing missing measurements into `UNSUPPORTED` or
+  `AMBIGUOUS`.
+- **Omit empty granular measurements on zero-signal boundaries (`scoring/aspects.py`):**
+  Zero-read `init` and `term` events no longer emit empty `boundary_window`,
+  `site_peak`, or `dropoff_window` rows while retaining their compact score rows
+  and all non-zero measurements.
+- **Sorted Zstd-6 event Parquets & compact `evidence` JSON (`events.py`, `candidates/events.py`, `scoring/evidence.py`):**
+  Sorted `events/`, `feature_event/`, and `event_overlap/` before writing with
+  Zstd level 6 compression; serialized `"{}"` for zero-read event `evidence` JSON,
+  stripped the unconsumed per-codon `sig_mask` array, and used compact JSON
+  separators.
+
 ## [0.5.0] - 2026-12-19
 
 ### Translation annotation engine consolidation, 5-command CLI, and `ribomatrix` extraction

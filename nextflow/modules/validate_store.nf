@@ -1,7 +1,7 @@
 process TS_VALIDATE_STORE {
     tag "${job.id}"
     label 'ts_small'
-    publishDir { "${params.outdir}/validation/${job.id}" }, mode: 'copy', pattern: 'validation.json'
+    publishDir { "${params.outdir}/validation/${job.id}" }, mode: (params.publish_mode ?: 'copy'), pattern: 'validation.json'
 
     input:
     tuple val(job_id), val(job), path(score_store, stageAs: 'score_store')

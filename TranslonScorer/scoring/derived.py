@@ -90,9 +90,27 @@ def frame_fractions(frame_composition: pl.DataFrame) -> pl.DataFrame:
     )
 
 
+def expected_codon_breadth_expr(n_codons: pl.Expr, n_reads: pl.Expr) -> pl.Expr:
+    """Expected occupied-codon fraction under uniform occupancy: 1 - (1 - 1/L)^N.
+
+    Uses ``1 - exp(N * log1p(-1/L))`` for L > 1 (numerically stable across all
+    depths and ORF lengths), 1.0 for L == 1 with N > 0, and null when L <= 0 or
+    N <= 0.
+    """
+    L = n_codons.cast(pl.Float64)
+    N = n_reads.cast(pl.Float64)
+    return (
+        pl.when((L > 1.0) & (N > 0.0))
+        .then(1.0 - (N * (-1.0 / L).log1p()).exp())
+        .when((L == 1.0) & (N > 0.0))
+        .then(pl.lit(1.0))
+        .otherwise(None)
+    )
+
+
 def codon_breadth(frame_composition: pl.DataFrame) -> pl.DataFrame:
-    """Codon breadth, concentration and gap structure from the ``whole`` rows
-    (§17.3–§17.5)."""
+    """Codon breadth, expected-breadth calibration, concentration and gap
+    structure from the ``whole`` rows (§17.3–§17.5)."""
     whole = frame_composition.filter(pl.col("window_side") == "whole")
     total = pl.col("total_reads")
     extra = []
@@ -106,11 +124,13 @@ def codon_breadth(frame_composition: pl.DataFrame) -> pl.DataFrame:
                 "fraction_body_in_long_gaps"
             )
         )
+    obs = _ratio(pl.col("n_codons_candidate_frame"), pl.col("n_codons"))
+    exp = expected_codon_breadth_expr(pl.col("n_codons"), pl.col("candidate_frame_reads"))
     return whole.with_columns(
         _ratio(pl.col("n_codons_any"), pl.col("n_codons")).alias("codon_breadth_any"),
-        _ratio(pl.col("n_codons_candidate_frame"), pl.col("n_codons")).alias(
-            "codon_breadth_candidate_frame"
-        ),
+        obs.alias("codon_breadth_candidate_frame"),
+        exp.alias("expected_codon_breadth"),
+        _ratio(obs, exp).alias("obs_exp_breadth_ratio"),
         _ratio(pl.col("top_codon_reads"), total).alias("top_codon_fraction"),
         _ratio(pl.col("top3_codon_reads"), total).alias("top3_codon_fraction"),
         *extra,
@@ -141,10 +161,150 @@ def bleed_baseline(
         .agg(
             pl.len().alias("n_blocks"),
             pl.col("candidate_frame_fraction").min().alias("min_candidate_frame_fraction"),
+            pl.col("candidate_frame_fraction").median().alias("median_candidate_frame_fraction"),
             pl.col("alt_frame_1_fraction").median().alias("alt_frame_1_bleed"),
             pl.col("alt_frame_2_fraction").median().alias("alt_frame_2_bleed"),
         )
         .sort(keys)
+    )
+
+
+def bleed_adjusted_signal(
+    frame_composition: pl.DataFrame,
+    *,
+    baseline: pl.DataFrame | None = None,
+    min_reads: float = 50.0,
+    top_fraction: float = 0.1,
+) -> pl.DataFrame:
+    """Estimate empirical +1/+2 bleed into candidate frame-0 in contended spans
+    and compute bleed-adjusted in-frame reads and PIF per elongation event.
+
+    In transcript orientation:
+    - A competitor in ``alt_frame_1`` (+1 relative to candidate) bleeds into
+      candidate frame-0 via its own +2 bleed (``alt_frame_2_bleed / f0_base``).
+    - A competitor in ``alt_frame_2`` (+2 relative to candidate) bleeds into
+      candidate frame-0 via its own +1 bleed (``alt_frame_1_bleed / f0_base``).
+
+    Returns one row per ``(event_id[, group, tier, signal_unit])`` with
+    ``expected_bleed_reads``, ``bleed_adjusted_in_frame_reads``, and
+    ``bleed_adjusted_pif``.
+    """
+    keys = [c for c in ("group", "tier", "signal_unit") if c in frame_composition.columns]
+    ev_keys = ["event_id"] + keys
+
+    whole = frame_composition.filter(pl.col("window_side") == "whole").select(
+        ev_keys
+        + [
+            pl.col("candidate_frame_reads").alias("whole_f0"),
+            pl.col("total_reads").alias("whole_total"),
+        ]
+    )
+    clean = frame_composition.filter(pl.col("window_side") == "clean").select(
+        ev_keys
+        + [
+            pl.col("candidate_frame_reads").alias("clean_f0"),
+            pl.col("total_reads").alias("clean_total"),
+        ]
+    )
+    cont_cols = [
+        pl.col("candidate_frame_reads").alias("cont_f0"),
+        pl.col("alt_frame_1_reads").alias("cont_a1"),
+        pl.col("alt_frame_2_reads").alias("cont_a2"),
+        pl.col("total_reads").alias("cont_total"),
+    ]
+    if "competitors_in_alt_frame_1" in frame_composition.columns:
+        cont_cols.append(pl.col("competitors_in_alt_frame_1").fill_null(0).alias("comp_a1"))
+    else:
+        cont_cols.append(pl.lit(0).alias("comp_a1"))
+    if "competitors_in_alt_frame_2" in frame_composition.columns:
+        cont_cols.append(pl.col("competitors_in_alt_frame_2").fill_null(0).alias("comp_a2"))
+    else:
+        cont_cols.append(pl.lit(0).alias("comp_a2"))
+
+    contended = frame_composition.filter(pl.col("window_side") == "contended").select(
+        ev_keys + cont_cols
+    )
+
+    joined = whole.join(clean, on=ev_keys, how="left").join(contended, on=ev_keys, how="left")
+    joined = joined.with_columns(
+        pl.col("clean_f0").fill_null(pl.col("whole_f0")),
+        pl.col("clean_total").fill_null(pl.col("whole_total")),
+        pl.col("cont_f0").fill_null(0.0),
+        pl.col("cont_a1").fill_null(0.0),
+        pl.col("cont_a2").fill_null(0.0),
+        pl.col("cont_total").fill_null(0.0),
+        pl.col("comp_a1").fill_null(0),
+        pl.col("comp_a2").fill_null(0),
+    )
+
+    base = (
+        baseline
+        if baseline is not None
+        else bleed_baseline(frame_composition, min_reads=min_reads, top_fraction=top_fraction)
+    )
+    if base.is_empty():
+        joined = joined.with_columns(
+            pl.lit(0.0).alias("_rate_from_a1"),
+            pl.lit(0.0).alias("_rate_from_a2"),
+        )
+    else:
+        if "median_candidate_frame_fraction" in base.columns:
+            f0_base = pl.col("median_candidate_frame_fraction")
+        else:
+            f0_base = (1.0 - pl.col("alt_frame_1_bleed") - pl.col("alt_frame_2_bleed")).clip(
+                lower_bound=1e-6
+            )
+        rates = base.with_columns(
+            _ratio(pl.col("alt_frame_2_bleed"), f0_base).fill_null(0.0).alias("_rate_from_a1"),
+            _ratio(pl.col("alt_frame_1_bleed"), f0_base).fill_null(0.0).alias("_rate_from_a2"),
+        ).select(keys + ["_rate_from_a1", "_rate_from_a2"])
+        if keys:
+            joined = joined.join(rates, on=keys, how="left").with_columns(
+                pl.col("_rate_from_a1").fill_null(0.0),
+                pl.col("_rate_from_a2").fill_null(0.0),
+            )
+        else:
+            r1 = float(rates["_rate_from_a1"][0])
+            r2 = float(rates["_rate_from_a2"][0])
+            joined = joined.with_columns(
+                pl.lit(r1).alias("_rate_from_a1"),
+                pl.lit(r2).alias("_rate_from_a2"),
+            )
+
+    exp_bleed = pl.when(pl.col("comp_a1") > 0).then(
+        pl.col("cont_a1") * pl.col("_rate_from_a1")
+    ).otherwise(0.0) + pl.when(pl.col("comp_a2") > 0).then(
+        pl.col("cont_a2") * pl.col("_rate_from_a2")
+    ).otherwise(
+        0.0
+    )
+    return (
+        joined.with_columns(exp_bleed.alias("expected_bleed_reads"))
+        .with_columns(
+            (
+                pl.col("clean_f0")
+                + (pl.col("cont_f0") - pl.col("expected_bleed_reads")).clip(lower_bound=0.0)
+            ).alias("bleed_adjusted_in_frame_reads"),
+            pl.min_horizontal("expected_bleed_reads", "cont_f0").alias("_removed_bleed"),
+        )
+        .with_columns(
+            _ratio(
+                pl.col("bleed_adjusted_in_frame_reads"),
+                (pl.col("whole_total") - pl.col("_removed_bleed")).clip(lower_bound=0.0),
+            ).alias("bleed_adjusted_pif")
+        )
+        .select(
+            ev_keys
+            + [
+                "clean_f0",
+                "clean_total",
+                "cont_f0",
+                "cont_total",
+                "expected_bleed_reads",
+                "bleed_adjusted_in_frame_reads",
+                "bleed_adjusted_pif",
+            ]
+        )
     )
 
 

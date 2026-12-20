@@ -1,7 +1,7 @@
 process TS_ASSEMBLE_SCORE_STORE {
     tag "${job.id}"
     label 'ts_assemble'
-    publishDir { "${params.outdir}/scores/${job.id}" }, mode: 'copy'
+    publishDir { "${params.outdir}/scores/${job.id}" }, mode: (params.publish_mode ?: 'copy')
 
     input:
     tuple val(job_id), val(job), path(score_stores, stageAs: 'shard_store_*'), path(event_dirs, stageAs: 'events')

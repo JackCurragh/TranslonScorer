@@ -197,7 +197,15 @@ def event_record(
         "measurements",
         "codon_profile",
     }
-    evidence = {k: _jsonable(v) for k, v in raw.items() if k not in drop}
+    n_reads = float(raw.get("n_reads", 0.0) or 0.0)
+    if n_reads == 0.0 and raw.get("unavailable_reason") is None:
+        evidence_json = "{}"
+    else:
+        evidence = {k: _jsonable(v) for k, v in raw.items() if k not in drop}
+        cif_sig = evidence.get("cif_significance")
+        if isinstance(cif_sig, dict) and "sig_mask" in cif_sig:
+            evidence["cif_significance"] = {k: v for k, v in cif_sig.items() if k != "sig_mask"}
+        evidence_json = _json.dumps(evidence, separators=(",", ":"))
     m = raw.get("metric")
     mtm = raw.get("map_track_mean")
     cif_val = raw.get("cif")
@@ -207,10 +215,10 @@ def event_record(
         "aspect": aspect,
         "group": group,
         "tier": tier,
-        "n_reads": float(raw.get("n_reads", 0.0) or 0.0),
+        "n_reads": n_reads,
         "metric": (None if m is None else float(m)),
         "metric_name": raw.get("metric_name"),
-        "evidence": _json.dumps(evidence),
+        "evidence": evidence_json,
         "method_version": method_version,
         "map_track_mean": (None if mtm is None else float(mtm)),
         "cif": (None if cif_val is None else float(cif_val)),

@@ -418,6 +418,7 @@ def write_events(
     context_gtf: Optional[str] = None,
     context_flank: int = 200,
     scoring_only: bool = False,
+    include_relationships: bool = True,
 ) -> dict:
     """Extract events per chromosome from in-memory blocks/translons and write Parquet.
 
@@ -438,14 +439,15 @@ def write_events(
     """
     from pathlib import Path
 
-    from TranslonScorer.relationships import candidate_relationships
+    from TranslonScorer.relationships import candidate_relationships, compute_feature_contention
 
     out = Path(out_dir)
     (out / "events").mkdir(parents=True, exist_ok=True)
     (out / "feature_event").mkdir(parents=True, exist_ok=True)
     (out / "event_overlap").mkdir(parents=True, exist_ok=True)
     if not scoring_only:
-        (out / "candidate_relationships").mkdir(parents=True, exist_ok=True)
+        if include_relationships:
+            (out / "candidate_relationships").mkdir(parents=True, exist_ok=True)
         (out / "feature_contention").mkdir(parents=True, exist_ok=True)
 
     all_chroms = (
@@ -474,26 +476,47 @@ def write_events(
             annotation_version=annotation_version,
             splice_context=splice_ctx,
             context_flank=context_flank,
-            compute_overlap=not scoring_only,
+            compute_overlap=False,
         )
-        safe = str(chrom).replace("/", "_")
-        events.write_parquet(out / "events" / f"{safe}.parquet")
-        fe.write_parquet(out / "feature_event" / f"{safe}.parquet")
-        overlap.write_parquet(out / "event_overlap" / f"{safe}.parquet")
+        all_overlaps: Optional[pl.DataFrame] = None
         if not scoring_only:
-            relationships, contention = candidate_relationships(events, fe)
-            relationships.write_parquet(
-                out / "candidate_relationships" / f"{safe}.parquet",
-                compression="zstd",
-                compression_level=6,
-            )
+            elong_c = events.filter(pl.col("type") == "elongation")
+            all_overlaps = event_overlaps(elong_c)
+            overlap = _contention(elong_c, overlaps=all_overlaps)
+        safe = str(chrom).replace("/", "_")
+        events.sort(["chrom", "strand", "type", "start", "end"]).write_parquet(
+            out / "events" / f"{safe}.parquet",
+            compression="zstd",
+            compression_level=6,
+        )
+        fe.sort(["feature_id", "rank", "event_id"]).write_parquet(
+            out / "feature_event" / f"{safe}.parquet",
+            compression="zstd",
+            compression_level=6,
+        )
+        overlap.sort(["event_id", "other_event_id"]).write_parquet(
+            out / "event_overlap" / f"{safe}.parquet",
+            compression="zstd",
+            compression_level=6,
+        )
+        if not scoring_only:
+            if include_relationships:
+                relationships, contention = candidate_relationships(
+                    events, fe, overlaps=all_overlaps
+                )
+                relationships.write_parquet(
+                    out / "candidate_relationships" / f"{safe}.parquet",
+                    compression="zstd",
+                    compression_level=6,
+                )
+                n_rel += relationships.height
+            else:
+                contention = compute_feature_contention(events, fe, overlaps=all_overlaps)
             contention.write_parquet(
                 out / "feature_contention" / f"{safe}.parquet",
                 compression="zstd",
                 compression_level=6,
             )
-        if not scoring_only:
-            n_rel += relationships.height
         n_ev += events.height
         n_fe += fe.height
         n_ov += overlap.height
@@ -565,9 +588,21 @@ def run_extract(
             continue
         events, fe, overlap = extract_events(blocks, trans, annotation_version=annotation_version)
         safe = str(chrom).replace("/", "_")
-        events.write_parquet(out / "events" / f"{safe}.parquet")
-        fe.write_parquet(out / "feature_event" / f"{safe}.parquet")
-        overlap.write_parquet(out / "event_overlap" / f"{safe}.parquet")
+        events.sort(["chrom", "strand", "type", "start", "end"]).write_parquet(
+            out / "events" / f"{safe}.parquet",
+            compression="zstd",
+            compression_level=6,
+        )
+        fe.sort(["feature_id", "rank", "event_id"]).write_parquet(
+            out / "feature_event" / f"{safe}.parquet",
+            compression="zstd",
+            compression_level=6,
+        )
+        overlap.sort(["event_id", "other_event_id"]).write_parquet(
+            out / "event_overlap" / f"{safe}.parquet",
+            compression="zstd",
+            compression_level=6,
+        )
         relationships, contention = candidate_relationships(events, fe)
         relationships.write_parquet(
             out / "candidate_relationships" / f"{safe}.parquet",
@@ -630,11 +665,12 @@ def event_overlaps(elong: pl.DataFrame) -> pl.DataFrame:
     return pl.DataFrame(rows, schema=schema, orient="row")
 
 
-def _contention(elong: pl.DataFrame) -> pl.DataFrame:
+def _contention(elong: pl.DataFrame, *, overlaps: Optional[pl.DataFrame] = None) -> pl.DataFrame:
     """Elongation events that overlap another in a DIFFERENT reading-frame
     register → convoluted signal. Returns (event_id, other_event_id,
     overlap_start, overlap_end), both directions of every pair."""
-    other = event_overlaps(elong).filter(~pl.col("same_frame"))
+    ov = overlaps if overlaps is not None else event_overlaps(elong)
+    other = ov.filter(~pl.col("same_frame"))
     cols = ["overlap_start", "overlap_end"]
     return pl.concat(
         [

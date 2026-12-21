@@ -31,6 +31,17 @@ from .ledger import (
     build_partitioned_ledgers,
     validate_evidence_ledger,
 )
+from .locus_annotation import (
+    ANNOTATION_REASON_CODES,
+    ANNOTATION_STATUSES,
+    DEFERRED_JUNCTION_REASON,
+    MODEL_BASES,
+    TRANSLATION_EVIDENCE_STATUSES,
+    LocusAnnotationConfig,
+    annotate_candidates,
+    summarize_loci,
+    write_annotation_release,
+)
 from .manifest import AnnotationManifest, build_manifest
 from .policy import AnnotationPolicy, load_policy
 from .runner import (
@@ -82,6 +93,15 @@ __all__ = [
     "build_evidence_ledger",
     "build_partitioned_ledgers",
     "validate_evidence_ledger",
+    "ANNOTATION_REASON_CODES",
+    "ANNOTATION_STATUSES",
+    "DEFERRED_JUNCTION_REASON",
+    "MODEL_BASES",
+    "TRANSLATION_EVIDENCE_STATUSES",
+    "LocusAnnotationConfig",
+    "annotate_candidates",
+    "summarize_loci",
+    "write_annotation_release",
     "load_policy",
     "validate_report",
     "density_boundary_strategy",

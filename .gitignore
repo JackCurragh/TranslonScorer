@@ -176,3 +176,4 @@ notebooks/
 # Local research notes / internal tracking — not user-facing docs
 /notes/
 /local_runs/
+.nextflow/

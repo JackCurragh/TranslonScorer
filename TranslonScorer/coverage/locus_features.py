@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import time
-from typing import List, Tuple
+from typing import Any, List, Tuple
 
 import click
 import pandas as pd
@@ -140,6 +140,7 @@ def build_locus_features(gtf_path: str, progress: bool = True) -> tuple[pl.DataF
     log_info(f"Index exons/CDS and building features for {n_groups:,} genes …")
     rows_iter = grouped.iter_rows(named=True)
     if progress:
+        bar: Any
         with click.progressbar(length=n_groups, label="Locus features") as bar:
             for row in rows_iter:
                 bar.update(1)

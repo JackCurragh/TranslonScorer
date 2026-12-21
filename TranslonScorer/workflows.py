@@ -54,7 +54,7 @@ from TranslonScorer.model import (
     OffsetParams,
     Region,
 )
-from TranslonScorer.policy import AspectCallPolicy, apply_aspect_calls
+from TranslonScorer.policy import AspectCallPolicy, apply_aspect_calls, classify_events
 from TranslonScorer.report import compose_group_consistency, compose_report
 from TranslonScorer.scoring.evidence import (
     _RECORD_SCHEMA,
@@ -2362,19 +2362,85 @@ def report_workflow(
     dropoff_window = _read_family("dropoff_window")
 
     feature_contention: Optional[pl.DataFrame] = None
+    events_df: Optional[pl.DataFrame] = None
     fc_dir = Path(events_dir) / "feature_contention"
     fc_paths = sorted(fc_dir.glob("*.parquet")) if fc_dir.is_dir() else []
+    if (Path(events_dir) / "events").is_dir():
+        events_df = read_events(events_dir)
     if fc_paths:
         feature_contention = pl.concat([pl.read_parquet(p) for p in fc_paths])
-    elif (Path(events_dir) / "events").is_dir():
-        events_df = read_events(events_dir)
-        if not events_df.is_empty():
-            from TranslonScorer.relationships import compute_feature_contention
+    elif events_df is not None and not events_df.is_empty():
+        from TranslonScorer.relationships import compute_feature_contention
 
-            feature_contention = compute_feature_contention(events_df, feature_event)
+        feature_contention = compute_feature_contention(events_df, feature_event)
+
+    legacy_scores = apply_aspect_calls(scores, aspect_policy)
+
+    # Derive ORF-length and body-depth context for boundary flank eligibility
+    event_min_orf_nt: Optional[dict[int, int]] = None
+    boundary_body_context: Optional[dict[int, tuple[float, bool]]] = None
+    if (
+        events_df is not None
+        and not events_df.is_empty()
+        and "role" in feature_event.columns
+        and "event_id" in events_df.columns
+    ):
+        elong_len = (
+            feature_event.filter(pl.col("role") == "elongation")
+            .join(
+                events_df.select("event_id", (pl.col("end") - pl.col("start")).alias("blk_nt")),
+                on="event_id",
+            )
+            .group_by("feature_id")
+            .agg(pl.col("blk_nt").sum().alias("orf_nt"), pl.col("event_id").alias("elong_ids"))
+        )
+        if not elong_len.is_empty():
+            bl = (
+                feature_event.filter(pl.col("role").is_in(["init", "term"]))
+                .join(elong_len.select("feature_id", "orf_nt"), on="feature_id")
+                .group_by("event_id")
+                .agg(pl.col("orf_nt").min().alias("min_orf_nt"))
+            )
+            event_min_orf_nt = {
+                int(r["event_id"]): int(r["min_orf_nt"]) for r in bl.iter_rows(named=True)
+            }
+            el_calls = legacy_scores.filter(pl.col("aspect") == "elongation").select(
+                pl.col("event_id").alias("elong_ids"), "n_reads", "call"
+            )
+            feat_depth = (
+                elong_len.explode("elong_ids")
+                .join(el_calls, on="elong_ids", how="left")
+                .group_by("feature_id", "orf_nt")
+                .agg(
+                    pl.col("n_reads").fill_null(0.0).sum().alias("body_reads"),
+                    (pl.col("call") == "SUPPORTED").all().alias("all_elong_supported"),
+                )
+            )
+            bbc = (
+                feature_event.filter(pl.col("role").is_in(["init", "term"]))
+                .join(feat_depth, on="feature_id")
+                .group_by("event_id")
+                .agg(
+                    (pl.col("body_reads") / pl.col("orf_nt") * 3.0).max().alias("max_rpc"),
+                    pl.col("all_elong_supported").any().alias("some_elong"),
+                )
+            )
+            boundary_body_context = {
+                int(r["event_id"]): (float(r["max_rpc"] or 0.0), bool(r["some_elong"]))
+                for r in bbc.iter_rows(named=True)
+            }
+
+    classified = classify_events(
+        scores,
+        aspect_policy,
+        boundary_windows=boundary_window if not boundary_window.is_empty() else None,
+        frame_composition=frame_composition if not frame_composition.is_empty() else None,
+        event_min_orf_nt=event_min_orf_nt,
+        boundary_body_context=boundary_body_context,
+    )
 
     report = compose_report(
-        apply_aspect_calls(scores, aspect_policy),
+        legacy_scores,
         feature_event,
         cif_fragments=cif_fragments,
         frame_composition=frame_composition if not frame_composition.is_empty() else None,
@@ -2384,6 +2450,65 @@ def report_workflow(
         dropoff_window=dropoff_window if not dropoff_window.is_empty() else None,
         feature_contention=feature_contention,
     )
+    # Attach semantic multi-axis event summaries per feature (no version prefixes).
+    # Init/term have one event per feature; for multi-exon elongation/junction we
+    # pick deterministically by support priority rather than an arbitrary .first().
+    _STATE_RANK = {
+        "elongation_supported_unique": 90,
+        "elongation_supported_shared": 80,
+        "elongation_supported_multiframe": 70,
+        "elongation_local_supported": 60,
+        "elongation_weak_low_depth": 40,
+        "elongation_ambiguous": 30,
+        "elongation_unassessable": 20,
+        "elongation_contradicted": 10,
+        "junction_supported": 90,
+        "junction_supported_low_confidence": 70,
+        "junction_contradicted": 20,
+        "junction_unassessable": 10,
+        "init_supported": 90,
+        "init_local_supported": 70,
+        "init_unresolved": 50,
+        "init_weak": 40,
+        "init_unassessable": 20,
+        "init_contradicted": 10,
+        "term_supported": 90,
+        "term_local_supported": 70,
+        "termination_readthrough_or_ambiguous": 50,
+        "term_unresolved": 45,
+        "term_weak": 40,
+        "term_unassessable": 20,
+        "term_contradicted": 10,
+    }
+    if not classified.is_empty() and "event_id" in feature_event.columns:
+        feat_ev = (
+            classified.select(
+                "event_id", "aspect", "observability", "state", "attribution", "reason"
+            )
+            .with_columns(
+                pl.col("state")
+                .replace_strict(_STATE_RANK, default=0, return_dtype=pl.Int64)
+                .alias("_state_rank")
+            )
+            .join(feature_event.select("feature_id", "event_id"), on="event_id")
+            .sort(
+                ["feature_id", "aspect", "_state_rank", "event_id"],
+                descending=[False, False, True, False],
+            )
+        )
+        for asp in ("init", "elongation", "term", "junction"):
+            sub = (
+                feat_ev.filter(pl.col("aspect") == asp)
+                .group_by("feature_id")
+                .agg(
+                    pl.col("observability").first().alias(f"{asp}_observability"),
+                    pl.col("state").first().alias(f"{asp}_state"),
+                    pl.col("attribution").first().alias(f"{asp}_attribution"),
+                    pl.col("reason").first().alias(f"{asp}_reason"),
+                )
+            )
+            if not sub.is_empty():
+                report = report.join(sub, on="feature_id", how="left")
     if not cluster_scores.is_empty():
         report = report.join(
             compose_group_consistency(

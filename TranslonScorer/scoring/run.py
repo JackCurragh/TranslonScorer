@@ -415,7 +415,22 @@ def score_events(
                 splice_context=splice_context,
             )
         elif t == "junction":
-            raw = score_junction_event(junction_support.get(eid, {}))
+            d_phase = r.get("donor_phase")
+            a_phase = r.get("acceptor_phase")
+            if junctions_measurable and d_phase is not None and a_phase is not None:
+                raw = score_junction_event(
+                    junction_support.get(eid, {}),
+                    donor_pos=r["start"],
+                    acceptor_pos=r["end"],
+                    strand=r["strand"],
+                    donor_phase=int(d_phase),
+                    acceptor_phase=int(a_phase),
+                    coverage=lookup(ASPECT_SITE["elongation"], r["strand"]),
+                    chrom=r.get("chrom"),
+                    splice_context=splice_context,
+                )
+            else:
+                raw = score_junction_event(junction_support.get(eid, {}))
         else:
             continue
         unmeasured = t == "junction" and not junctions_measurable

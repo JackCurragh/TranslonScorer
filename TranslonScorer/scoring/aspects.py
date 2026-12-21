@@ -750,6 +750,77 @@ def score_initiation_event(
     )
     s["metric"] = s["consensus_rise"]
     s["metric_name"] = "init_rise"
+    # Symmetric 33-nt frame-locked rise-up window mirroring termination's
+    # drop-off window: 5 codons upstream of start_pos vs 6 codons from
+    # start_pos into the body.
+    before_pos, _ = project_flank(
+        start_pos,
+        strand,
+        15,
+        body_side=False,
+        chrom=chrom,
+        splice_context=splice_context,
+    )
+    after_pos, _ = project_flank(
+        start_pos,
+        strand,
+        18,
+        body_side=True,
+        chrom=chrom,
+        splice_context=splice_context,
+    )
+    if (
+        len(before_pos) == 15
+        and len(after_pos) == 18
+        and min(before_pos) >= 0
+        and min(after_pos) >= 0
+    ):
+        before_vals = _np.fromiter(
+            (coverage.get(p, 0.0) for p in before_pos),
+            dtype=float,
+            count=15,
+        )
+        after_vals = _np.fromiter(
+            (coverage.get(p, 0.0) for p in after_pos),
+            dtype=float,
+            count=18,
+        )
+        before_codons = before_vals.reshape(5, 3)
+        after_codons = after_vals.reshape(6, 3)
+        before_total, before_frame0 = before_codons.sum(axis=1), before_codons[:, 0]
+        after_total, after_frame0 = after_codons.sum(axis=1), after_codons[:, 0]
+        s["riseup_significance_p"] = _periodicity_significance(
+            after_total,
+            after_frame0,
+            before_total,
+            before_frame0,
+            min_codons=params.periodicity_min_codons,
+        )
+        far_pos, _ = project_flank(
+            after_pos[-1],
+            strand,
+            18,
+            body_side=True,
+            chrom=chrom,
+            splice_context=splice_context,
+        )
+        if len(far_pos) == 18:
+            far_vals = _np.fromiter((coverage.get(p, 0.0) for p in far_pos), dtype=float, count=18)
+            far_codons = far_vals.reshape(6, 3)
+            s["riseup_continuity_p"] = _periodicity_significance(
+                after_total,
+                after_frame0,
+                far_codons.sum(axis=1),
+                far_codons[:, 0],
+                min_codons=params.periodicity_min_codons,
+            )
+        else:
+            s["riseup_continuity_p"] = None
+        s["riseup_before_share"] = _periodicity(before_total, before_frame0)
+    else:
+        s["riseup_significance_p"] = None
+        s["riseup_continuity_p"] = None
+        s["riseup_before_share"] = None
     if s["n_reads"] > 0.0:
         s["measurements"] += site_peak_rows(
             start_pos, strand, coverage, flanks, chrom=chrom, splice_context=splice_context

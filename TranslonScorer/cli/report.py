@@ -246,3 +246,131 @@ def annotation_report_cmd(
         f"({summary['counts']['unique_events']} unique events, "
         f"{summary['counts']['features']} features)"
     )
+
+
+@report_group.command("release")
+@click.option(
+    "--store-dir",
+    required=True,
+    type=click.Path(exists=True, file_okay=False, path_type=str),
+    help="fact_event_score store directory produced by score-matrix/score-bams.",
+)
+@click.option(
+    "--events-dir",
+    required=True,
+    type=click.Path(exists=True, file_okay=False, path_type=str),
+    help="Events directory produced by extract-events (must contain events/ and feature_event/).",
+)
+@click.option(
+    "--out-dir",
+    required=True,
+    type=click.Path(file_okay=False, path_type=str),
+    help="Output directory for the stratified v0.1 annotation release bundle.",
+)
+@click.option("--data-version", default=None, help="Score data version to report on.")
+@click.option("--tier", default=None, help="Score tier (defaults to only tier or aggregate).")
+@click.option(
+    "--start-codon-table",
+    default=None,
+    type=click.Path(exists=True, dir_okay=False, path_type=str),
+    help="Optional Parquet/TSV/CSV table with candidate_id and start_codon (and optional stop_included).",
+)
+@click.option("--source-label", default="", help="Provenance label for the input dataset.")
+@click.option("--release-label", default="v0.1", show_default=True, help="Release provenance tag.")
+@click.option(
+    "--mappability-available",
+    is_flag=True,
+    default=False,
+    help="Record that mappability tracks were available for this run.",
+)
+def report_release_cmd(
+    store_dir,
+    events_dir,
+    out_dir,
+    data_version,
+    tier,
+    start_codon_table,
+    source_label,
+    release_label,
+    mappability_available,
+):
+    """Compose a stratified v0.1 locus annotation release and audit bundle."""
+    setup_logging()
+    from pathlib import Path
+
+    from ..annotation import (
+        LocusAnnotationConfig,
+        annotate_candidates,
+        write_annotation_release,
+    )
+    from ..io.store import read_events, read_feature_event
+    from ..workflows import report_workflow
+
+    out_root = Path(out_dir)
+    out_root.mkdir(parents=True, exist_ok=True)
+    report_path = out_root / "per_translon_report.parquet"
+    rep = report_workflow(
+        store_dir,
+        events_dir,
+        str(report_path),
+        data_version=data_version,
+        tier=tier,
+    )
+
+    events_df = read_events(events_dir)
+    fe_df = read_feature_event(events_dir)
+    if not events_df.is_empty() and not fe_df.is_empty() and "role" in fe_df.columns:
+        spans = (
+            fe_df.filter(pl.col("role") == "elongation")
+            .join(events_df.select("event_id", "chrom", "strand", "start", "end"), on="event_id")
+            .group_by("feature_id")
+            .agg(
+                pl.col("chrom").first().alias("chrom"),
+                pl.col("strand").first().alias("strand"),
+                pl.col("start").min().alias("start"),
+                pl.col("end").max().alias("stop"),
+            )
+        )
+        cands = spans.join(rep, on="feature_id", how="inner").rename({"feature_id": "candidate_id"})
+    else:
+        cands = rep.rename({"feature_id": "candidate_id"})
+
+    if start_codon_table is not None:
+        meta_path = Path(start_codon_table)
+        meta = (
+            pl.read_parquet(meta_path)
+            if meta_path.suffix == ".parquet"
+            else pl.read_csv(meta_path, separator="\t" if meta_path.suffix == ".tsv" else ",")
+        )
+        keep = [
+            c
+            for c in (
+                "candidate_id",
+                "feature_id",
+                "start_codon",
+                "stop_included",
+                "isoform_context",
+            )
+            if c in meta.columns
+        ]
+        meta = meta.select(keep)
+        if "feature_id" in meta.columns and "candidate_id" not in meta.columns:
+            meta = meta.rename({"feature_id": "candidate_id"})
+        drop_cols = [c for c in meta.columns if c != "candidate_id" and c in cands.columns]
+        if drop_cols:
+            cands = cands.drop(drop_cols)
+        cands = cands.join(meta, on="candidate_id", how="left")
+
+    cfg = LocusAnnotationConfig(
+        source_label=source_label,
+        release_label=release_label,
+        mappability_available=mappability_available,
+    )
+    master, unnorm = annotate_candidates(cands, cfg)
+    prov = write_annotation_release(master, unnorm, out_root, config=cfg)
+    log_info(
+        f"Annotation release written: {out_dir} "
+        f"(primary={prov['n_primary']}, comprehensive={prov['n_comprehensive']}, "
+        f"ambiguous={prov['n_ambiguous']}, unassessable={prov['n_unassessable']}, "
+        f"not_supported={prov['n_not_supported']})"
+    )
